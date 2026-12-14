@@ -9,7 +9,7 @@
 
 面向 **《钢铁雄心 4》`1.20.1+`（Windows x64 / Steam Proton — 100% 纯 0-RVA 语义动态解析，自动兼容 Steam 当前及后续 x64 版本）** 的原生 C++20 性能优化插件。
 
-本项目与 [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) 共用同一套四大 C++20 核心引擎 SDK（`algo_core`、`engine_core`、`sig_engine`、`clausewitz_kit`），针对 Clausewitz 引擎及超大型魔改 Mod（如 **新秩序 / TNO**、**千禧黎明 / Millennium Dawn**、**黑冰 / BlackICE**、**旧世蓝调 / Old World Blues**、**潜龙腾渊** 与 **原版**）中的核心算法、线程调度、脚本求值、补给/寻路、和会重建、渲染耦合、启动 I/O、异步存档、压缩、内存分配与联机传档瓶颈进行底层重写，并严守以下约束：
+本项目与 [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) 共用同一套四大 C++20 核心引擎 SDK（`algo_core`、`engine_core`、`sig_engine`、`clausewitz_kit`），针对 Clausewitz 引擎及超大型魔改 Mod（如 **新秩序 / TNO**、**烈焰升腾 / The Fire Rises**、**千禧黎明 / Millennium Dawn**、**黑冰 / BlackICE**、**旧世蓝调 / Old World Blues** 与 **原版**）中的核心算法、线程调度、脚本求值、补给/寻路、和会重建、渲染耦合、启动 I/O、异步存档、压缩、内存分配与联机传档瓶颈进行底层重写，并严守以下约束：
 - 不修改任何游戏本体或 Mod 的 `.txt` 脚本文件；
 - 不跳过每小时/每日模拟步、不削减 AI 评估逻辑、不改动存档格式与联机校验码；
 - 保持 **100% 确定性比特精确计算**，已通过跨月双存档（插件关 vs 插件开）全量二进制守恒审计（**校验和 100% 一致、0 结构/数值损坏、核心子系统 `0.00%` 偏差**）与五大重型 Mod 实机认证，全线 **0 崩溃**。
@@ -23,7 +23,7 @@
 | 版本 / Mod | 全年 365 天总耗时（OFF → ON） | 单日中位墙钟（OFF → ON） | 提速比 | 关键节点表现 |
 |---|---:|---:|---:|---|
 | **新秩序（TNO，`2438003901`）** | `341.6s → 188.0s`（**省 `153.6s`**） | `883 → 430 ms`（**`-51.3%`**） | **`1.82×`**（中位 `2.05×`） | **启动耗时**：`69.5s → 41.0s`（**`1.69×`**）<br>**`636` 公式 + `4,007` 触发器 JIT**；0 崩溃 |
-| **潜龙腾渊（`ugc_3504418504`）** | `232.3s → 151.7s`（**省 `80.7s`**） | `623 → 384 ms`（**`-38.4%`**） | **`1.53×`**（中位 `1.62×`） | **启动耗时**：`63.3s → 31.9s`（**`1.99×`**，`28.2 GB/s` 预热）<br>**`peace_area_saved = 1,600`**；**0 崩溃** |
+| **烈焰升腾（TFR，`3350890356`）** | `206.8s → 137.4s`（**省 `69.5s`**） | `554 → 344 ms`（**`-38.0%`**） | **`1.51×`**（中位 `1.61×`） | **启动耗时**：`48.1s → 38.4s`（**`1.25×`**，`17.0 GB/s` 预热，省 `35.4 GB` 抖动）<br>**`354` 公式 + `9,340` 触发器 JIT**；**`7,893 万` J-ZMC 命中**；**0 崩溃** |
 | **旧世蓝调（Old World Blues）** | `199.9s → 140.2s`（**省 `59.7s`**） | `538 → 364 ms`（**`-32.3%`**） | **`1.43×`**（中位 `1.48×`） | 100% 独立地图；**最大单小时**：`203 → 172 ms`<br>**`691` 公式 + `4,060` 触发器 JIT**；**`>= 500 ms` 卡顿归零** |
 | **千禧黎明（Millennium Dawn）** | `325.1s → 215.1s`（**省 `110.0s`**） | `830 → 548 ms`（**`-34.0%`**） | **`1.51×`**（中位 `1.51×`） | **启动耗时**：`74.3s → 40.4s`（**`1.84×`**，省 **`51.1 GB`** 缓冲抖动）<br>**60 天实测纯算力 `1.32×`（p95 `1.38×`）**；**`4,330 万` J-ZMC 命中** |
 | **黑冰（BlackICE，首年 + 6.17 年）** | `173.5s → 126.2s`（首年省 **`47.3s`**） | `465 → 329 ms`（首年 **`-29.2%`**） | **`1.37×`**（中位 `1.41×`） | **启动耗时**：`71.6s → 32.1s`（**`2.23×`**，省 `31.9 GB` 缓冲抖动）<br>**6.17 年长跑**（`2,252 天`，均速 **`2.34 天/秒`**，**60 天 A/B 双存档审计通过**） |
@@ -67,7 +67,7 @@
    - **改进**：将 `GetSupplyMotorizationFactor` 融合为单趟 SSE2，以 `O(1)` 高斯闭式公式取代迭代循环，部署零压栈只读 Robin-Hood 探针与 1,024 槽无锁 TLS `CFixedPoint::Sqrt` 缓存，并将 `rep stosw` 升级为 ERMS `rep stosb`。
 3. **和会与国家崩裂战区批处理、`CArea` 重建与外交目标采集加速**
    - **Paradox 局限**：大型和会结算及脚本化国家崩裂/内战事件（`CEvent::ExecuteImmediate` / `CSelectEventOptionCommand::Execute` 连续割让数十个地区）期间，`ApplyTreaty` / `ReturnOccupation` / `SetController` 每割让或交还一个地区就会触发一次全图 `CEnemiesArea` + `CTheatreManager` + `CArea` 重建，叠加线性 `CArea::AddProvince`、192 字节步长 `CArea` $O(N \times M)$ 匹配及外交关系扫表，造成数秒级卡死。
-   - **改进**：合并级联 `CEnemiesArea` 重建并在脚本事件与地区控制权转移外层通过 SEH 安全守卫复用原版引用计数 `CTheatreManager::BeginBundle`/`EndBundle` 将数十至数百次战区重建折叠为单次批处理（《潜龙腾渊》累计省去 `1,600` 次冗余和会全图重建，《黑冰》省去 `1,266` 次）；用基线 SSE2 与代数戳开放寻址哈希将 `CArea::AddProvince`、192B 步长匹配及 16B 边界对求交降至 $O(N+M)$；并为 `CDiplomacy::HasSpecialRel`、`HasAccessTo` 与 `HasWarGoalOrSpecialAccess` 部署无分支二分与空表快返路径。
+   - **改进**：合并级联 `CEnemiesArea` 重建并在脚本事件与地区控制权转移外层通过 SEH 安全守卫复用原版引用计数 `CTheatreManager::BeginBundle`/`EndBundle` 将数十至数百次战区重建折叠为单次批处理（《黑冰》累计省去 `1,266` 次冗余和会全图重建，《烈焰升腾》省去 `252` 次）；用基线 SSE2 与代数戳开放寻址哈希将 `CArea::AddProvince`、192B 步长匹配及 16B 边界对求交降至 $O(N+M)$；并为 `CDiplomacy::HasSpecialRel`、`HasAccessTo` 与 `HasWarGoalOrSpecialAccess` 部署无分支二分与空表快返路径。
 4. **战略空军、战线命令组、部队属性、装备库存与单位扫清**
    - **Paradox 局限**：`CStrategicAirManager` 与 `AirBaseUpdate` 存在严重缓存抖动；`COrder::GetRootGroup`/`GetParentGroup` 在 Release 下残留 $O(N^2)$ 调试断言与 16 核自旋读写锁争用；`AccumulateSubUnitStats` 标量逐项遍历 78 项稀疏属性；`CEquipmentStockpile` 与 `HasWarBetweenProvinces` 线性扫描。
    - **改进**：实施战略空军 S-FOLD 循环反转、BSR 融合 `AirBaseUpdate`、64 分片无锁 SeqLock `COrder::GetRootGroup`/`GetParentGroup` + SSE2 `COrderGroupList::FindOwnerOf`、78 项属性 4 路 SSE2 零块快跳、SSE2 `CEquipmentStockpile::IsAllZero`/`GetAmount`、稀疏集合 `O(1)` 交换删除及 SSE2 `HasWarBetweenProvinces`/`SubUnitMatchesList`。
@@ -92,7 +92,7 @@
    - **改进**：按拓扑封顶并绑定 P/E 核；将 **双端 LPT `ParallelFor`**（`DualEndLptDispatcher<4096, 9, 8192>`，`.bss` 零初始化布局）扩展至 **15 处核心并行屏障**（含 `AIUpdate`、`AIUpdate v[3]`、`CountryHourly`、`CountryDaily`、`CountryDaily2`、`ActiveCountries`、`TradePhase2` 及 8 处补给并行阶段），接入真实 OS P/E 核拓扑算力权重（`SetHeteroConfig`）、基于速度归一化 EWMA 的 **Cantelli 单边不等式 + MAD 无分布假设尾延迟护栏**、可选 `StaticShadowSteal` 静态切分窃取与 lambda ABI 自动识别；在 `CTask::Wait` 与 `DoAIHourlyUpdates` 启用运行期探测的 **P-WCH v2.0 `WAITPKG`（`UMONITOR`/`UMWAIT`）**，在 `TryPopOrSleep` 部署无锁 `LocalQ`/`GlobalQ` Fast-Pop 与活动驱动自旋保持，并启用 Win11 `IGNORE_TIMER_RESOLUTION`。
 10. **64 分片启动 VFS、着色器/纹理缓存、自适应 `PHYSFS_setBuffer` 与并行预取**
     - **Paradox 局限**：大型 Mod 启动狂发 `150–200 万+`次加锁文件存在性探测、16 个工作线程在 `CGraphics::GetOrLoadShader` 互斥锁上严重拥堵、重复编译 DX11 着色器、反复分配总计约 `38 GB` 的 `1 MB` 超大读缓冲区，并串行读取冷文件。
-    - **改进**：部署 64 分片分段锁 `PhysfsVfsCache`（`GetFileAttributesExW` 缓存、`CreateFileW` 祖先目录负剪枝、`FindFirstFileW → FindFirstFileExW(LARGE_FETCH)` 升级）、读写锁着色器查表缓存（`19–34.8 万`次命中）、64 分片缺失纹理负缓存、`D3DCOMPILER_47.dll!D3DCompile` DXBC 磁盘缓存、按文件实际大小裁剪 `PHYSFS_setBuffer`，以及按播放集索引的 8 线程 OS 页缓存预热（`54.5 ms` 预热 `1.5 GB` = **`28.2 GB/s`**），进游戏首 Tick 自动回收到 `0 MB` 内存。
+    - **改进**：部署 64 分片分段锁 `PhysfsVfsCache`（`GetFileAttributesExW` 缓存、`CreateFileW` 祖先目录负剪枝、`FindFirstFileW → FindFirstFileExW(LARGE_FETCH)` 升级）、读写锁着色器查表缓存（`19–34.8 万`次命中）、64 分片缺失纹理负缓存、`D3DCOMPILER_47.dll!D3DCompile` DXBC 磁盘缓存、按文件实际大小裁剪 `PHYSFS_setBuffer`，以及按播放集索引的 8 线程 OS 页缓存预热（`90.3 ms` 预热 `1.54 GB` = **`17.0 GB/s`**），进游戏首 Tick 自动回收到 `0 MB` 内存。
 11. **`zlib-ng v2.2.4` 压缩无缝桥接与高速哈希**
     - **Paradox 局限**：HOI4 内置旧版单线程标量 `zlib 1.2.8` 处理存读档、联机压缩与贴图解压。
     - **改进**：将 `deflate*`、`inflate*`（含 `inflateReset`）、`crc32` 与 `adler32` 无缝桥接至 SIMD `zlib-ng v2.2.4`（提速 3–6×，100% 比特精确），并以 4 路 ILP 重写 `MurmurHash3_stream` 与 RFC-1321 `MD5::transform`。
@@ -173,9 +173,8 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 
 - **A/B 双存档全量一致性审计（纯原版 OFF vs 加速 ON）**：
   - *黑冰（BlackICE）*（60 天 `HOI4bin`，`26.0 MB`，`646 万` Token，`96,650+` 独立符号，全部 34 个顶层块）：**校验和 100% 一致（`4b62`）**、**游戏种子与 RNG 状态 100% 一致（`519679` / `10961` / `22`）**、**0 结构/数值损坏或 NaN**、**22/34 个顶层块 SHA-256 逐比特一致**、**28/34 个顶层块字节长度完全一致**，人物（`+0.0029%`）、省份（`+0.0042%`）、地区（`+0.0116%`）、国家（`-0.0456%`）核心块字节偏差均 `< 0.05%`。
-  - *潜龙腾渊*（59 天 `HOI4bin`，`39.1 MB`，`1,013 万` Token，`48,300+` 独立符号，全部 30 个顶层块，12 个主要大国）：**校验和 100% 一致**、**0 结构/数值损坏**、**23/30 个顶层块字节长度 `0.000%` 一致**，核心子系统 **`0.00%` 精确守恒**。
 - **五大重型 Mod 实机认证（0 崩溃）**：
-  - 覆盖 **新秩序（TNO，1962 全年实测）**、**千禧黎明**、**潜龙腾渊**、**黑冰（6.17 年二战巴巴罗萨）** 与 **旧世蓝调（100% 独立地图）**，全线 **0 崩溃**，保持 **100% 比特精确联机确定性**。
+  - 覆盖 **新秩序（TNO，1962 全年实测）**、**烈焰升腾（TFR，`v1.1.3` 365 天实机纯关/开对照）**、**千禧黎明**、**黑冰（6.17 年二战巴巴罗萨）** 与 **旧世蓝调（100% 独立地图）**，全线 **0 崩溃**，保持 **100% 比特精确联机确定性**。
 - **3 道自动化离线与二进制门禁（100% 绿灯）**：
   - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **245 项** 0-RVA 语义目标（`298` 条 Near-5 热钩子 + `4` 处 ERMS + `3` 处 W^X 微桩 + `6/6` 核心、`12` 项科研共享与 `6` 项外交权限结构体偏移审计）、冷扫描（`191 ms`，20.8×）与热磁盘缓存往返（`1.9 ms` 100% 位一致）及全套定点数/SIMD/模拟/异构 LPT/Cantelli MAD/陆海 AI/渲染/崩裂/大后期单测；
   - `tools/audit_pe_imports.py`：验证构建产物 **0 个 Win8+/Win10+ 静态导入**（`hoi4_perf_accel.dll` 实测 `3 DLLs, 163 imports, 0 Win8+ static imports`）；
