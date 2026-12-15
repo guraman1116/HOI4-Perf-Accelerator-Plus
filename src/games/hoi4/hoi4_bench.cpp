@@ -398,7 +398,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(rnd.bdr_hl_fast));
     const auto lat = hoi4_sim::GetLateAccelStats();
     const auto lpt = hoi4_sim::GetLptSchedStats();
-    fprintf(fp, "WaveD/E1  : hooks=%u | sup(l6=%llu l4=%llu lrst=%llu) scope_noop=%llu mct_static=%llu | lxd_army=%llu lxd_air=%llu trade_lpt=%llu land_astar_fast=%llu\n",
+    fprintf(fp, "LateSim   : hooks=%u | sup(l6=%llu l4=%llu lrst=%llu) scope_noop=%llu mct_static=%llu | lxd_army=%llu lxd_air=%llu trade_lpt=%llu land_astar_fast=%llu\n",
             lat.hooks_installed,
             static_cast<unsigned long long>(lat.sup_l6_batches),
             static_cast<unsigned long long>(lat.sup_l4_batches),
@@ -409,7 +409,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(lat.lxd_air_batches),
             static_cast<unsigned long long>(lpt.trade_lpt_dispatches),
             static_cast<unsigned long long>(lat.land_astar_fast));
-    fprintf(fp, "WaveE2    : org_scope_skip=%llu frt_dbg_skip=%llu refptr=%u/2 openlist=%u/5 sup_ctry2=%llu eq_chain=%llu str_ratio=%llu\n",
+    fprintf(fp, "Combat/Sup: org_scope_skip=%llu frt_dbg_skip=%llu refptr=%u/2 openlist=%u/5 sup_ctry2=%llu eq_chain=%llu str_ratio=%llu\n",
             static_cast<unsigned long long>(lat.org_scope_skip),
             static_cast<unsigned long long>(lat.frt_dbg_skip),
             lat.refptr_patched,
@@ -417,7 +417,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(lat.sup_ctry2_fast),
             static_cast<unsigned long long>(lat.eq_chain_fast),
             static_cast<unsigned long long>(lat.str_ratio_fast));
-    fprintf(fp, "WaveE3    : rvm_fast=%llu log_skip=%llu(buf=%llu) sp_comp=%llu sp_tgt=%llu sp_memo=%llu wake_fix=%llu np_pre=%llu sts_fast=%llu prod_memo=%llu(vtc=%llu) sfc=%llu arena_z=%llu\n",
+    fprintf(fp, "Path/Prod : rvm_fast=%llu log_skip=%llu(buf=%llu) sp_comp=%llu sp_tgt=%llu sp_memo=%llu wake_fix=%llu np_pre=%llu sts_fast=%llu prod_memo=%llu(vtc=%llu) sfc=%llu arena_z=%llu\n",
             static_cast<unsigned long long>(jzm.rvm_fast_hits),
             static_cast<unsigned long long>(st.log_flush_skipped),
             static_cast<unsigned long long>(st.log_buf_applied),
@@ -431,7 +431,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(lat.prod_vtc_hits),
             static_cast<unsigned long long>(lat.supply_flow_fast),
             static_cast<unsigned long long>(lat.arena_zero_fast));
-    fprintf(fp, "WaveE4    : trade_bm=%llu(n=%u) t48_empty=%llu wake0=%llu(casc=%llu) sup_lam=%llu score_fast=%llu sp_neg=%llu nav_memo=%llu nav_reg=%llu d2_lut=%llu can_prod=%llu\n",
+    fprintf(fp, "Trade/Nav : trade_bm=%llu(n=%u) t48_empty=%llu wake0=%llu(casc=%llu) sup_lam=%llu score_fast=%llu sp_neg=%llu nav_memo=%llu nav_reg=%llu d2_lut=%llu can_prod=%llu\n",
             static_cast<unsigned long long>(jzm.trade_bm_hits),
             jzm.trade_bm_last_n,
             static_cast<unsigned long long>(sim.e4_t48_empty_hits),
@@ -444,7 +444,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(sim.e4_nav_reg_rejects),
             static_cast<unsigned long long>(sim.e4_d2_lut_hits),
             static_cast<unsigned long long>(lat.e4_can_produce_fast));
-    fprintf(fp, "WaveE5    : hooks=%u | mod_add=%d(batch=%llu keys=%llu sgl=%llu copy_sc=%d:%llu) memcmp=%d | rmv=%llu str_cap=%llu ab_met=%llu air_sc=%llu col_w=%llu\n",
+    fprintf(fp, "Mod/Air   : hooks=%u | mod_add=%d(batch=%llu keys=%llu sgl=%llu copy_sc=%d:%llu) memcmp=%d | rmv=%llu str_cap=%llu ab_met=%llu air_sc=%llu col_w=%llu\n",
             lat.e5_hooks_installed + (jzm.e5_mod_add_hooked ? 1u : 0u) + (jzm.e6_mod_copy_scaled_hooked ? 1u : 0u),
             jzm.e5_mod_add_hooked ? 1 : 0,
             static_cast<unsigned long long>(jzm.e5_mod_add_batch_hits),

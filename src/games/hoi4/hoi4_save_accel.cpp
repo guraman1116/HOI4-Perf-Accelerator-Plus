@@ -33,8 +33,10 @@ using FnPhysfsStat        = int(__fastcall*)(const char* fname, void* st);
 using FnPhysfsExists      = int(__fastcall*)(const char* fname);
 using FnPhysfsEnumerate   = int(__fastcall*)(const char* dir, void* cb, void* data);
 using FnPhysfsEnumFiles   = char**(__fastcall*)(const char* dir);
+using FnPhysfsDeinit      = int(__fastcall*)();
 using FnMoveFileExW       = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
 using FnDeleteFileW       = BOOL(WINAPI*)(LPCWSTR);
+using FnExitProcess       = void(WINAPI*)(UINT);
 
 struct SpoolWriteHandle {
     std::wstring         target_path;
@@ -72,8 +74,10 @@ FnPhysfsStat        g_orig_stat         = nullptr;
 FnPhysfsExists      g_orig_exists       = nullptr;
 FnPhysfsEnumerate   g_orig_enumerate    = nullptr;
 FnPhysfsEnumFiles   g_orig_enum_files   = nullptr;
+FnPhysfsDeinit      g_orig_deinit       = nullptr;
 std::atomic<FnMoveFileExW> g_orig_move_file_ex_w{nullptr};
 std::atomic<FnDeleteFileW> g_orig_delete_file_w{nullptr};
+std::atomic<FnExitProcess> g_orig_exit_process{nullptr};
 
 inline char ToLowerAscii(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
@@ -382,10 +386,8 @@ int __fastcall DetourPhysfsClose(void* file) {
         req.on_complete = [](bool, uint64_t) {
             g_pending_commits.fetch_sub(1u, std::memory_order_release);
         };
+        // AsyncCommitSpool::submit invokes on_complete(false, 0) on every failure path.
         ok = g_spool.submit(std::move(req));
-        if (!ok) {
-            g_pending_commits.fetch_sub(1u, std::memory_order_release);
-        }
     }
     delete h;
     return ok ? 1 : 0;
@@ -440,6 +442,11 @@ char** __fastcall DetourPhysfsEnumFiles(const char* dir) {
     return g_orig_enum_files(dir);
 }
 
+int __fastcall DetourPhysfsDeinit() {
+    FlushSaveSpoolBarrier();
+    return g_orig_deinit ? g_orig_deinit() : 1;
+}
+
 BOOL WINAPI DetourMoveFileExW(LPCWSTR lpExisting, LPCWSTR lpNew, DWORD dwFlags) {
     if (g_pending_commits.load(std::memory_order_acquire) != 0u &&
         (ContainsSaveGamesWide(lpExisting) || ContainsSaveGamesWide(lpNew))) {
@@ -456,6 +463,15 @@ BOOL WINAPI DetourDeleteFileW(LPCWSTR lpFileName) {
     }
     const FnDeleteFileW orig = g_orig_delete_file_w.load(std::memory_order_acquire);
     return orig ? orig(lpFileName) : FALSE;
+}
+
+void WINAPI DetourExitProcess(UINT uExitCode) {
+    g_active.store(false, std::memory_order_release);
+    FlushSaveSpoolBarrier();
+    const FnExitProcess orig = g_orig_exit_process.load(std::memory_order_acquire);
+    if (orig) {
+        orig(uExitCode);
+    }
 }
 
 } // namespace
@@ -517,6 +533,7 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     void* p_exists       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_exists",      "?PHYSFS_exists@@");
     void* p_enumerate    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerate",   "?PHYSFS_enumerate@@");
     void* p_enum_files   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerateFiles", "?PHYSFS_enumerateFiles@@");
+    void* p_deinit       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_deinit",      "?PHYSFS_deinit@@");
 
     if (!p_open_write || !p_write_bytes || !p_write || !p_flush ||
         !p_tell || !p_seek || !p_file_len || !p_close || !p_get_wdir) {
@@ -579,6 +596,9 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     if (p_enum_files && InstallExportHook("PHYSFS_enumerateFiles(SaveBarrier)", p_enum_files, reinterpret_cast<void*>(&DetourPhysfsEnumFiles), &orig)) {
         g_orig_enum_files = reinterpret_cast<FnPhysfsEnumFiles>(orig); ++hooks;
     }
+    if (p_deinit && InstallExportHook("PHYSFS_deinit(SaveBarrier)", p_deinit, reinterpret_cast<void*>(&DetourPhysfsDeinit), &orig)) {
+        g_orig_deinit = reinterpret_cast<FnPhysfsDeinit>(orig); ++hooks;
+    }
 
     // Win32 IAT barriers on MoveFileExW & DeleteFileW for atomic temp->final save renames
     {
@@ -607,6 +627,20 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
             }
         }
     }
+    // Drain queued saves before ExitProcess terminates the spool worker thread.
+    {
+        const uintptr_t slot = eng::patch::ResolveIatSlotSafe(host_base, "kernel32.dll", "ExitProcess");
+        void* pre = nullptr;
+        if (slot && eng::patch::SafeReadBytes(slot, &pre, sizeof(pre)) && pre) {
+            g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(pre), std::memory_order_release);
+            void* iat_orig = pre;
+            if (eng::patch::InstallIatHook("IAT!ExitProcess(SaveBarrier)", host_base, "kernel32.dll", "ExitProcess",
+                                           reinterpret_cast<void*>(&DetourExitProcess), &iat_orig, true)) {
+                if (iat_orig) g_orig_exit_process.store(reinterpret_cast<FnExitProcess>(iat_orig), std::memory_order_release);
+                ++hooks;
+            }
+        }
+    }
 
     ckit::vfs::SetSaveGamesBarrierCallback(&FlushSaveSpoolBarrier);
     g_hooks_installed.store(hooks, std::memory_order_release);
@@ -615,8 +649,9 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
 }
 
 void FlushSaveSpoolBarrier() noexcept {
-    if (g_pending_commits.load(std::memory_order_acquire) == 0u) return;
-    g_barrier_flushes.fetch_add(1u, std::memory_order_relaxed);
+    if (g_pending_commits.load(std::memory_order_acquire) != 0u) {
+        g_barrier_flushes.fetch_add(1u, std::memory_order_relaxed);
+    }
     g_spool.barrier_flush();
 }
 
@@ -639,6 +674,101 @@ SaveAccelStats GetSaveAccelStats() noexcept {
     out.last_handoff_us     = t.last_handoff_us;
     out.last_disk_commit_us = t.last_disk_commit_us;
     return out;
+}
+
+bool VerifySaveQuitBarrierTargetsOffline(uintptr_t host_base,
+                                         uint32_t& out_deinit_rva,
+                                         uint32_t& out_exit_iat_rva) noexcept {
+    out_deinit_rva   = 0u;
+    out_exit_iat_rva = 0u;
+    if (!host_base) return false;
+    void* p_deinit = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_deinit", "?PHYSFS_deinit@@");
+    if (!p_deinit) return false;
+    const uintptr_t deinit_addr = reinterpret_cast<uintptr_t>(p_deinit);
+    if (deinit_addr <= host_base) return false;
+    const size_t near_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(deinit_addr), 32u);
+    if (near_len < 5u) return false;
+
+    const uintptr_t exit_slot = eng::patch::ResolveIatSlotSafe(host_base, "kernel32.dll", "ExitProcess");
+    if (exit_slot <= host_base) return false;
+
+    out_deinit_rva   = static_cast<uint32_t>(deinit_addr - host_base);
+    out_exit_iat_rva = static_cast<uint32_t>(exit_slot - host_base);
+    return true;
+}
+
+bool RunSaveSpoolBarrierUnitTest() {
+    wchar_t tmp_dir[MAX_PATH]{};
+    const DWORD dlen = GetTempPathW(MAX_PATH, tmp_dir);
+    if (dlen == 0u || dlen >= MAX_PATH - 64u) return false;
+
+    const std::wstring target_path =
+        std::wstring(tmp_dir) + L"hoi4_save_barrier_test_" +
+        std::to_wstring(GetCurrentProcessId()) + L".hoi4";
+    DeleteFileW(target_path.c_str());
+
+    static constexpr char kExpected[] = "HOI4txt\n# async_save_spool quit barrier integrity payload\n";
+    constexpr size_t kExpectedLen = sizeof(kExpected) - 1u;
+
+    const auto stats_before = GetSaveAccelStats();
+    std::atomic<bool> callback_ok{false};
+    std::atomic<uint64_t> callback_bytes{0u};
+
+    eng::save::ShardedSavePayload payload{};
+    payload.shards.resize(1u);
+    payload.shards[0].bytes.assign(
+        reinterpret_cast<const uint8_t*>(kExpected),
+        reinterpret_cast<const uint8_t*>(kExpected) + kExpectedLen);
+    payload.shards[0].start_index = 0u;
+    payload.shards[0].end_index   = 1u;
+
+    eng::save::SaveCommitRequest req{};
+    req.target_path = target_path;
+    req.payload     = std::move(payload);
+    req.mode        = eng::save::SaveCommitMode::AsyncBackground;
+    req.transform_fn = [](const eng::save::ShardedSavePayload& p, std::vector<uint8_t>& out) {
+        Sleep(25u); // Ensure job is still queued/in-flight when FlushSaveSpoolBarrier() enters
+        out = p.shards[0].bytes;
+        return true;
+    };
+    g_pending_commits.fetch_add(1u, std::memory_order_acq_rel);
+    req.on_complete = [&](bool ok, uint64_t bytes) {
+        callback_ok.store(ok, std::memory_order_release);
+        callback_bytes.store(bytes, std::memory_order_release);
+        g_pending_commits.fetch_sub(1u, std::memory_order_release);
+    };
+
+    if (!g_spool.submit(std::move(req))) {
+        DeleteFileW(target_path.c_str());
+        return false;
+    }
+
+    FlushSaveSpoolBarrier();
+
+    const bool pending_zero = (g_pending_commits.load(std::memory_order_acquire) == 0u);
+    const auto stats_after  = GetSaveAccelStats();
+
+    bool file_ok = false;
+    HANDLE hf = CreateFileW(target_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hf != INVALID_HANDLE_VALUE) {
+        char buf[128]{};
+        DWORD nread = 0u;
+        if (ReadFile(hf, buf, sizeof(buf), &nread, nullptr) &&
+            nread == static_cast<DWORD>(kExpectedLen) &&
+            std::memcmp(buf, kExpected, kExpectedLen) == 0) {
+            file_ok = true;
+        }
+        CloseHandle(hf);
+    }
+    DeleteFileW(target_path.c_str());
+
+    return pending_zero &&
+           callback_ok.load(std::memory_order_acquire) &&
+           callback_bytes.load(std::memory_order_acquire) == kExpectedLen &&
+           stats_after.commits_completed >= stats_before.commits_completed + 1u &&
+           stats_after.barrier_flushes >= stats_before.barrier_flushes + 1u &&
+           file_ok;
 }
 
 } // namespace hoi4_save

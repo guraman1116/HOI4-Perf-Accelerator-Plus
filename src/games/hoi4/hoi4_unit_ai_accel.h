@@ -27,6 +27,10 @@ void InstallUnitAiAccelHooks(uintptr_t base, const hoi4_sigs::ResolvedSigs& sigs
                              uint32_t& hooks_installed, uint32_t& hooks_failed) noexcept;
 void OnUnitAiSessionReset() noexcept;
 void GetUnitAiAccelStats(UnitAiAccelStats& out) noexcept;
+bool VerifyAiRoleScorerOffsetsOffline(uintptr_t base,
+                                      uint32_t fn_rva,
+                                      uint32_t& out_dlc_flag_off,
+                                      uint32_t& out_tmpl_flag_off) noexcept;
 bool RunUnitAiAccelUnitTests() noexcept;
 
 } // namespace hoi4_accel

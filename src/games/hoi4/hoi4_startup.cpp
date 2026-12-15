@@ -346,7 +346,7 @@ int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
     return g_orig_physfs_set_buffer(file, bufsize);
 }
 
-// Wave E3-2: Buffered CFileLogger (0x02293500) — 64KB PHYSFS_setBuffer + 300ms flush coalesce.
+// Buffered CFileLogger (0x02293500) — 64KB PHYSFS_setBuffer + 300ms flush coalesce.
 // Tracks (logger_ptr, physfs_file_ptr) pairs passively (NEVER dereferences stale cached pointers;
 // PHYSFS_close flushes buffered diagnostic log files automatically on close/exit -> zero UAF!).
 constexpr size_t kLogBufSlots = 32u;

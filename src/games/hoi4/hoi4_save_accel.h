@@ -34,4 +34,10 @@ void ShutdownSaveAccel(bool process_terminating) noexcept;
 
 SaveAccelStats GetSaveAccelStats() noexcept;
 
+bool VerifySaveQuitBarrierTargetsOffline(uintptr_t host_base,
+                                         uint32_t& out_deinit_rva,
+                                         uint32_t& out_exit_iat_rva) noexcept;
+
+bool RunSaveSpoolBarrierUnitTest();
+
 } // namespace hoi4_save

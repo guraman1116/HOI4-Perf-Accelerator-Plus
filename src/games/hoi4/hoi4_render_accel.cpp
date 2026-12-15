@@ -1748,7 +1748,7 @@ bool TestGatherOverlayGuiObjs() noexcept {
 }
 
 // ============================================================================
-// Wave E1-B: 3D Attachment Node Name Lookup Cache (0x02392D40, 0x0243ACD0)
+// 3D Attachment Node Name Lookup Cache (0x02392D40, 0x0243ACD0)
 //            + CEntityQuadTree::Update Empty-Node Bypass (0x022FBAD0)
 // Pure rendering/entity lookup — 0% simulation/checksum risk.
 // Every positive hit performs a live spot-check against the mesh/skeleton
@@ -2172,7 +2172,7 @@ bool TestEntityQuadTreeEmptyBypass() noexcept {
 }
 
 // ============================================================================
-// Wave E2 — P3: CGraphicalMap::UpdateBordersThreaded (0x01315FA0, Visual-Only)
+// CGraphicalMap::UpdateBordersThreaded (0x01315FA0, Visual-Only)
 // Downstream of 0x01316430 (zero conflict with Worker3 frustum SIMD stub!):
 //  1) Skips empty std::unordered_set<pair<int,int>> entries in arg3 BEFORE
 //     8-byte FNV-1a + SplitMix64 hashing (0x01316C77 & 0x01316CC1).
@@ -2600,7 +2600,7 @@ void InstallRenderAccelHooks(uintptr_t base,
             hooks_failed);
     }
 
-    // Wave E1-B: 3D Attachment Node Lookup Cache + QuadTree Empty-Node Bypass
+    // 3D Attachment Node Lookup Cache + QuadTree Empty-Node Bypass
     if (sigs.rva_find_bone_by_name && sigs.near_find_bone_by_name >= 5u) {
         InstallOneInlineHook(
             base,
@@ -2635,7 +2635,7 @@ void InstallRenderAccelHooks(uintptr_t base,
             hooks_failed);
     }
 
-    // Wave E2 — P3: UpdateBordersThreaded empty arg3 skip + O(1) TLS highlight bitmask
+    // UpdateBordersThreaded empty arg3 skip + O(1) TLS highlight bitmask
     InstallUpdateBordersE2Stubs(base, sigs, hooks_installed);
 }
 

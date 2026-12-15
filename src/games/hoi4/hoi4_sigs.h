@@ -495,7 +495,7 @@ struct ResolvedSigs {
     uint32_t rva_meta_eff_exec           = 0; // CMetaEffect::v[13] Execute (transient heap AST guard)
     uint32_t rva_meta_eff_tt             = 0; // CMetaEffect::v[8] GetTooltip
 
-    // Wave D live-XRay hotspots (UpdateSupply lock-xadd lambdas, ClearScopeTree, MatchesCountryTag)
+    // Supply/scope/tag hotspots (UpdateSupply lock-xadd lambdas, ClearScopeTree, MatchesCountryTag)
     uint32_t rva_sup_lambda6             = 0; // UpdateSupply lambda_6 (4.66s / 94% lock-xadd self)
     uint32_t rva_sup_lambda6_callee      = 0; // Callee of lambda_6 (0x12B4760 fast-path check)
     uint32_t rva_sup_lambda4             = 0; // UpdateSupply lambda_4 (3.82s / 1.43s lock-xadd self)
@@ -511,7 +511,7 @@ struct ResolvedSigs {
     uint32_t rva_mct_resolve_tag         = 0; // Resolve static/var tag (0xC0C000)
     uint32_t rva_mct_tag_idx             = 0; // CCountryTag::GetIndex (0xC0C530)
 
-    // Wave D2 live-XRay hotspots (0-RVA, 100% bit-exact)
+    // Gradient border, case-insensitive RH lookup, supply distribution & sort hotspots (0-RVA, 100% bit-exact)
     uint32_t rva_ci_rh_lookup            = 0; // H3: Case-insensitive FNV-1a RH string table lookup (0x2547D20, Spike #7)
     uint32_t rva_crt_locale_changed      = 0; // H3: CRT __locale_changed global flag (0x36A568C, derived via _strnicmp)
     uint32_t rva_grad_border_fill        = 0; // H1: CGradientBorder::CFillBufferThreaded (0x163BCC0, Startup #1 = 9.66s + 1.59s)
@@ -521,7 +521,7 @@ struct ResolvedSigs {
     uint32_t rva_sup_dist_last           = 0; // H2: Last-element continuation target (0x12B1B3D)
     uint32_t rva_sup_node_stable_sort    = 0; // Bonus: SupplyNode dual std::stable_sort worker (0x0F45A50, Blame #3 = 372ms)
 
-    // Wave E1 hotspots (0-RVA, 100% bit-exact)
+    // Parallel lambda, 3D attachment lookup & land A* hotspots (0-RVA, 100% bit-exact)
     uint32_t rva_army_member_lambda      = 0; // E1-A: CArmy/CTaskForce PdxParallelForMemberFn lambda (0x0020D460)
     uint32_t rva_strat_air_lambda        = 0; // E1-A: CStrategicAir PdxParallelFor lambda (0x00CC8400)
     uint32_t rva_strat_air_lambda_callee = 0; // E1-A: Callee of StratAir lambda (0x00CAAD40)
@@ -531,7 +531,7 @@ struct ResolvedSigs {
     uint32_t rva_find_bone_by_name       = 0; // E1-B: Skeleton bone name lookup (0x0243ACD0)
     uint32_t rva_land_astar              = 0; // E1-C: Land pathfinding A* (0x00E9F680)
 
-    // Wave E2 hotspots (0-RVA, 100% bit-exact)
+    // Combat, frontline, border, supply-dist & BFS hotspots (0-RVA, 100% bit-exact)
     uint32_t rva_army_calc_org_regain    = 0; // P1: CArmy::CalcOrgRegain (0x00CE3830)
     uint32_t rva_org_scope_patch_site    = 0; // P1: Unconditional CTriggerScope ctor site (0x00CE4AE5)
     uint32_t rva_org_scope_skip_dst      = 0; // P1: Skip target after CTriggerScope::Dtor (0x00CE4DBE)
@@ -563,7 +563,7 @@ struct ResolvedSigs {
     uint32_t rva_openlist_bfs_fn         = 0; // P5c: OpenList BFS fn (0x01567BE0)
     uint32_t rva_openlist_idiv[5]{};          // P5c: 5x ring-buffer idiv wrap sites in OpenList BFS
 
-    // Wave E3 hotspots (0-RVA, 100% bit-exact)
+    // FileLogger, WorkerWakeN, production & arena hotspots (0-RVA, 100% bit-exact)
     uint32_t rva_file_logger_flush       = 0; // E3-2: CFileLogger::Flush (0x02293500)
     uint32_t rva_vfile_physfs_vtbl       = 0; // E3-2: SVirtualFile_PHYSFS vtable (0x02C14018)
     uint32_t rva_worker_wake_n           = 0; // E3-4: WorkerWakeN (0x02561FB0)
@@ -572,7 +572,7 @@ struct ResolvedSigs {
     uint32_t rva_supply_flow_collect     = 0; // E3-7b: Country supply-flow collector (0x0117F3D0)
     uint32_t rva_arena_alloc40_zero      = 0; // E3-8: 40B-stride arena zero allocator (0x00EFEBD0)
 
-    // Wave E4 hotspots (0-RVA, 100% bit-exact)
+    // UpdateSupply batched lambdas & CanProduce hotspots (0-RVA, 100% bit-exact)
     uint32_t rva_sup_lambda_sort         = 0; // E4-4a: UpdateSupply node-sort lambda (0x00F52CA0)
     uint32_t rva_sup_lambda_ctry_prov    = 0; // E4-4b: UpdateSupply country-prov lambda (0x00F52D10)
     uint32_t rva_sup_lambda_deref        = 0; // E4-4:  Shared CRefPtr deref helper (0x00F45850)
@@ -585,7 +585,7 @@ struct ResolvedSigs {
     uint32_t rva_sup_lambda_pm_c2        = 0; // E4-4d: Callee 3 of 0x00F52110 (0x00A26F40)
     uint32_t rva_sup_lambda_pm_c3        = 0; // E4-4d: Callee 4 of 0x00F52110 (0x00FA1FF0)
     uint32_t rva_prod_line_can_produce   = 0; // E4-10: CProductionLine::CanProduce (0x00C30880)
-    // Wave E5: Safe Final-Polish Wave (0-RVA resolved)
+    // CRT memcmp, simulation leaves & air hotspots (0-RVA resolved)
     uint32_t rva_crt_memcmp              = 0; // E5-2: Static CRT scalar/qword memcmp (0x02611CE0)
     uint32_t rva_sup_route_minvals       = 0; // E5-3a: Supply route min-val updater (0x012C3840)
     uint32_t rva_unit_str_cap            = 0; // E5-3b: Unit strength-cap updater (0x00C8D2C0)
@@ -593,7 +593,7 @@ struct ResolvedSigs {
     uint32_t rva_airbase_metric_vfunc    = 0; // E5-3c: Airbase/unit metric vfunc (0x00CD5960)
     uint32_t rva_calc_air_score          = 0; // E5-4a: CCountry::CalcAirScore (0x0072E260)
     uint32_t rva_collect_mission_wings   = 0; // E5-4b: CAirTheater::CollectMissionWings (0x00CC70A0)
-    // Wave E6: Precision Fixes (0-RVA resolved from CModifier::AddModifier call graph)
+    // Modifier breakdown/copy helpers (0-RVA resolved from CModifier::AddModifier call graph)
     uint32_t rva_mod_create_breakdown    = 0; // E6-1: CModifier::CreateBreakdownChild (0x00654E70)
     uint32_t rva_std_str_assign          = 0; // E6-1: std::string::assign(const char*, size_t) (0x0012B670)
     uint32_t rva_mod_push_child          = 0; // E6-1: CPdxArray<CModifierWrapper*>::PushBack (0x00121FB0)

@@ -65,6 +65,14 @@ void LogLine(const char* msg) {
     }
 }
 
+bool ReadIniBoolCompat(const char* sec, const char* new_key, const char* old_key, bool def, const char* ini) {
+    constexpr UINT kMissing = 0x7FFFFFFFu;
+    const UINT v_new = GetPrivateProfileIntA(sec, new_key, static_cast<INT>(kMissing), ini);
+    if (v_new != kMissing) return v_new != 0u;
+    const UINT v_old = GetPrivateProfileIntA(sec, old_key, static_cast<INT>(kMissing), ini);
+    return (v_old != kMissing) ? (v_old != 0u) : def;
+}
+
 void InitPlugin(HMODULE hMod) {
     if (g_initialized) return;
     g_initialized = true;
@@ -300,34 +308,34 @@ void InitPlugin(HMODULE hMod) {
     sim_cfg.airbase_fused_update    = GetPrivateProfileIntA("sim_accel", "airbase_fused_update", 1, ini) != 0;
     sim_cfg.state_trade_hash_sync   = GetPrivateProfileIntA("sim_accel", "state_trade_hash_sync", 1, ini) != 0;
     sim_cfg.sort16_fill16_simd      = GetPrivateProfileIntA("sim_accel", "sort16_fill16_simd", 1, ini) != 0;
-    sim_cfg.wave11_final_sweep      = GetPrivateProfileIntA("sim_accel", "wave11_final_sweep", 1, ini) != 0;
-    sim_cfg.hash_and_mp_accel       = GetPrivateProfileIntA("sim_accel", "hash_and_mp_accel", 1, ini) != 0;
-    sim_cfg.formula_micro_jit       = GetPrivateProfileIntA("sim_accel", "formula_micro_jit", 1, ini) != 0;
-    sim_cfg.bool_trigger_micro_jit  = GetPrivateProfileIntA("sim_accel", "bool_trigger_micro_jit", 1, ini) != 0;
-    sim_cfg.parallel_render_sort    = GetPrivateProfileIntA("sim_accel", "parallel_render_sort", 1, ini) != 0;
-    sim_cfg.wave14_deep_sweep       = GetPrivateProfileIntA("sim_accel", "wave14_deep_sweep", 1, ini) != 0;
-    sim_cfg.peace_and_area_accel    = GetPrivateProfileIntA("sim_accel", "peace_and_area_accel", 1, ini) != 0;
-    sim_cfg.wave16_17_spikes_workers = GetPrivateProfileIntA("sim_accel", "wave16_17_spikes_workers", 1, ini) != 0;
-    sim_cfg.wave18_19_all_tiers      = GetPrivateProfileIntA("sim_accel", "wave18_19_all_tiers", 1, ini) != 0;
-    sim_cfg.wave20_self_and_workers  = GetPrivateProfileIntA("sim_accel", "wave20_self_and_workers", 1, ini) != 0;
-    sim_cfg.wave27_stutter_and_workers = GetPrivateProfileIntA("sim_accel", "wave27_stutter_and_workers", 1, ini) != 0;
-    sim_cfg.rvm_fast_opt               = GetPrivateProfileIntA("sim_accel", "wave_e3_rvm_fast", 1, ini) != 0;
-    sim_cfg.state_path_opt             = GetPrivateProfileIntA("sim_accel", "wave_e3_state_path_opt", 1, ini) != 0;
-    sim_cfg.naval_path_opt             = GetPrivateProfileIntA("sim_accel", "wave_e3_naval_path_opt", 1, ini) != 0;
-    sim_cfg.state_trade_opt            = GetPrivateProfileIntA("sim_accel", "wave_e3_state_trade_opt", 1, ini) != 0;
-    sim_cfg.prod_arena_opt             = GetPrivateProfileIntA("sim_accel", "wave_e3_prod_arena_opt", 1, ini) != 0;
-    sim_cfg.trade_bitmatrix_opt        = GetPrivateProfileIntA("sim_accel", "wave_e4_trade_bitmatrix", 1, ini) != 0;
-    sim_cfg.tree48_empty_fast          = GetPrivateProfileIntA("sim_accel", "wave_e4_tree48_empty_fast", 1, ini) != 0;
-    sim_cfg.supply_lambdas_opt         = GetPrivateProfileIntA("sim_accel", "wave_e4_sup_lambdas", 1, ini) != 0;
-    sim_cfg.score_accum_opt            = GetPrivateProfileIntA("sim_accel", "wave_e4_score_accum_opt", 1, ini) != 0;
-    sim_cfg.naval_memo_bfs_opt         = GetPrivateProfileIntA("sim_accel", "wave_e4_naval_opt", 1, ini) != 0;
-    sim_cfg.map_dist_d2_lut            = GetPrivateProfileIntA("sim_accel", "wave_e4_d2_lut", 1, ini) != 0;
-    sim_cfg.scriptval_micro_opt        = GetPrivateProfileIntA("sim_accel", "wave_e4_scriptval_opt", 1, ini) != 0;
-    sim_cfg.can_produce_opt            = GetPrivateProfileIntA("sim_accel", "wave_e4_can_produce_opt", 1, ini) != 0;
-    sim_cfg.mod_add_batch_opt          = GetPrivateProfileIntA("sim_accel", "wave_e5_mod_add_batch", 1, ini) != 0;
-    sim_cfg.crt_memcmp_sse2            = GetPrivateProfileIntA("sim_accel", "wave_e5_crt_memcmp", 1, ini) != 0;
-    sim_cfg.sim_leaf_inlines           = GetPrivateProfileIntA("sim_accel", "wave_e5_sim_leaves", 1, ini) != 0;
-    sim_cfg.air_hotspot_opt            = GetPrivateProfileIntA("sim_accel", "wave_e5_air_hotspots", 1, ini) != 0;
+    sim_cfg.wave11_final_sweep         = ReadIniBoolCompat("sim_accel", "airbase_state_supply_sweep", "wave11_final_sweep", true, ini);
+    sim_cfg.hash_and_mp_accel          = GetPrivateProfileIntA("sim_accel", "hash_and_mp_accel", 1, ini) != 0;
+    sim_cfg.formula_micro_jit          = GetPrivateProfileIntA("sim_accel", "formula_micro_jit", 1, ini) != 0;
+    sim_cfg.bool_trigger_micro_jit     = GetPrivateProfileIntA("sim_accel", "bool_trigger_micro_jit", 1, ini) != 0;
+    sim_cfg.parallel_render_sort       = GetPrivateProfileIntA("sim_accel", "parallel_render_sort", 1, ini) != 0;
+    sim_cfg.wave14_deep_sweep          = ReadIniBoolCompat("sim_accel", "token_seqlock_and_hashed_str", "wave14_deep_sweep", true, ini);
+    sim_cfg.peace_and_area_accel       = GetPrivateProfileIntA("sim_accel", "peace_and_area_accel", 1, ini) != 0;
+    sim_cfg.wave16_17_spikes_workers   = ReadIniBoolCompat("sim_accel", "resource_leaves_and_workers", "wave16_17_spikes_workers", true, ini);
+    sim_cfg.wave18_19_all_tiers        = ReadIniBoolCompat("sim_accel", "script_varmap_weather_frustum", "wave18_19_all_tiers", true, ini);
+    sim_cfg.wave20_self_and_workers    = ReadIniBoolCompat("sim_accel", "trade_naval_rail_frontline", "wave20_self_and_workers", true, ini);
+    sim_cfg.wave27_stutter_and_workers = ReadIniBoolCompat("sim_accel", "stutter_and_worker_opts", "wave27_stutter_and_workers", true, ini);
+    sim_cfg.rvm_fast_opt               = ReadIniBoolCompat("sim_accel", "varmap_inline_fast", "wave_e3_rvm_fast", true, ini);
+    sim_cfg.state_path_opt             = ReadIniBoolCompat("sim_accel", "state_path_opt", "wave_e3_state_path_opt", true, ini);
+    sim_cfg.naval_path_opt             = ReadIniBoolCompat("sim_accel", "naval_path_opt", "wave_e3_naval_path_opt", true, ini);
+    sim_cfg.state_trade_opt            = ReadIniBoolCompat("sim_accel", "state_trade_opt", "wave_e3_state_trade_opt", true, ini);
+    sim_cfg.prod_arena_opt             = ReadIniBoolCompat("sim_accel", "prod_and_arena_opt", "wave_e3_prod_arena_opt", true, ini);
+    sim_cfg.trade_bitmatrix_opt        = ReadIniBoolCompat("sim_accel", "trade_bitmatrix_opt", "wave_e4_trade_bitmatrix", true, ini);
+    sim_cfg.tree48_empty_fast          = ReadIniBoolCompat("sim_accel", "tree48_empty_fast", "wave_e4_tree48_empty_fast", true, ini);
+    sim_cfg.supply_lambdas_opt         = ReadIniBoolCompat("sim_accel", "supply_lambda_batch", "wave_e4_sup_lambdas", true, ini);
+    sim_cfg.score_accum_opt            = ReadIniBoolCompat("sim_accel", "supply_score_accum_opt", "wave_e4_score_accum_opt", true, ini);
+    sim_cfg.naval_memo_bfs_opt         = ReadIniBoolCompat("sim_accel", "naval_path_memo_opt", "wave_e4_naval_opt", true, ini);
+    sim_cfg.map_dist_d2_lut            = ReadIniBoolCompat("sim_accel", "map_distance_lut_opt", "wave_e4_d2_lut", true, ini);
+    sim_cfg.scriptval_micro_opt        = ReadIniBoolCompat("sim_accel", "scriptval_micro_opts", "wave_e4_scriptval_opt", true, ini);
+    sim_cfg.can_produce_opt            = ReadIniBoolCompat("sim_accel", "can_produce_inline_opt", "wave_e4_can_produce_opt", true, ini);
+    sim_cfg.mod_add_batch_opt          = ReadIniBoolCompat("sim_accel", "mod_add_batch_opt", "wave_e5_mod_add_batch", true, ini);
+    sim_cfg.crt_memcmp_sse2            = ReadIniBoolCompat("sim_accel", "crt_memcmp_sse2_opt", "wave_e5_crt_memcmp", true, ini);
+    sim_cfg.sim_leaf_inlines           = ReadIniBoolCompat("sim_accel", "sim_leaf_fastpaths", "wave_e5_sim_leaves", true, ini);
+    sim_cfg.air_hotspot_opt            = ReadIniBoolCompat("sim_accel", "air_score_and_wings_opt", "wave_e5_air_hotspots", true, ini);
     sim_cfg.lpt_static_shadow_steal = GetPrivateProfileIntA("threadpool", "lpt_static_shadow_steal", 1, ini) != 0;
     sim_cfg.mp_activity_cb          = &hoi4_frame::NotifyMpTransferActive;
     sim_cfg.is_ecore_fn             = &hoi4_tp::IsCurrentThreadECoreWorker;

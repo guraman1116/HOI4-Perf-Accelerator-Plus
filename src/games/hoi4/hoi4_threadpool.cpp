@@ -266,7 +266,7 @@ __forceinline void IncWorkerCascadeWakes(uint32_t delta) noexcept {
     }
 }
 
-// Wave E4-3: Bounded mode==0 WorkerWake (wake 1) fixing vanilla 0x25620CA fallthrough-to-wake-all storm.
+// Bounded mode==0 WorkerWake (wake 1) fixing vanilla 0x25620CA fallthrough-to-wake-all storm.
 // Pass 1 (0..W-1, P-core-first): wake at most 1 SLEEPING (state==1) slot and return immediately.
 // Pass 2 (only if no state==1 AND no state==2 NOTIFIED slot exists): wake at most 1 ACTIVE (state==0) slot.
 // NEVER falls through to wake all W slots! 100% deadlock-free under x86-64 TSO.
@@ -298,7 +298,7 @@ int32_t WakeWorkerMode0Bounded(uint8_t* slots,
     return 0;
 }
 
-// Wave E6-4: Demand-bounded single-pass cascade wake.
+// Demand-bounded single-pass cascade wake.
 // Scans slots[0..num_slots-1] ONCE (P-core-first), counting NOTIFIED (state==2) slots and
 // collecting up to 2 SLEEPING (state==1) slot pointers.
 // Computes need = rem - notified; wakes min(2, need) sleeping slots (0 if need <= 0).
@@ -391,8 +391,8 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
 
 // Compute Main Thread immediate wake count for WorkerWakeN.
 // Wakes all P-core slots (min(count, max(perf_slots, 4))) immediately in 1 shot to eliminate
-// multi-hop cascade latency on short/medium ParallelFor waves, while letting workers
-// cascade-wake E-core slots on large waves.
+// multi-hop cascade latency on short/medium ParallelFor batches, while letting workers
+// cascade-wake E-core slots on large batches.
 inline int32_t ComputeMainWakeCap(int32_t count,
                                   int32_t num_slots,
                                   uint32_t perf_slots,
@@ -417,7 +417,7 @@ void __fastcall DetourWorkerWakeN(void* lane_ptr, int32_t count) {
     IncWorkerWakeNFixed();
     // P-Core Immediate + E-Core Cascade Wake:
     // Main Thread wakes up to max(g_perf_normal_slots, 4) slots immediately (zero multi-hop delay
-    // on short/medium waves); woken workers cascade-wake remaining sleeping E-core slots on large waves.
+    // on short/medium batches); woken workers cascade-wake remaining sleeping E-core slots on large batches.
     const int32_t wake_count = ComputeMainWakeCap(
         count, num_slots, g_perf_normal_slots, g_cfg.worker_wake_cascade && g_scout_hooked);
     (void)WakeWorkerSlotsBounded(slots, num_slots, wake_count, g_fn_worker_wake_slot);
@@ -1098,7 +1098,7 @@ int32_t WakeWorkerSlotsBoundedForTest(uint8_t* slots,
 }
 
 bool RunThreadPoolUnitTests() {
-    // Wave E3-4: WorkerWakeN two-pass O(W) state machine & P-core-first ordering
+    // WorkerWakeN two-pass O(W) state machine & P-core-first ordering
     constexpr int32_t kW = 6;
     alignas(16) uint8_t slots_mem[kW * 0xA0u]{};
     static int32_t s_wake_order[16]{};
@@ -1128,7 +1128,7 @@ bool RunThreadPoolUnitTests() {
         reset_slots(init);
         const int32_t w = WakeWorkerSlotsBounded(slots_mem, kW, 3, mock_wake);
         if (w != 3 || s_wake_cnt != 3 || s_wake_order[0] != 1 || s_wake_order[1] != 4 || s_wake_order[2] != 0) {
-            printf("[FAIL] Wave E3-4 WorkerWakeN case1 w=%d cnt=%d ord=[%d,%d,%d]\n",
+            printf("[FAIL] WorkerWakeN case1 w=%d cnt=%d ord=[%d,%d,%d]\n",
                    w, s_wake_cnt, s_wake_order[0], s_wake_order[1], s_wake_order[2]);
             return false;
         }
@@ -1140,7 +1140,7 @@ bool RunThreadPoolUnitTests() {
         reset_slots(init);
         const int32_t w = WakeWorkerSlotsBounded(slots_mem, kW, 5, mock_wake);
         if (w != 0 || s_wake_cnt != 0) {
-            printf("[FAIL] Wave E3-4 WorkerWakeN case2 (all notified) w=%d cnt=%d\n", w, s_wake_cnt);
+            printf("[FAIL] WorkerWakeN case2 (all notified) w=%d cnt=%d\n", w, s_wake_cnt);
             return false;
         }
     }
@@ -1153,52 +1153,52 @@ bool RunThreadPoolUnitTests() {
         if (w != 4 || s_wake_cnt != 4 ||
             s_wake_order[0] != 2 || s_wake_order[1] != 5 ||
             s_wake_order[2] != 0 || s_wake_order[3] != 3) {
-            printf("[FAIL] Wave E3-4 WorkerWakeN case3 w=%d cnt=%d\n", w, s_wake_cnt);
+            printf("[FAIL] WorkerWakeN case3 w=%d cnt=%d\n", w, s_wake_cnt);
             return false;
         }
     }
 
-    // Wave E4-3 Case 4: WorkerWake(mode=0) wakes at most 1 SLEEPING slot P-core-first
+    // Case 4: WorkerWake(mode=0) wakes at most 1 SLEEPING slot P-core-first
     {
         const uint8_t init[kW] = { 0u, 0u, 1u, 1u, 1u, 0u };
         reset_slots(init);
         const int32_t w = WakeWorkerMode0Bounded(slots_mem, kW, mock_wake);
         if (w != 1 || s_wake_cnt != 1 || s_wake_order[0] != 2) {
-            printf("[FAIL] Wave E4-3 WorkerWake mode=0 case4 w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
+            printf("[FAIL] WorkerWake mode=0 case4 w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
             return false;
         }
     }
 
-    // Wave E4-3 Case 5: WorkerWake(mode=0) with 0 SLEEPING and >=1 NOTIFIED -> wakes 0 (kills wake-all storm!)
+    // Case 5: WorkerWake(mode=0) with 0 SLEEPING and >=1 NOTIFIED -> wakes 0 (kills wake-all storm!)
     {
         const uint8_t init[kW] = { 0u, 0u, 2u, 0u, 0u, 0u };
         reset_slots(init);
         const int32_t w = WakeWorkerMode0Bounded(slots_mem, kW, mock_wake);
         if (w != 0 || s_wake_cnt != 0) {
-            printf("[FAIL] Wave E4-3 WorkerWake mode=0 case5 (notified present) w=%d cnt=%d\n", w, s_wake_cnt);
+            printf("[FAIL] WorkerWake mode=0 case5 (notified present) w=%d cnt=%d\n", w, s_wake_cnt);
             return false;
         }
     }
 
-    // Wave E4-3 Case 6: WorkerWake(mode=0) with all ACTIVE(0) -> wakes ONLY 1 (slot 0), NEVER all W!
+    // Case 6: WorkerWake(mode=0) with all ACTIVE(0) -> wakes ONLY 1 (slot 0), NEVER all W!
     {
         const uint8_t init[kW] = { 0u, 0u, 0u, 0u, 0u, 0u };
         reset_slots(init);
         const int32_t w = WakeWorkerMode0Bounded(slots_mem, kW, mock_wake);
         if (w != 1 || s_wake_cnt != 1 || s_wake_order[0] != 0) {
-            printf("[FAIL] Wave E4-3 WorkerWake mode=0 case6 (all active) w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
+            printf("[FAIL] WorkerWake mode=0 case6 (all active) w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
             return false;
         }
     }
 
-    // Wave E6-4 Case 7: Demand-bounded CascadeWakeDemandBounded
+    // Case 7: Demand-bounded CascadeWakeDemandBounded
     // 7a: rem=0 -> wakes 0
     {
         const uint8_t init[kW] = { 1u, 1u, 1u, 1u, 1u, 1u };
         reset_slots(init);
         const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 0, mock_wake);
         if (w != 0 || s_wake_cnt != 0) {
-            printf("[FAIL] Wave E6-4 CascadeWake case7a (rem=0) w=%d cnt=%d\n", w, s_wake_cnt);
+            printf("[FAIL] CascadeWake case7a (rem=0) w=%d cnt=%d\n", w, s_wake_cnt);
             return false;
         }
     }
@@ -1208,7 +1208,7 @@ bool RunThreadPoolUnitTests() {
         reset_slots(init);
         const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 1, mock_wake);
         if (w != 1 || s_wake_cnt != 1 || s_wake_order[0] != 1) {
-            printf("[FAIL] Wave E6-4 CascadeWake case7b (rem=1,notified=0) w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
+            printf("[FAIL] CascadeWake case7b (rem=1,notified=0) w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
             return false;
         }
     }
@@ -1218,7 +1218,7 @@ bool RunThreadPoolUnitTests() {
         reset_slots(init);
         const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 1, mock_wake);
         if (w != 0 || s_wake_cnt != 0) {
-            printf("[FAIL] Wave E6-4 CascadeWake case7c (rem=1,notified=1) w=%d cnt=%d\n", w, s_wake_cnt);
+            printf("[FAIL] CascadeWake case7c (rem=1,notified=1) w=%d cnt=%d\n", w, s_wake_cnt);
             return false;
         }
     }
@@ -1228,7 +1228,7 @@ bool RunThreadPoolUnitTests() {
         reset_slots(init);
         const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 5, mock_wake);
         if (w != 2 || s_wake_cnt != 2 || s_wake_order[0] != 1 || s_wake_order[1] != 3) {
-            printf("[FAIL] Wave E6-4 CascadeWake case7d (rem=5,notified=2) w=%d cnt=%d ord=[%d,%d]\n", w, s_wake_cnt, s_wake_order[0], s_wake_order[1]);
+            printf("[FAIL] CascadeWake case7d (rem=5,notified=2) w=%d cnt=%d ord=[%d,%d]\n", w, s_wake_cnt, s_wake_order[0], s_wake_order[1]);
             return false;
         }
     }
@@ -1238,7 +1238,7 @@ bool RunThreadPoolUnitTests() {
         reset_slots(init);
         const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 3, mock_wake);
         if (w != 0 || s_wake_cnt != 0) {
-            printf("[FAIL] Wave E6-4 CascadeWake case7e (rem=3,notified=4) w=%d cnt=%d\n", w, s_wake_cnt);
+            printf("[FAIL] CascadeWake case7e (rem=3,notified=4) w=%d cnt=%d\n", w, s_wake_cnt);
             return false;
         }
     }
@@ -1248,24 +1248,24 @@ bool RunThreadPoolUnitTests() {
         reset_slots(init);
         const int32_t w = CascadeWakeDemandBounded(slots_mem, kW, 3, mock_wake);
         if (w != 1 || s_wake_cnt != 1 || s_wake_order[0] != 1) {
-            printf("[FAIL] Wave E6-4 CascadeWake case7f (rem=3,notified=2) w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
+            printf("[FAIL] CascadeWake case7f (rem=3,notified=2) w=%d cnt=%d ord0=%d\n", w, s_wake_cnt, s_wake_order[0]);
             return false;
         }
     }
 
-    // Wave E4+ Case 8: P-core immediate wake cap (min(count, max(perf_slots, 4)))
+    // Case 8: P-core immediate wake cap (min(count, max(perf_slots, 4)))
     {
         if (ComputeMainWakeCap(16, 16, 7u, true)  != 7 ||
             ComputeMainWakeCap(5,  16, 7u, true)  != 5 ||
             ComputeMainWakeCap(16, 16, 2u, true)  != 4 ||
             ComputeMainWakeCap(16, 16, 8u, true)  != 8 ||
             ComputeMainWakeCap(16, 16, 7u, false) != 16) {
-            printf("[FAIL] Wave E4+ ComputeMainWakeCap case8 mismatch\n");
+            printf("[FAIL] ComputeMainWakeCap case8 mismatch\n");
             return false;
         }
     }
 
-    printf("[PASS] ThreadPool unit tests (Wave E3-4 WorkerWakeN + Wave E4+ WorkerWake mode=0 & P-Core Immediate/E-Core Cascade)\n");
+    printf("[PASS] ThreadPool unit tests (WorkerWakeN + WorkerWake mode=0 & P-Core Immediate/E-Core Cascade)\n");
     return true;
 }
 

@@ -93,8 +93,9 @@ FnMetaEffTt    g_orig_meta_eff_tt    = nullptr;
 
 thread_local uint32_t t_meta_eval_depth = 0u;
 
-bool g_flag_mutators_hooked  = false;
-bool g_trade_coalesce_active = false;
+bool g_flag_mutators_hooked      = false;
+bool g_trade_coalesce_active     = false;
+bool g_meta_eval_guards_installed = false;
 
 // Global epochs & telemetry counters (full 64B cache-line isolated to prevent cross-core false sharing
 // and prevent MSVC linker from packing hot read-only pointers into dirty atomic tails)
@@ -1021,6 +1022,7 @@ struct L2JitEntry {
     std::atomic<uintptr_t> code_ptr{0u}; // 0 = empty, 1 = uncompilable sentinel, >1 = RX fn
     uintptr_t              self_ptr       = 0u;
     uintptr_t              arr_ptr        = 0u;
+    uint64_t               child_fp       = 0u; // child ptr + vtable + first 16B payload fingerprint (ABA shield)
     uint32_t               epoch_and_mode = 0u;
     uint32_t               pad_           = 0u;
 };
@@ -1101,6 +1103,46 @@ __forceinline size_t HashL2Set(uintptr_t self_ptr, uint8_t mode) noexcept {
     return static_cast<size_t>((x * 0x9E3779B97F4A7C15ULL) >> 50) & kL2SetMask;
 }
 
+// Fast 64-bit child-node fingerprint over arr[0..count-1] (child ptr, vtable, first 16B payload).
+// Returns false on invalid/stack pointers or count > kMaxNodes to force an immediate L2 bypass.
+__forceinline bool ComputeTriggerChildFingerprint(const uint8_t* const* arr,
+                                                  int32_t count,
+                                                  uint64_t& out_fp) noexcept {
+    if (!arr || count <= 0 || count > static_cast<int32_t>(L2CompileCtx::kMaxNodes)) {
+        return false;
+    }
+    uint64_t h = 0xCBF29CE484222325ULL ^
+                 (static_cast<uint64_t>(static_cast<uint32_t>(count)) * 0x9E3779B97F4A7C15ULL);
+    for (int32_t i = 0; i < count; ++i) {
+        const uint8_t* const c = arr[i];
+        const uintptr_t cu = reinterpret_cast<uintptr_t>(c);
+        if (cu < 0x10000ULL || IsPointerOnCurrentStack(cu)) {
+            return false;
+        }
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(c);
+        if (vt < 0x10000ULL) {
+            return false;
+        }
+        const uint64_t p1 = *reinterpret_cast<const uint64_t*>(c + 8u);
+        const uint64_t p2 = *reinterpret_cast<const uint64_t*>(c + 16u);
+        h ^= static_cast<uint64_t>(cu);
+        h *= 0x100000001B3ULL;
+        h ^= static_cast<uint64_t>(vt);
+        h *= 0x100000001B3ULL;
+        h ^= p1;
+        h *= 0x100000001B3ULL;
+        h ^= p2;
+        h *= 0x100000001B3ULL;
+    }
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31;
+    out_fp = (h != 0ULL) ? h : 1ULL;
+    return true;
+}
+
 uint8_t EvalBoolTriggerHoisted(const uint8_t* const* arr, int32_t count, uint8_t mode, void* scope) noexcept {
     for (int32_t i = 0; i < count; ++i) {
         const uint8_t* const ch = arr[i];
@@ -1125,7 +1167,8 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                               size_t set_idx,
                               uintptr_t arr,
                               int32_t count,
-                              uint32_t cur_epoch) {
+                              uint32_t cur_epoch,
+                              uint64_t cur_fp) {
     const uintptr_t sp = reinterpret_cast<uintptr_t>(self);
     L2HotFilterMG2& hf = g_l2_hot_filter[set_idx];
     const uint16_t hits = hf.RecordAndCheck(sp, kL2HotThreshold);
@@ -1138,9 +1181,10 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
         const uint32_t lock_epoch = g_session_epoch.load(std::memory_order_acquire);
         if (lock_epoch == cur_epoch) {
             L2JitSet& set = g_l2_table[set_idx];
-            int empty_way = -1;
-            int sentinel_way = -1;
-            int found_way = -1;
+            int empty_way     = -1;
+            int stale_aba_way = -1;
+            int sentinel_way  = -1;
+            int found_way     = -1;
             for (int w = 0; w < static_cast<int>(kL2Ways); ++w) {
                 const uintptr_t cp = set.ways[w].code_ptr.load(std::memory_order_relaxed);
                 if (cp == 0u) {
@@ -1151,8 +1195,12 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                 } else if (set.ways[w].self_ptr == sp && set.ways[w].arr_ptr == arr &&
                            set.ways[w].count == static_cast<uint32_t>(count) &&
                            set.ways[w].epoch_and_mode == em) {
-                    found_way = w;
-                    break;
+                    if (set.ways[w].child_fp == cur_fp) {
+                        found_way = w;
+                        break;
+                    }
+                    // Address recycled with different children (ABA): reclaim this stale slot.
+                    if (stale_aba_way < 0) stale_aba_way = w;
                 } else if (cp == 1u && sentinel_way < 0) {
                     // Uncompilable sentinel slot can be reclaimed if a hot compilable sibling arrives
                     sentinel_way = w;
@@ -1163,17 +1211,26 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                 const uintptr_t cp = set.ways[found_way].code_ptr.load(std::memory_order_relaxed);
                 if (cp > 1u) compiled_fn = reinterpret_cast<FnBoolTrigEval>(cp);
             } else {
-                const int target_way = (empty_way >= 0) ? empty_way : sentinel_way;
+                const int target_way = (stale_aba_way >= 0) ? stale_aba_way
+                                     : ((empty_way >= 0) ? empty_way : sentinel_way);
                 if (target_way >= 0) {
                     uint32_t inlined = 0u;
                     compiled_fn = CompileBoolTriggerL2(reinterpret_cast<const uint8_t*>(self), mode, inlined);
-                    if (compiled_fn || empty_way >= 0) {
+                    uint64_t verify_fp = 0u;
+                    const bool fp_stable = ComputeTriggerChildFingerprint(
+                        reinterpret_cast<const uint8_t* const*>(arr), count, verify_fp) &&
+                        (verify_fp == cur_fp);
+                    if (!fp_stable) {
+                        compiled_fn = nullptr;
+                    }
+                    if (compiled_fn || empty_way >= 0 || stale_aba_way >= 0) {
                         L2JitEntry& slot = set.ways[target_way];
                         slot.seq.fetch_add(1u, std::memory_order_acq_rel);
                         slot.code_ptr.store(0u, std::memory_order_release);
                         slot.self_ptr       = sp;
                         slot.arr_ptr        = arr;
                         slot.count          = static_cast<uint32_t>(count);
+                        slot.child_fp       = cur_fp;
                         slot.epoch_and_mode = em;
                         if (compiled_fn) {
                             slot.code_ptr.store(reinterpret_cast<uintptr_t>(compiled_fn), std::memory_order_release);
@@ -1570,6 +1627,16 @@ void InstallKswiJitHooks(uintptr_t base,
         }
     }
 
+    InstallMetaEvalGuardHooks(base, sigs, hooks_installed, hooks_failed);
+}
+
+void InstallMetaEvalGuardHooks(uintptr_t base,
+                               const hoi4_sigs::ResolvedSigs& sigs,
+                               uint32_t& hooks_installed,
+                               uint32_t& hooks_failed) {
+    if (g_meta_eval_guards_installed || !base) return;
+    g_meta_eval_guards_installed = true;
+
     if (sigs.rva_meta_trig_eval && sigs.near_meta_trig_eval >= 5u) {
         InstallOneHook(base, "HOI4_MetaTriggerEval",
                        sigs.rva_meta_trig_eval, sigs.near_meta_trig_eval,
@@ -1630,6 +1697,7 @@ void OnKswiJitSessionReset() {
             slot.self_ptr       = 0u;
             slot.arr_ptr        = 0u;
             slot.count          = 0u;
+            slot.child_fp       = 0u;
             slot.epoch_and_mode = 0u;
             slot.seq.fetch_add(1u, std::memory_order_release);
         }
@@ -1717,12 +1785,19 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         }
     }
 
+    uint64_t cur_fp = 0u;
+    if (!ComputeTriggerChildFingerprint(reinterpret_cast<const uint8_t* const*>(arr), count, cur_fp)) {
+        return orig_fn ? orig_fn(self, scope)
+                       : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
+    }
+
     const uint32_t cur_epoch = g_session_epoch.load(std::memory_order_acquire);
     const uint32_t em        = (cur_epoch << 2) | (static_cast<uint32_t>(mode) & 3u);
     const size_t   set_idx   = HashL2Set(sp, mode);
     const L2JitSet& set      = g_l2_table[set_idx];
 
-    bool saw_empty = false;
+    bool saw_empty     = false;
+    bool saw_stale_aba = false;
     for (size_t w = 0u; w < kL2Ways; ++w) {
         const L2JitEntry& e = set.ways[w];
         const uint32_t s0 = e.seq.load(std::memory_order_acquire);
@@ -1733,6 +1808,7 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         const uintptr_t e_self = e.self_ptr;
         const uintptr_t e_arr  = e.arr_ptr;
         const uint32_t  e_cnt  = e.count;
+        const uint64_t  e_fp   = e.child_fp;
         const uint32_t  e_em   = e.epoch_and_mode;
         std::atomic_thread_fence(std::memory_order_acquire);
         if (e.seq.load(std::memory_order_relaxed) != s0) {
@@ -1747,6 +1823,10 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         }
         if (e_self == sp && e_arr == arr &&
             e_cnt == static_cast<uint32_t>(count) && e_em == em) {
+            if (e_fp != cur_fp) {
+                saw_stale_aba = true;
+                continue;
+            }
             if (fn > 1u) {
                 thread_local uint64_t t_l2_hits = 0u;
                 const uint64_t lh = ++t_l2_hits;
@@ -1761,8 +1841,8 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         }
     }
 
-    if (saw_empty) {
-        return EvalBoolTriggerL2Cold(self, scope, mode, orig_fn, set_idx, arr, count, cur_epoch);
+    if (saw_empty || saw_stale_aba) {
+        return EvalBoolTriggerL2Cold(self, scope, mode, orig_fn, set_idx, arr, count, cur_epoch, cur_fp);
     }
     return orig_fn ? orig_fn(self, scope)
                    : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
@@ -1814,6 +1894,7 @@ void ShutdownKswiJit(bool process_terminating) noexcept {
             slot.self_ptr       = 0u;
             slot.arr_ptr        = 0u;
             slot.count          = 0u;
+            slot.child_fp       = 0u;
             slot.epoch_and_mode = 0u;
             slot.seq.fetch_add(1u, std::memory_order_release);
         }
@@ -2290,7 +2371,144 @@ bool RunKswiJitUnitTests() {
         }
     }
 
+    if (!RunL2JitTransientAbaRegressionTest()) {
+        return false;
+    }
+
     return true;
+}
+
+bool RunL2JitTransientAbaRegressionTest() {
+    OnKswiJitSessionReset();
+    const uintptr_t prev_lo = g_host_lo;
+    const uintptr_t prev_hi = g_host_hi;
+    const uintptr_t prev_v3 = g_addr_trigger_is_valid;
+    const uintptr_t prev_rf = g_addr_trig_ret_false;
+    const uintptr_t prev_rz = g_addr_trig_req_zero;
+
+    g_host_lo               = 0u;
+    g_host_hi               = 0u;
+    g_addr_trigger_is_valid = reinterpret_cast<uintptr_t>(&MockLeafEval);
+    g_addr_trig_ret_false   = reinterpret_cast<uintptr_t>(&MockRetFalse);
+    g_addr_trig_req_zero    = reinterpret_cast<uintptr_t>(&MockReqZero);
+
+    struct AbaNode {
+        void**   vtable;
+        uint64_t payload0; // +0x08
+        uint64_t payload1; // +0x10
+        int*     counter;  // +0x18
+        uint8_t  ret_val;  // +0x20
+    };
+
+    static auto eval_old = +[](void* self, void*) noexcept -> uint8_t {
+        auto* n = reinterpret_cast<AbaNode*>(self);
+        if (n->counter) ++(*n->counter);
+        return n->ret_val;
+    };
+    static auto eval_new = +[](void* self, void*) noexcept -> uint8_t {
+        auto* n = reinterpret_cast<AbaNode*>(self);
+        if (n->counter) ++(*n->counter);
+        return 1u;
+    };
+    static int s_bypass_calls = 0;
+    static auto orig_bypass_fn = +[](void*, void*) noexcept -> uint8_t {
+        ++s_bypass_calls;
+        return 1u;
+    };
+
+    void* vtbl_old[24]{};
+    vtbl_old[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vtbl_old[3]  = reinterpret_cast<void*>(eval_old);
+    vtbl_old[14] = reinterpret_cast<void*>(&MockReqZero);
+    vtbl_old[22] = reinterpret_cast<void*>(eval_old);
+
+    void* vtbl_new[24]{};
+    vtbl_new[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vtbl_new[3]  = reinterpret_cast<void*>(eval_new);
+    vtbl_new[14] = reinterpret_cast<void*>(&MockReqZero);
+    vtbl_new[22] = reinterpret_cast<void*>(eval_new);
+
+    int old_calls = 0;
+    int new_calls = 0;
+    int c1_calls  = 0;
+
+    auto* child_old = new AbaNode{vtbl_old, 0x11111111ULL, 0x22222222ULL, &old_calls, 0u};
+    auto* child_new = new AbaNode{vtbl_old, 0x11111111ULL, 0x22222222ULL, &new_calls, 1u};
+    auto* child_1   = new AbaNode{vtbl_old, 0x33333333ULL, 0x44444444ULL, &c1_calls,  1u};
+    auto* children  = new void*[2]{child_old, child_1};
+
+    auto* root = new uint8_t[0x40]{};
+    *reinterpret_cast<void***>(root + 0x00) = vtbl_old;
+    *reinterpret_cast<void***>(root + 0x08) = children;
+    *reinterpret_cast<int32_t*>(root + 0x14) = 2;
+
+    const uint64_t comp0 = g_stat_l2_jit_compiled.load(std::memory_order_relaxed);
+    bool ok = true;
+
+    // 1. Warm & compile (root, children, count=2, mode=AND) -> returns 0 via child_old
+    for (int i = 0; i < 12; ++i) {
+        if (EvalBoolTriggerL2Jit(root, nullptr, 0u, nullptr) != 0u) ok = false;
+    }
+    if (g_stat_l2_jit_compiled.load(std::memory_order_relaxed) != comp0 + 1u) {
+        ok = false;
+    }
+
+    // 2. ABA Case A: EXACT same (root, children, count, epoch), swap child pointer arr[0] -> child_new.
+    //    Stale JIT code baked child_old; child_fp MUST miss and never invoke child_old!
+    old_calls = 0;
+    new_calls = 0;
+    children[0] = child_new;
+    if (EvalBoolTriggerL2Jit(root, nullptr, 0u, nullptr) != 1u || old_calls != 0 || new_calls != 1) {
+        ok = false;
+    }
+
+    // 3. ABA Case B: EXACT same (root, children, arr[0]==child_old, count, epoch), swap child vtable!
+    //    Re-point arr[0] back to child_old, change its vtable to vtbl_new (returns 1u).
+    //    Stale JIT code baked eval_old; child_fp MUST miss and invoke vtbl_new[3] instead!
+    old_calls = 0;
+    children[0] = child_old;
+    child_old->vtable = vtbl_new;
+    if (EvalBoolTriggerL2Jit(root, nullptr, 0u, nullptr) != 1u || old_calls != 1) {
+        ok = false;
+    }
+
+    // 4. ABA Case C: EXACT same (root, children, arr[0]==child_old, vtable==vtbl_old, count, epoch),
+    //    change first 16B payload at child+0x08/+0x10 and return value -> MUST NOT hit stale JIT!
+    child_old->vtable   = vtbl_old;
+    child_old->ret_val  = 1u;
+    child_old->payload0 = 0xDEADBEEFCAFEBABEULL;
+    old_calls = 0;
+    c1_calls  = 0;
+    // Compile with payload0=0xDEADBEEFCAFEBABE (returns 1u), then mutate payload1 & ret_val=0u
+    for (int i = 0; i < 12; ++i) {
+        if (EvalBoolTriggerL2Jit(root, nullptr, 0u, nullptr) != 1u) ok = false;
+    }
+    child_old->payload1 = 0x5555AAAA5555AAAAULL;
+    child_old->ret_val  = 0u;
+    if (EvalBoolTriggerL2Jit(root, nullptr, 0u, nullptr) != 0u) {
+        ok = false;
+    }
+
+    // 5. ABA Case D: Invalid child pointer (< 0x10000) MUST bypass L2 safely without dereferencing it.
+    s_bypass_calls = 0;
+    children[0] = reinterpret_cast<void*>(0x1000ULL);
+    if (EvalBoolTriggerL2Jit(root, nullptr, 0u, orig_bypass_fn) != 1u || s_bypass_calls != 1) {
+        ok = false;
+    }
+
+    OnKswiJitSessionReset();
+    g_host_lo               = prev_lo;
+    g_host_hi               = prev_hi;
+    g_addr_trigger_is_valid = prev_v3;
+    g_addr_trig_ret_false   = prev_rf;
+    g_addr_trig_req_zero    = prev_rz;
+
+    delete[] root;
+    delete[] children;
+    delete child_old;
+    delete child_new;
+    delete child_1;
+    return ok;
 }
 
 } // namespace hoi4_accel

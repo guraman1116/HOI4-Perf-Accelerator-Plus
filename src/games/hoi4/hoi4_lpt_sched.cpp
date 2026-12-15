@@ -729,7 +729,7 @@ void __fastcall DetourLambdaTradeP2(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_trade_p2, g_orig_lambda_trade_p2, g_fb_trade_p2, false);
 }
 
-// Wave E1-A + E4-1: TradeEligibleScan P1 (0x001CFCF0 / 0x0020D810 / 0x001DDE70)
+// TradeEligibleScan P1 (0x001CFCF0 / 0x0020D810 / 0x001DDE70)
 // StaticShadowSteal LPT over countries + worker-batched spinlock flush + L1 transposed ti_pos bitmatrix.
 void __fastcall DetourParForTradeP1(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {

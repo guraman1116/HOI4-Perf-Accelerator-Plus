@@ -1321,7 +1321,7 @@ __forceinline uint32_t SparseSetIdxOfSlot(const SparseRetainSlot* slot) noexcept
     return static_cast<uint32_t>(slot - g_sparse_retain_tbl) >> 2u;
 }
 
-// Wave E4-6: 4-way set-associative lookup (max 4 probes, zero tombstone issue!).
+// 4-way set-associative lookup (max 4 probes, zero tombstone issue!).
 // Finds an active slot matching `sparse_ptr` and transitions it 2 -> 1 (exclusive lock).
 // Caller MUST restore `state` to 2 (active) or 0 (free) with release ordering.
 SparseRetainSlot* FindActiveSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
@@ -2523,7 +2523,7 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
         slot->state.store(2u, std::memory_order_release);
         if (!was_active) {
             g_sparse_retain_active_cnt.fetch_add(1, std::memory_order_release);
-            // Wave E6-5: Only bump per-set generation on 0->2 registration (invalidates prior negative TLS hits
+            // Only bump per-set generation on 0->2 registration (invalidates prior negative TLS hits
             // in this set). Steady-state 2->1->2 updates perform ZERO global/set atomic RMWs!
             g_sparse_set_gen[SparseSetIdxOfSlot(slot)].gen.fetch_add(1u, std::memory_order_acq_rel);
         }
@@ -2568,7 +2568,7 @@ struct SparseTlsCacheEntry {
 
 bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) noexcept {
     if (!sparse_data || sz < 0) return false;
-    // Wave E4-6: 1-cycle early-out when no sparse maps are currently retained (read-only in steady state)
+    // 1-cycle early-out when no sparse maps are currently retained (read-only in steady state)
     if (g_sparse_retain_active_cnt.load(std::memory_order_acquire) <= 0) {
         IncSparseNegHitBatched();
         return false;
@@ -2588,7 +2588,7 @@ bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) n
         SparseTlsCacheEntry& e = t_sp_cache[c];
         if (e.ptr == self_u) {
             if (e.slot_idx >= 0) {
-                // Wave E6-5: Direct slot validation on positive hits — ZERO global/set generation loads!
+                // Direct slot validation on positive hits — ZERO global/set generation loads!
                 const SparseRetainSlot& s = g_sparse_retain_tbl[static_cast<uint32_t>(e.slot_idx)];
                 if (s.state.load(std::memory_order_acquire) == 2u &&
                     s.sparse_ptr.load(std::memory_order_relaxed) == self_u) {
@@ -2597,7 +2597,7 @@ bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) n
                 }
                 e.ptr = 0u; // Slot was freed/reassigned/locked -> clear stale TLS entry and re-probe set
             } else {
-                // Wave E6-5: Per-set generation check on negative hits (zero cross-set invalidation!)
+                // Per-set generation check on negative hits (zero cross-set invalidation!)
                 const uint32_t set_idx = SparseSetIdx(self_u);
                 if (e.set_gen == g_sparse_set_gen[set_idx].gen.load(std::memory_order_acquire)) {
                     IncSparseNegHitBatched();
@@ -2609,7 +2609,7 @@ bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) n
     }
 
     if (!found) {
-        // Wave E4-6 / E6-5: 4-way set-associative lookup bracketed by per-set generation snapshot.
+        // 4-way set-associative lookup bracketed by per-set generation snapshot.
         const uint32_t set_idx  = SparseSetIdx(self_u);
         const uint32_t base_idx = set_idx << 2u;
         const uint64_t gen_before = g_sparse_set_gen[set_idx].gen.load(std::memory_order_acquire);
@@ -3414,7 +3414,7 @@ bool RunSupplyPwchUnitTests() {
             DestroySparseElemInner(dense + 0 * 0xD8);
         }
 
-        // Wave E4-6: 4-way set-associative + 2-entry TLS negative cache + immediate invalidation on register
+        // 4-way set-associative + 2-entry TLS negative cache + immediate invalidation on register
         {
             alignas(64) uint8_t unreg_sp[0x80]{};
             alignas(64) uint8_t unreg_dense[0xD8]{};
@@ -3457,7 +3457,7 @@ bool RunSupplyPwchUnitTests() {
             }
             DestroySparseElemInner(dense);
 
-            // Wave E6-5: Per-set generation + direct slot validation (zero stale positive/negative hits across
+            // Per-set generation + direct slot validation (zero stale positive/negative hits across
             // steady-state reset, remove/grow, slot reuse, and negative->positive transition!)
             {
                 // 1) Register `sparse` with 2 elements

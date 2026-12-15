@@ -8648,7 +8648,7 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     }
                     if (best_cnt == 1u && best_fn) {
                         out.rva_entity_quadtree_upd = best_fn;
-                        // Wave E1-B: Derive FindLocatorOrBone (0x02392D40) and FindBoneByName (0x0243ACD0)
+                        // Derive FindLocatorOrBone (0x02392D40) and FindBoneByName (0x0243ACD0)
                         // 0-RVA directly from CEntityQuadTree::Update -> 0x22EE8C0 -> 0x2392D40 -> 0x243ACD0!
                         const uint8_t* const qp = pe.RvaToPtr(best_fn, 0x800u);
                         if (qp) {
@@ -8975,7 +8975,7 @@ void ResolveWaveDHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
         }
     }
 
-    // --- Wave D2 live-XRay hotspots (0-RVA, 100% bit-exact) ---
+    // --- Gradient border, case-insensitive RH lookup, supply dist & sort hotspots (0-RVA, 100% bit-exact) ---
 
     // 6. H3: Case-insensitive FNV-1a 32-bit Robin Hood string table lookup (0x2547D20, Freeze Spike #7)
     static constexpr uint8_t kPatCiRhLookup[] = {
@@ -9075,7 +9075,7 @@ void ResolveWaveDHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
         out.rva_sup_node_stable_sort = fn_sup_sort;
     }
 
-    // --- Wave E1 hotspots (0-RVA, 100% bit-exact) ---
+    // --- Parallel lambda, 3D attachment lookup & land A* hotspots (0-RVA, 100% bit-exact) ---
 
     // 10. E1-A: CArmy/CTaskForce PdxParallelForMemberFn lambda (0x0020D460, 1.035s lock-xadd self)
     static constexpr uint8_t kPatArmyMemberLambda[] = {
@@ -9115,7 +9115,7 @@ void ResolveWaveDHotspots(const sig_engine::PeView& pe, ResolvedSigs& out) {
         }
     }
 
-    // --- Wave E2 hotspots (0-RVA, 100% bit-exact) ---
+    // --- Combat, frontline, border, supply-dist & BFS hotspots (0-RVA, 100% bit-exact) ---
 
     // E2-P1: CArmy::CalcOrgRegain unconditional CTriggerScope skip (0x00CE3830 / 0x00CE4AE5)
     static constexpr uint8_t kPatOrgScopeAnchor[] = {

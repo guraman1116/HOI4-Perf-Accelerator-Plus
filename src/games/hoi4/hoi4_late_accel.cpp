@@ -42,7 +42,7 @@ using FnRailwayAStar     = uint8_t(__fastcall*)(
     int32_t max_prov_id, int32_t max_depth, void* ctx,
     FnRailEdgePred edge_pred, FnRailEdgeCost edge_cost, FnRailOnSuccess on_success);
 
-// Wave D live-XRay hotspot signatures
+// Supply/scope/tag hotspot signatures
 using FnSupParLambda       = void(__fastcall*)(void* task_wrap);
 using FnSupLambda6Callee   = uint8_t(__fastcall*)(uint8_t* node);
 using FnSupLambda4Callee   = void(__fastcall*)(uint8_t* data_elem, const uint8_t* sup_obj, uint8_t* node);
@@ -56,13 +56,13 @@ using FnMctEvalDynTag      = void*(__fastcall*)(uint8_t* dyn_obj, void* out_tag,
 using FnMctResolveTag      = void*(__fastcall*)(uint8_t* tag_obj, void* out_tag, void* scope, uint8_t flag);
 using FnMctTagIdx          = uint32_t(__fastcall*)(const uint32_t* tag_ptr);
 
-// Wave D2 live-XRay hotspot signatures
+// Gradient border, CI RH lookup & supply distribution hotspot signatures
 using FnCaseInsensRHLookup = uint8_t**(__fastcall*)(const uint8_t* table, uint8_t** out_iter, const uint8_t* key_view);
 using FnGradBorderFill     = void(__fastcall*)(const uint8_t* self, const int32_t* range);
 using FnGradGetProvVCall   = const uint8_t*(__fastcall*)(void* map_sub, int32_t prov_id);
 using FnSupNodeStableSort  = void(__fastcall*)(const uint8_t* const* const* ctx_ptr, const int32_t* range);
 
-// Wave E1 signatures
+// Parallel lambda & Land A* signatures
 using FnVoidThis           = void(__fastcall*)(uint8_t* obj);
 using FnStratAirRangeBody  = void(__fastcall*)(void* cap_ptr, const int32_t* range);
 using FnLandAStar          = uint8_t(__fastcall*)(void* pathfinder, void* out_path, const uint8_t* query);
@@ -82,7 +82,7 @@ using FnLandStratSpeed     = int64_t*(__fastcall*)(int64_t* out_spd, const uint8
 using FnLandRelCanUse      = uint8_t(__fastcall*)(const uint8_t* rel);
 using FnLandReconstruct    = void(__fastcall*)(const void* goal_node, const void* nodes_base, void* out_path);
 
-// Wave E2 signatures
+// Combat, frontline, supply-dist & BFS signatures
 using FnSupCtry2Prov       = void(__fastcall*)(uint8_t* self);
 using FnSupCtry2Helper     = void(__fastcall*)(void* ctx, uint8_t* slot);
 using FnEquipValidChain    = uint8_t(__fastcall*)(const uint8_t* equip, void* country);
@@ -91,7 +91,7 @@ using FnEqScopeSetCtry     = void(__fastcall*)(void* scope, void* country, uint8
 using FnEqScopeDtor        = void(__fastcall*)(void* scope);
 using FnCalcStrengthRatio  = int64_t*(__fastcall*)(const uint8_t* obj, int64_t* out);
 
-// Wave E3-7 & E3-8 signatures
+// Production, SupplyFlowCollect & Arena40 signatures
 using FnProdHourlyUpdate   = void(__fastcall*)(uint8_t* prod);
 using FnProdEqValid        = uint8_t(__fastcall*)(const void* eq, const void* ctry_tag);
 using FnProdRemoveLines    = void(__fastcall*)(uint8_t* prod, const void* span, uint8_t flag);
@@ -147,7 +147,7 @@ const int32_t*          g_crt_locale_changed_slot    = nullptr;
 FnGradBorderFill        g_orig_grad_border_fill      = nullptr;
 FnSupNodeStableSort     g_orig_sup_node_stable_sort  = nullptr;
 
-// Wave E1 hooks & helpers
+// Parallel lambda & Land A* hooks & helpers
 FnSupParLambda          g_orig_army_member_lambda    = nullptr;
 FnSupParLambda          g_orig_strat_air_lambda      = nullptr;
 FnStratAirRangeBody     g_fn_strat_air_callee        = nullptr;
@@ -172,7 +172,7 @@ void*                   g_land_default_alloc         = nullptr;
 const int64_t*          g_land_strat_speed_mul       = nullptr;
 const int32_t*          g_land_mode5_war_mul         = nullptr;
 
-// Wave E2 hooks & helpers
+// Combat, frontline, supply-dist & BFS hooks & helpers
 FnSupCtry2Prov          g_orig_sup_ctry2_prov        = nullptr;
 FnSupCtry2Helper        g_fn_sup_ctry2_helper        = nullptr;
 const int64_t*          g_sup_ctry2_mul_slot         = nullptr;
@@ -195,7 +195,7 @@ alignas(64) std::atomic<uint64_t> g_e2_sup_ctry2_fast{0u};
 alignas(64) std::atomic<uint64_t> g_e2_eq_chain_fast{0u};
 alignas(64) std::atomic<uint64_t> g_e2_str_ratio_fast{0u};
 
-// Wave E3-7 & E3-8 hooks & helpers
+// Production, SupplyFlowCollect & Arena40 hooks & helpers
 FnProdHourlyUpdate      g_orig_prod_hourly_update    = nullptr;
 const int64_t*          g_prod_scale_global          = nullptr;
 FnProdEqValid           g_fn_prod_eq_valid           = nullptr;
@@ -258,7 +258,7 @@ __forceinline void IncE3ArenaZeroFast() noexcept {
     }
 }
 
-// Wave E4-4 & E4-10 hooks & helpers
+// UpdateSupply batched lambdas & CanProduce hooks & helpers
 using FnSupLambdaDeref       = uint8_t*(__fastcall*)(uint8_t* const* slot);
 using FnSupLambdaCtry1       = void(__fastcall*)(uint8_t* obj);
 using FnSupLambdaCtryUpd     = void(__fastcall*)(uint8_t* sub, uint8_t* elem);
@@ -1125,7 +1125,7 @@ uint8_t __fastcall DetourRailwayAStar(
 }
 
 // ============================================================================
-// Wave D Live-XRay Hotspots (270s HOI4 profile-driven, 100% bit-exact, 0-RVA)
+// Supply/Scope/Tag Hotspots (profile-driven, 100% bit-exact, 0-RVA)
 // ============================================================================
 
 // D2a: UpdateSupply lambda_6 (0x0F52610, 4.66s total / 4.40s = 94.4% pure lock-xadd self!)
@@ -1380,7 +1380,7 @@ uint8_t* __fastcall DetourFindTargetEntryByCountryTag(uint8_t* self, const uint3
 }
 
 // ============================================================================
-// Wave D2 — H3: Case-Insensitive FNV-1a 32-bit Robin Hood String Lookup
+// Case-Insensitive FNV-1a 32-bit Robin Hood String Lookup
 // Exact parity with hoi4+0x2547D20 -> 0x25585C0 -> 0x25E68F8 (_strnicmp) -> 0x25E68AC
 // ============================================================================
 __forceinline bool AsciiCaseInsensitiveEqNulStop(const char* a, const char* b, size_t n) noexcept {
@@ -1480,7 +1480,7 @@ uint8_t** __fastcall DetourCaseInsensitiveRHLookup(
 }
 
 // ============================================================================
-// Wave D2 — H1: CGradientBorder::CFillBufferThreaded (0x163BCC0)
+// CGradientBorder::CFillBufferThreaded (0x163BCC0)
 // Eliminates Pass 1 dead distance scan, all 9 IDIVs (incl. 2 per-pixel),
 // per-pixel lock/assert checks, and uses baseline SSE2 4-wide point distance
 // scan with 100% bit-exact IEEE-754 parity and zero-lock TLS scratch buffer.
@@ -1794,7 +1794,7 @@ void __fastcall DetourGradientBorderFill(const uint8_t* self, const int32_t* ran
 }
 
 // ============================================================================
-// Wave D2 — H2: Supply Distribution Loop W^X Micro-Stub (0x12B1AD0 in 0x12B0FF0)
+// Supply Distribution Loop W^X Micro-Stub (0x12B1AD0 in 0x12B0FF0)
 // Eliminates dead 64-bit idiv r14 on the last element of every inner loop
 // (100% of 1-source, 50% of 2-source, 33% of 3-source nodes) + adds exact
 // fast-paths (rcx==0, 32-bit unsigned div, power-of-2 shift) before idiv r14.
@@ -1958,7 +1958,7 @@ bool InstallSupplyDistIdivStub(
 }
 
 // ============================================================================
-// Wave D2 — Bonus: SupplyNode Dual std::stable_sort Worker (0x0F45A50)
+// SupplyNode Dual std::stable_sort Worker (0x0F45A50)
 // Eliminates up to 4x calls to CCountryTag::GetIndex (0xC0C530) per compare,
 // heap _get_temporary_buffer/free allocs, and memmove overhead; 100% stable!
 // ============================================================================
@@ -2224,7 +2224,7 @@ void __fastcall DetourSupplyNodeStableSort(
 }
 
 // ============================================================================
-// Wave E1-A: Missed lock-xadd Parallel Lambdas (0x0020D460 & 0x00CC8400)
+// Batched lock-xadd Parallel Lambdas (0x0020D460 & 0x00CC8400)
 // Eliminates stride=1 atomic contention across workers while preserving exact
 // element execution and balanced tail-stealing.
 // ============================================================================
@@ -2297,7 +2297,7 @@ void __fastcall DetourStratAirLambda(void* task_wrap) {
 }
 
 // ============================================================================
-// Wave E1-C: Land Pathfinding A* (0x00E9F680)
+// Land Pathfinding A* (0x00E9F680)
 // Eliminates per-call 320KB node-table zeroing, 13KB closed-array memset,
 // 213KB open-heap Alloc/Free, and thread-stack allocator overhead via O(1)
 // generation-stamped TLS buffers + 100% bit-exact vanilla binary min-heap!
@@ -2942,7 +2942,7 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
 }
 
 // ============================================================================
-// Wave E2 — P1: CArmy::CalcOrgRegain Unconditional CTriggerScope Skip (0x0CE4AE5)
+// CArmy::CalcOrgRegain Unconditional CTriggerScope Skip (0x0CE4AE5)
 // Checks state->dynamic_modifiers ([rbx+0x7b0], count [rbx+0x7bc]) for any
 // entry matching org_dyn_mod_id (0x4D) BEFORE constructing CTriggerScope.
 // Preserves rbx, rcx, rdi, rsi, rbp, rsp, r12-r15; uses only scratch regs.
@@ -3108,7 +3108,7 @@ bool InstallOrgRegainScopeSkipStub(
 }
 
 // ============================================================================
-// Wave E2 — P2a: Player Frontline Dead Debug Loop Skip (0x01574B45..0x015756DC)
+// Player Frontline Dead Debug Loop Skip (0x01574B45..0x015756DC)
 // Runtime-verifies 0x001542E0 starts with ret / ret 0 before bypassing the
 // 2,967-byte zero-side-effect std::string formatting loop.
 // ============================================================================
@@ -3154,7 +3154,7 @@ bool InstallFrontlineDbgSkipStub(
 }
 
 // ============================================================================
-// Wave E2 — P2b: CRefPtr::_pPtr Zero-Frame Guarded Fast Patch (0x1564CD0/D50)
+// CRefPtr::_pPtr Zero-Frame Guarded Fast Patch (0x1564CD0/D50)
 // Replaces 18-byte prologue (push rbx; sub rsp, 0x30; cmp [flag], 0; mov rbx, rcx; je)
 // with zero-frame inline fastpath:
 //   cmp byte ptr [g_assert_enabled], 0; jne +4; mov rax, [rcx]; ret; jmp slow_stub
@@ -3224,7 +3224,7 @@ bool InstallRefPtrFastPatch(
 }
 
 // ============================================================================
-// Wave E2 — P4: Supply Country Consumer-to-Province Distribution (0x012B6200)
+// Supply Country Consumer-to-Province Distribution (0x012B6200)
 // 100% bit-exact zero-idiv fastpath + inlined tag_to_idx + exact tail order!
 // ============================================================================
 constexpr int64_t kE2FixedOne     = 100000LL;
@@ -3429,7 +3429,7 @@ void __fastcall DetourSupplyCtry2Prov(uint8_t* self) noexcept {
 }
 
 // ============================================================================
-// Wave E2 — P5a: Equipment Validity Chain (0x00CF5230)
+// Equipment Validity Chain (0x00CF5230)
 // Zero-frame fast walk when no ancestor has a non-empty trigger; lazily
 // constructs ONE reused CTriggerScope across triggered ancestors.
 // ============================================================================
@@ -3496,7 +3496,7 @@ uint8_t __fastcall DetourEquipValidChain(const uint8_t* equip, void* country) no
 }
 
 // ============================================================================
-// Wave E2 — P5b: Strength Ratio Zero-IDIV Leaf (0x00FFBDE0)
+// Strength Ratio Zero-IDIV Leaf (0x00FFBDE0)
 // 100% bit-exact including 0x7FFFFFFFFFFFFFFE overflow sentinel -> 100000!
 // ============================================================================
 thread_local uint32_t t_e2_str_ratio_batch = 0u;
@@ -3538,7 +3538,7 @@ int64_t* __fastcall DetourCalcStrengthRatio(const uint8_t* obj, int64_t* out) no
 }
 
 // ============================================================================
-// Wave E2 — P5c: OpenList BFS Ring-Buffer 5x idiv r15d -> Branchless cmove
+// OpenList BFS Ring-Buffer 5x idiv r15d -> Branchless cmove
 // ============================================================================
 uint32_t InstallOpenListIdivPatches(uintptr_t host_base, const uint32_t sites[5]) noexcept {
     static constexpr uint8_t kExpR14[29] = {
@@ -3694,7 +3694,7 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
 }
 
 // ============================================================================
-// Wave E3-7a: CProduction::HourlyUpdate (0x00EDFAC0)
+// CProduction::HourlyUpdate (0x00EDFAC0)
 //   - Stack-local tmp_buf[64] (heap fallback >64) eliminates TLS static guard +
 //     per-country CArray Alloc/Free in Loop 1.
 //   - Per-call 16-slot direct-mapped (eq_ptr -> valid) memo for constant country->tag
@@ -3926,7 +3926,7 @@ bool ValidateAndBindProdHourlyUpdate(uintptr_t host_base, const hoi4_sigs::Resol
 }
 
 // ============================================================================
-// Wave E3-7b: SupplyFlowCollect (0x0117F3D0)
+// SupplyFlowCollect (0x0117F3D0)
 //   - Deduplicates pure 0x7429B0(country) call (2 -> 1).
 //   - Hoists CCountryTag::GetIndex(country + 8) ONCE before both loops (was per-node!).
 //   - Preserves exact fixed-point FixedDiv100k + exact IPdxAllocator growth.
@@ -4086,7 +4086,7 @@ bool ValidateAndBindSupplyFlowCollect(uintptr_t host_base, const hoi4_sigs::Reso
 }
 
 // ============================================================================
-// Wave E3-8: ArenaAlloc40Zero (0x00EFEBD0)
+// ArenaAlloc40Zero (0x00EFEBD0)
 //   - Replaces scalar 5-qword zero loop with std::memset(ptr, 0, count * 40u).
 //   - Falls back to vanilla if assert_enabled != 0. 100% bit-exact.
 // ============================================================================
@@ -4153,7 +4153,7 @@ bool ValidateAndBindArenaAlloc40Zero(uintptr_t host_base, const hoi4_sigs::Resol
 }
 
 // ============================================================================
-// Wave E4-4: 4x UpdateSupply Critical-Path lock-xadd Batched Lambdas
+// 4x UpdateSupply Critical-Path lock-xadd Batched Lambdas
 //   0x0F52CA0 (node sort, cap=64), 0x0F52D10 (country prov, cap=32),
 //   0x0F522C0 (country upd, cap=32), 0x0F52110 (prov mod, cap=64)
 // ============================================================================
@@ -4357,7 +4357,7 @@ void __fastcall DetourSupLambdaProvMod(void* task_wrap) {
 }
 
 // ============================================================================
-// Wave E4-10: CProductionLine::CanProduce (0x00C30880, 39B) Zero-Frame Fastpath
+// CProductionLine::CanProduce (0x00C30880, 39B) Zero-Frame Fastpath
 // Zero pointer caching -> 100% UAF-free for dynamic equipment designer variants!
 // ============================================================================
 thread_local uint32_t t_e4_can_produce_batch = 0u;
@@ -4391,7 +4391,7 @@ uint8_t __fastcall DetourProdLineCanProduce(const uint8_t* prod_line, void* tag)
     return g_fn_e4_equip_valid_chain(node, tag);
 }
 
-// Wave E4 Binding Validators (strict decoded-instruction verification before hooking)
+// UpdateSupply & CanProduce Binding Validators (strict decoded-instruction verification before hooking)
 bool ValidateAndBindSupLambdaSort(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
     if (!s.rva_sup_lambda_sort || s.near_sup_lambda_sort < 5u || !s.rva_sup_node_stable_sort) return false;
     const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_lambda_sort);
@@ -4566,7 +4566,7 @@ bool ValidateAndBindProdLineCanProduce(uintptr_t host_base, const hoi4_sigs::Res
 }
 
 // ============================================================================
-// Wave E5: Safe Final-Polish Wave (0-RVA, Pure Baseline SSE2, 0-LSB Bit-Exact)
+// CRT memcmp, Simulation Leaves & Air Hotspots (0-RVA, Pure Baseline SSE2, 0-LSB Bit-Exact)
 //   E5-2 : Static CRT memcmp (0x02611CE0) -> unaligned SSE2 _mm_loadu_si128
 //   E5-3a: Supply route min-val updater (0x012C3840) -> 0-call leaf
 //   E5-3b: Unit strength-cap updater (0x00C8D2C0) -> inlined Handle + Ratio
@@ -5107,7 +5107,7 @@ void __fastcall DetourE5CollectMissionWings(uint8_t* self, const uint8_t* filter
 }
 
 // ============================================================================
-// Wave E5 Binding Validators (strict 0-RVA decoded-instruction verification)
+// CRT memcmp / SimLeaf / Air Binding Validators (strict 0-RVA decoded-instruction verification)
 // ============================================================================
 bool ValidateAndBindResolveHandleE5(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
     if (!s.rva_resolve_handle) return false;
@@ -5603,7 +5603,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Wave E1-C: Land Pathfinding A* (0x00E9F680) — full zero-alloc TLS generation-stamped A*.
+    // Land Pathfinding A* (0x00E9F680) — full zero-alloc TLS generation-stamped A*.
     // When hooked, skip the redundant ERMS zero-loop patch at 0x00E9F8F6!
     bool land_astar_hooked = false;
     if (ValidateAndBindLandAStar(host_base, s)) {
@@ -5672,7 +5672,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_railway_astar));
     }
 
-    // Wave D: UpdateSupply lambda_6 (0x0F52610, 4.66s / 94.4% pure lock-xadd self)
+    // UpdateSupply lambda_6 (0x0F52610, 4.66s / 94.4% pure lock-xadd self)
     if (s.rva_sup_lambda6 && s.near_sup_lambda6 >= 5u && s.rva_sup_lambda6_callee) {
         g_fn_sup_lambda6_callee = reinterpret_cast<FnSupLambda6Callee>(host_base + s.rva_sup_lambda6_callee);
         // Structurally verify callee (0x12B4760) layout before enabling inline 5ns fast-path:
@@ -5691,7 +5691,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_lambda6));
     }
 
-    // Wave D: UpdateSupply lambda_4 (0x0F52570, 3.82s / 1.43s lock-xadd self)
+    // UpdateSupply lambda_4 (0x0F52570, 3.82s / 1.43s lock-xadd self)
     if (s.rva_sup_lambda4 && s.near_sup_lambda4 >= 5u && s.rva_sup_lambda4_callee) {
         g_fn_sup_lambda4_callee = reinterpret_cast<FnSupLambda4Callee>(host_base + s.rva_sup_lambda4_callee);
         hook_late("HOI4_SupLambda4", s.rva_sup_lambda4, s.near_sup_lambda4,
@@ -5699,7 +5699,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_lambda4));
     }
 
-    // Wave D: UpdateSupply lambda_AD0 (0x0F52AD0, 17.93s / Critical-Path Blame #6)
+    // UpdateSupply lambda_AD0 (0x0F52AD0, 17.93s / Critical-Path Blame #6)
     if (s.rva_sup_lambda_rst && s.near_sup_lambda_rst >= 5u && s.rva_sup_lambda_rst_callee) {
         g_fn_sup_lambda_rst_callee = reinterpret_cast<FnSupLambdaRstCallee>(host_base + s.rva_sup_lambda_rst_callee);
         hook_late("HOI4_SupLambdaRst", s.rva_sup_lambda_rst, s.near_sup_lambda_rst,
@@ -5707,7 +5707,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_lambda_rst));
     }
 
-    // Wave D: ClearScopeTreeNode (0x0655000, 2.53s / 2.37s pure self + eliminates memcpy(0))
+    // ClearScopeTreeNode (0x0655000, 2.53s / 2.37s pure self + eliminates memcpy(0))
     if (s.rva_clear_scope_tree && s.near_clear_scope_tree >= 5u && s.rva_clear_scope_tree_append) {
         g_fn_clear_scope_tree_append = reinterpret_cast<FnClearScopeAppend>(host_base + s.rva_clear_scope_tree_append);
         hook_late("HOI4_ClearScopeTree", s.rva_clear_scope_tree, s.near_clear_scope_tree,
@@ -5715,7 +5715,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_clear_scope_tree));
     }
 
-    // Wave D: FindTargetEntryByCountryTag (0x105D020, 1.79s / 1.49s self inside 0x0D86AA0)
+    // FindTargetEntryByCountryTag (0x105D020, 1.79s / 1.49s self inside 0x0D86AA0)
     if (s.rva_matches_ctry_tag && s.near_matches_ctry_tag >= 5u &&
         s.rva_mct_scope_ctor && s.rva_mct_scope_dtor &&
         s.rva_mct_eval_dyn_tag && s.rva_mct_resolve_tag && s.rva_mct_tag_idx) {
@@ -5729,7 +5729,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_matches_ctry_tag));
     }
 
-    // Wave D2 — H3: Case-Insensitive FNV-1a 32-bit Robin Hood Lookup (0x2547D20, Spike #7)
+    // Case-Insensitive FNV-1a 32-bit Robin Hood Lookup (0x2547D20, Spike #7)
     if (s.rva_ci_rh_lookup && s.near_ci_rh_lookup >= 5u && s.rva_crt_locale_changed) {
         g_crt_locale_changed_slot = reinterpret_cast<const int32_t*>(host_base + s.rva_crt_locale_changed);
         hook_late("HOI4_CaseInsensRHLookup", s.rva_ci_rh_lookup, s.near_ci_rh_lookup,
@@ -5737,14 +5737,14 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_ci_rh_lookup));
     }
 
-    // Wave D2 — H1: CGradientBorder::CFillBufferThreaded (0x163BCC0, Startup #1 = 9.66s + 1.59s)
+    // CGradientBorder::CFillBufferThreaded (0x163BCC0, Startup #1 = 9.66s + 1.59s)
     if (s.rva_grad_border_fill && s.near_grad_border_fill >= 5u) {
         hook_late("HOI4_GradBorderFill", s.rva_grad_border_fill, s.near_grad_border_fill,
                   reinterpret_cast<void*>(&DetourGradientBorderFill),
                   reinterpret_cast<void**>(&g_orig_grad_border_fill));
     }
 
-    // Wave D2 — H2: Supply Distribution Loop Dead-IDIV + Fast-Div W^X Stub (0x12B1AD0 in 0x12B0FF0)
+    // Supply Distribution Loop Dead-IDIV + Fast-Div W^X Stub (0x12B1AD0 in 0x12B0FF0)
     // Gated by s.near_sup_dist_fn >= 5u so BodyContract auto-sleeps the W^X stub if 0x12B0FF0 changes!
     if (s.rva_sup_dist_fn && s.near_sup_dist_fn >= 5u &&
         s.rva_sup_dist_idiv_loop && s.rva_sup_dist_nonlast && s.rva_sup_dist_last) {
@@ -5755,7 +5755,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Wave D2 — Bonus: SupplyNode Dual std::stable_sort Worker (0x0F45A50, Blame #3 = 372ms)
+    // SupplyNode Dual std::stable_sort Worker (0x0F45A50, Blame #3 = 372ms)
     if (g_ctx.gamestate_slot && g_ctx.off_gs_tag_to_idx &&
         s.rva_sup_node_stable_sort && s.near_sup_node_stable_sort >= 5u) {
         hook_late("HOI4_SupNodeStableSort", s.rva_sup_node_stable_sort, s.near_sup_node_stable_sort,
@@ -5763,7 +5763,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_node_stable_sort));
     }
 
-    // Wave E1-A: Missed lock-xadd Parallel Lambdas (0x0020D460 & 0x00CC8400)
+    // Batched lock-xadd Parallel Lambdas (0x0020D460 & 0x00CC8400)
     if (s.rva_army_member_lambda && s.near_army_member_lambda >= 5u) {
         hook_late("HOI4_ArmyMemberLambda", s.rva_army_member_lambda, s.near_army_member_lambda,
                   reinterpret_cast<void*>(&DetourArmyMemberLambda),
@@ -5776,7 +5776,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_strat_air_lambda));
     }
 
-    // Wave E2 — P1: CArmy::CalcOrgRegain unconditional CTriggerScope skip
+    // CArmy::CalcOrgRegain unconditional CTriggerScope skip
     if (s.rva_army_calc_org_regain && s.near_army_calc_org_regain >= 5u &&
         s.rva_org_scope_patch_site && s.rva_org_scope_skip_dst && s.org_dyn_mod_id) {
         if (InstallOrgRegainScopeSkipStub(host_base, s.rva_org_scope_patch_site,
@@ -5786,7 +5786,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Wave E2 — P2a: Player frontline dead debug loop skip
+    // Player frontline dead debug loop skip
     if (s.rva_frontline_dbg_fn && s.near_frontline_dbg_fn >= 5u &&
         s.rva_frontline_dbg_start && s.rva_frontline_dbg_end && s.rva_frontline_dbg_stub) {
         if (InstallFrontlineDbgSkipStub(host_base, s.rva_frontline_dbg_start,
@@ -5796,7 +5796,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Wave E2 — P2b: CRefPtr::_pPtr mut & const zero-frame guarded fast patch
+    // CRefPtr::_pPtr mut & const zero-frame guarded fast patch
     if (s.rva_assert_enabled_flag) {
         if (s.rva_refptr_get_mut && s.near_refptr_get_mut >= 5u &&
             InstallRefPtrFastPatch("HOI4_RefPtrMutFast", host_base, s.rva_refptr_get_mut, s.rva_assert_enabled_flag)) {
@@ -5812,7 +5812,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Wave E2 — P4: Supply country consumer->province distribution (0x012B6200)
+    // Supply country consumer->province distribution (0x012B6200)
     if (g_ctx.gamestate_slot && g_ctx.off_gs_tag_to_idx &&
         s.rva_sup_ctry2_prov && s.near_sup_ctry2_prov >= 5u &&
         s.rva_sup_ctry2_helper && s.rva_sup_ctry2_mul) {
@@ -5823,7 +5823,7 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_ctry2_prov));
     }
 
-    // Wave E2 — P5a: Equipment validity chain (0x00CF5230)
+    // Equipment validity chain (0x00CF5230)
     if (s.rva_equip_valid_chain && s.near_equip_valid_chain >= 5u &&
         s.rva_eq_scope_ctor && s.rva_eq_scope_set_ctry && s.rva_eq_scope_dtor) {
         g_fn_eq_scope_ctor     = reinterpret_cast<FnEqScopeCtor>(host_base + s.rva_eq_scope_ctor);
@@ -5834,14 +5834,14 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_equip_valid_chain));
     }
 
-    // Wave E2 — P5b: Strength ratio zero-idiv leaf (0x00FFBDE0)
+    // Strength ratio zero-idiv leaf (0x00FFBDE0)
     if (s.rva_calc_strength_ratio && s.near_calc_strength_ratio >= 5u) {
         hook_late("HOI4_CalcStrengthRatio", s.rva_calc_strength_ratio, s.near_calc_strength_ratio,
                   reinterpret_cast<void*>(&DetourCalcStrengthRatio),
                   reinterpret_cast<void**>(&g_orig_calc_strength_ratio));
     }
 
-    // Wave E2 — P5c: OpenList BFS 5x idiv r15d -> branchless cmove
+    // OpenList BFS 5x idiv r15d -> branchless cmove
     if (s.rva_openlist_bfs_fn && s.near_openlist_bfs_fn >= 5u && s.rva_openlist_idiv[0]) {
         const uint32_t n = InstallOpenListIdivPatches(host_base, s.rva_openlist_idiv);
         if (n > 0u) {
@@ -6496,7 +6496,7 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 9. Wave D: UpdateSupply lambda_6 / lambda_4 / lambda_rst coarsening + inline fast-path
+    // 9. UpdateSupply lambda_6 / lambda_4 / lambda_rst coarsening + inline fast-path
     {
         constexpr int32_t kN = 300;
         static uint32_t s_l6_slow_calls = 0u;
@@ -6589,12 +6589,12 @@ bool RunLateAccelUnitTests() {
         g_fn_sup_lambda4_callee    = saved_l4_fn;
         g_fn_sup_lambda_rst_callee = saved_rst_fn;
         if (!l6_ok || !l4_ok || !lrst_ok) {
-            printf("[FAIL] LateAccel Wave D SupplyLambdas l6=%d l4=%d lrst=%d\n", l6_ok, l4_ok, lrst_ok);
+            printf("[FAIL] LateAccel SupplyLambdas l6=%d l4=%d lrst=%d\n", l6_ok, l4_ok, lrst_ok);
             return false;
         }
     }
 
-    // 10. Wave D: ClearScopeTreeNode (leaf no-op + nested recycle + inline append + hard_delete pass-through)
+    // 10. ClearScopeTreeNode (leaf no-op + nested recycle + inline append + hard_delete pass-through)
     {
         static uint32_t s_append_calls = 0u;
         static uint32_t s_hard_calls   = 0u;
@@ -6652,12 +6652,12 @@ bool RunLateAccelUnitTests() {
         g_orig_clear_scope_tree      = saved_orig;
         g_fn_clear_scope_tree_append = saved_append;
         if (!cst_ok) {
-            printf("[FAIL] LateAccel Wave D ClearScopeTreeNode mismatch\n");
+            printf("[FAIL] LateAccel ClearScopeTreeNode mismatch\n");
             return false;
         }
     }
 
-    // 11. Wave D: FindTargetEntryByCountryTag (zero CScope ctor on static tags, dynamic fallback, miss)
+    // 11. FindTargetEntryByCountryTag (zero CScope ctor on static tags, dynamic fallback, miss)
     {
         static uint32_t s_ctor = 0u, s_dtor = 0u, s_dyn = 0u;
         s_ctor = 0u; s_dtor = 0u; s_dyn = 0u;
@@ -6704,12 +6704,12 @@ bool RunLateAccelUnitTests() {
         g_fn_mct_scope_ctor = sc; g_fn_mct_scope_dtor = sd;
         g_fn_mct_eval_dyn_tag = se; g_fn_mct_resolve_tag = sr; g_fn_mct_tag_idx = si;
         if (!mct_ok) {
-            printf("[FAIL] LateAccel Wave D MatchesCtryTag mismatch ctor=%u dtor=%u dyn=%u\n", s_ctor, s_dtor, s_dyn);
+            printf("[FAIL] LateAccel MatchesCtryTag mismatch ctor=%u dtor=%u dyn=%u\n", s_ctor, s_dtor, s_dyn);
             return false;
         }
     }
 
-    // 12. Wave D2 H3: CaseInsensitiveRHLookup (SSO/heap, collisions, ASCII-only, embedded NUL, locale fallback)
+    // 12. CaseInsensitiveRHLookup (SSO/heap, collisions, ASCII-only, embedded NUL, locale fallback)
     {
         static uint32_t s_ci_fb = 0u;
         s_ci_fb = 0u;
@@ -6816,12 +6816,12 @@ bool RunLateAccelUnitTests() {
         g_orig_ci_rh_lookup       = saved_orig;
         g_crt_locale_changed_slot = saved_loc;
         if (!ci_ok) {
-            printf("[FAIL] LateAccel Wave D2 H3 CaseInsensRHLookup mismatch\n");
+            printf("[FAIL] LateAccel CaseInsensRHLookup mismatch\n");
             return false;
         }
     }
 
-    // 13. Wave D2 H1: CGradientBorder::CFillBufferThreaded exact bit-for-bit parity vs vanilla reference
+    // 13. CGradientBorder::CFillBufferThreaded exact bit-for-bit parity vs vanilla reference
     {
         auto run_grad_case = [](int32_t tile_w, int32_t tile_h) -> bool {
             constexpr int32_t kW = 64, kH = 48;
@@ -7025,16 +7025,16 @@ bool RunLateAccelUnitTests() {
         };
 
         if (!run_grad_case(16, 16) || !run_grad_case(12, 10)) {
-            printf("[FAIL] LateAccel Wave D2 H1 GradBorderFill pixel parity mismatch\n");
+            printf("[FAIL] LateAccel GradBorderFill pixel parity mismatch\n");
             return false;
         }
     }
 
-    // 14. Wave D2 H2: SupplyDistIdivLoop W^X micro-stub LIVE x86-64 CPU execution test!
+    // 14. SupplyDistIdivLoop W^X micro-stub LIVE x86-64 CPU execution test!
     {
         auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (!page) {
-            printf("[FAIL] LateAccel Wave D2 H2 VirtualAlloc failed\n");
+            printf("[FAIL] LateAccel SupplyDistWX VirtualAlloc failed\n");
             return false;
         }
         // Layout in page:
@@ -7140,7 +7140,7 @@ bool RunLateAccelUnitTests() {
                     exp = prod / tc.d;
                 }
                 if (is_last != 0u || got != exp) {
-                    printf("[FAIL] LateAccel Wave D2 H2 case v=%lld d=%lld got=%lld exp=%lld last=%u\n",
+                    printf("[FAIL] LateAccel SupplyDistWX case v=%lld d=%lld got=%lld exp=%lld last=%u\n",
                            static_cast<long long>(tc.v), static_cast<long long>(tc.d),
                            static_cast<long long>(got), static_cast<long long>(exp), is_last);
                     h2_ok = false;
@@ -7152,7 +7152,7 @@ bool RunLateAccelUnitTests() {
         if (!h2_ok) return false;
     }
 
-    // 15. Wave D2 Bonus: SupplyNodeStableSort (24B + 16B stability & bit-exact parity vs std::stable_sort)
+    // 15. SupplyNodeStableSort (24B + 16B stability & bit-exact parity vs std::stable_sort)
     {
         const auto saved_ctx = g_ctx;
         int32_t tag_to_idx[16] = { 99, 5, -3, 2, 2, 0, 10, -1, 4, 4, 8, 1, 7, 3, 6, 9 };
@@ -7232,12 +7232,12 @@ bool RunLateAccelUnitTests() {
         delete[] gs;
         g_ctx = saved_ctx;
         if (!sort_ok) {
-            printf("[FAIL] LateAccel Wave D2 Bonus SupplyNodeStableSort mismatch\n");
+            printf("[FAIL] LateAccel SupplyNodeStableSort mismatch\n");
             return false;
         }
     }
 
-    // 15. Wave E1-A: ArmyMemberLambda (0x0020D460) & StratAirLambda (0x00CC8400) coarsened lock-xadd parity
+    // 15. ArmyMemberLambda (0x0020D460) & StratAirLambda (0x00CC8400) coarsened lock-xadd parity
     {
         constexpr int32_t kN = 260;
         static uint8_t s_army_seen[kN]{};
@@ -7293,12 +7293,12 @@ bool RunLateAccelUnitTests() {
             if (s_air_seen[i] != 1u) air_ok = false;
         }
         if (!army_ok || !air_ok) {
-            printf("[FAIL] LateAccel Wave E1-A Army/StratAir Lambda mismatch army=%d air=%d\n", army_ok, air_ok);
+            printf("[FAIL] LateAccel Army/StratAir Lambda mismatch army=%d air=%d\n", army_ok, air_ok);
             return false;
         }
     }
 
-    // 16. Wave E1-C: LandAStar (0x00E9F680) bit-exact tie-breaking, strat_redeploy, avoid_tag,
+    // 16. LandAStar (0x00E9F680) bit-exact tie-breaking, strat_redeploy, avoid_tag,
     //                out_path[0]==goal false return, re-entrancy fallback, & multi-call generation reuse
     {
         struct MockEdge48 { uint64_t pad0; int32_t nbr_id; int32_t padC; uint64_t pad10; int64_t cost; uint64_t pad20[2]; };
@@ -7485,13 +7485,13 @@ bool RunLateAccelUnitTests() {
         g_land_strat_speed_mul = saved_smul; g_land_mode5_war_mul = saved_m5m;
 
         if (!land_ok) {
-            printf("[FAIL] LateAccel Wave E1-C LandAStar mismatch ok1=%u dup=%u av=%u ok2=%u fb=%u len=%d\n",
+            printf("[FAIL] LateAccel LandAStar mismatch ok1=%u dup=%u av=%u ok2=%u fb=%u len=%d\n",
                    ok1, ok_dup, ok_avoid, ok2, s_lfb_calls, s_lrecon_len);
             return false;
         }
     }
 
-    // 17. Wave E2-P1: EmitOrgRegainScopeSkipStubBytes x64 decode & bounds check
+    // 17. EmitOrgRegainScopeSkipStubBytes x64 decode & bounds check
     {
         alignas(16) uint8_t buf[160]{};
         const uintptr_t fake_base = 0x140000000ULL;
@@ -7500,25 +7500,25 @@ bool RunLateAccelUnitTests() {
             fake_base + 0xCE4DBEULL, fake_base + 0xCE4AECULL,
             0x4Du, reinterpret_cast<uintptr_t>(g_e2_org_skip_shards));
         if (n < 70u || n > sizeof(buf)) {
-            printf("[FAIL] Wave E2-P1 OrgRegainScopeSkip stub size=%zu\n", n);
+            printf("[FAIL] OrgRegainScopeSkip stub size=%zu\n", n);
             return false;
         }
         size_t off = 0u;
         while (off < n) {
             const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + off, n - off);
             if (ins.len == 0u || off + ins.len > n) {
-                printf("[FAIL] Wave E2-P1 OrgRegainScopeSkip bad x64 insn at off=%zu\n", off);
+                printf("[FAIL] OrgRegainScopeSkip bad x64 insn at off=%zu\n", off);
                 return false;
             }
             off += ins.len;
         }
         if (EmitOrgRegainScopeSkipStubBytes(buf, sizeof(buf), fake_base, fake_base + 0x100ULL, fake_base + 0x200ULL, 0x80u, 0u) != 0u) {
-            printf("[FAIL] Wave E2-P1 mod_id > 0x7F must fail closed\n");
+            printf("[FAIL] OrgRegainScopeSkip mod_id > 0x7F must fail closed\n");
             return false;
         }
     }
 
-    // 18. Wave E2-P5b: CalcStrengthRatioExact bit-exact parity incl. 0x7FFFFFFFFFFFFFFE sentinel
+    // 18. CalcStrengthRatioExact bit-exact parity incl. 0x7FFFFFFFFFFFFFFE sentinel
     {
         auto vanilla_str_ratio = [](int64_t cur, int64_t max_v) noexcept -> int64_t {
             if (max_v <= 0LL) return 0LL;
@@ -7547,7 +7547,7 @@ bool RunLateAccelUnitTests() {
                 const int64_t got = CalcStrengthRatioExact(c, m, fh);
                 const int64_t exp = vanilla_str_ratio(c, m);
                 if (got != exp) {
-                    printf("[FAIL] Wave E2-P5b CalcStrengthRatio mismatch cur=%lld max=%lld got=%lld exp=%lld\n",
+                    printf("[FAIL] CalcStrengthRatio mismatch cur=%lld max=%lld got=%lld exp=%lld\n",
                            static_cast<long long>(c), static_cast<long long>(m),
                            static_cast<long long>(got), static_cast<long long>(exp));
                     return false;
@@ -7559,12 +7559,12 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<int64_t*>(obj + 0x38)  = 200000LL;
         int64_t out_v = -1LL;
         if (DetourCalcStrengthRatio(obj, &out_v) != &out_v || out_v != 100000LL) {
-            printf("[FAIL] Wave E2-P5b DetourCalcStrengthRatio full-strength failed\n");
+            printf("[FAIL] DetourCalcStrengthRatio full-strength failed\n");
             return false;
         }
     }
 
-    // 19. Wave E2-P4: SupplyCtry2Prov bit-exact ratio + exact tail order + tag_to_idx alias + allocator balance
+    // 19. SupplyCtry2Prov bit-exact ratio + exact tail order + tag_to_idx alias + allocator balance
     {
         auto vanilla_c2_ratio = [](int64_t rcx, int64_t r8) noexcept -> int64_t {
             uint64_t rdi;
@@ -7592,7 +7592,7 @@ bool RunLateAccelUnitTests() {
                 const int64_t got = ComputeSupCtry2RatioExact(rcx, r8, sv, fd);
                 const int64_t exp = vanilla_c2_ratio(rcx, r8);
                 if (got != exp) {
-                    printf("[FAIL] Wave E2-P4 ratio mismatch rcx=%lld sv=%lld got=%lld exp=%lld\n",
+                    printf("[FAIL] SupplyCtry2Prov ratio mismatch rcx=%lld sv=%lld got=%lld exp=%lld\n",
                            static_cast<long long>(rcx), static_cast<long long>(sv),
                            static_cast<long long>(got), static_cast<long long>(exp));
                     return false;
@@ -7698,13 +7698,13 @@ bool RunLateAccelUnitTests() {
         g_fn_sup_ctry2_helper = saved_hlp;
         g_sup_ctry2_mul_slot  = saved_mul;
         if (!c2_ok || s_alloc_live != 0) {
-            printf("[FAIL] Wave E2-P4 DetourSupplyCtry2Prov mismatch calls=%d fac=%lld live=%d\n",
+            printf("[FAIL] DetourSupplyCtry2Prov mismatch calls=%d fac=%lld live=%d\n",
                    s_c2_calls, static_cast<long long>(s_c2_last_factor), s_alloc_live);
             return false;
         }
     }
 
-    // 20. Wave E2-P5a: EquipValidChain zero-scope fast walk + single reused scope + cycle guard
+    // 20. EquipValidChain zero-scope fast walk + single reused scope + cycle guard
     {
         const auto saved_ct = g_fn_eq_scope_ctor;
         const auto saved_sc = g_fn_eq_scope_set_ctry;
@@ -7753,13 +7753,13 @@ bool RunLateAccelUnitTests() {
         g_fn_eq_scope_set_ctry = saved_sc;
         g_fn_eq_scope_dtor     = saved_dt;
         if (!ok1 || r_cyc != 1u || !ok2) {
-            printf("[FAIL] Wave E2-P5a EquipValidChain ok1=%d r_cyc=%u ok2=%d (ct=%d sc=%d dt=%d ev=%d)\n",
+            printf("[FAIL] EquipValidChain ok1=%d r_cyc=%u ok2=%d (ct=%d sc=%d dt=%d ev=%d)\n",
                    ok1 ? 1 : 0, r_cyc, ok2 ? 1 : 0, s_eq_ctors, s_eq_setc, s_eq_dtors, s_eq_evals);
             return false;
         }
     }
 
-    // 21. Wave E3-7b: DetourSupplyFlowCollect (deduped 0x7429B0 + hoisted tag_idx + exact FixedDiv100k + allocator)
+    // 21. DetourSupplyFlowCollect (deduped 0x7429B0 + hoisted tag_idx + exact FixedDiv100k + allocator)
     {
         const auto saved_gl  = g_fn_sfc_get_lists;
         const auto saved_ti  = g_fn_sfc_tag_idx;
@@ -7852,13 +7852,13 @@ bool RunLateAccelUnitTests() {
         g_sfc_mul_slot     = saved_mul;
         g_sfc_grow_factor  = saved_gf;
         if (!sfc_ok || s_sfc_alloc_live != 0) {
-            printf("[FAIL] Wave E3-7b DetourSupplyFlowCollect mismatch sum=%lld cnt=%d gl=%d ti=%d live=%d\n",
+            printf("[FAIL] DetourSupplyFlowCollect mismatch sum=%lld cnt=%d gl=%d ti=%d live=%d\n",
                    static_cast<long long>(out_sum), cnt, s_sfc_gl_calls, s_sfc_ti_calls, s_sfc_alloc_live);
             return false;
         }
     }
 
-    // 22. Wave E3-8: DetourArenaAlloc40Zero exact span, offset bump, and zero-fill
+    // 22. DetourArenaAlloc40Zero exact span, offset bump, and zero-fill
     {
         const auto saved_assert = g_arena_assert_enabled;
         static const uint8_t s_assert_off = 0u;
@@ -7887,12 +7887,12 @@ bool RunLateAccelUnitTests() {
 
         g_arena_assert_enabled = saved_assert;
         if (!arena_ok) {
-            printf("[FAIL] Wave E3-8 DetourArenaAlloc40Zero mismatch off=%d\n", arena.off);
+            printf("[FAIL] DetourArenaAlloc40Zero mismatch off=%d\n", arena.off);
             return false;
         }
     }
 
-    // Wave E4-4 & E4-10 unit tests: 4x UpdateSupply batched lambdas + CanProduce inline archetype walk
+    // Unit tests: 4x UpdateSupply batched lambdas + CanProduce inline archetype walk
     {
         // E4-4a: DetourSupLambdaSort batches [0..256) into step=4 chunks
         auto saved_orig_sort = g_orig_sup_node_stable_sort;
@@ -7915,7 +7915,7 @@ bool RunLateAccelUnitTests() {
         g_orig_sup_node_stable_sort = saved_orig_sort;
         g_fn_e4_sup_sort_callee     = saved_fn_sort;
         if (s_e4_sort_elems != 256 || s_e4_sort_calls != 64) {
-            printf("[FAIL] Wave E4-4a SupLambdaSort elems=%d calls=%d\n", s_e4_sort_elems, s_e4_sort_calls);
+            printf("[FAIL] SupLambdaSort elems=%d calls=%d\n", s_e4_sort_elems, s_e4_sort_calls);
             return false;
         }
 
@@ -7971,7 +7971,7 @@ bool RunLateAccelUnitTests() {
         const int64_t r_p1 = *reinterpret_cast<const int64_t*>(dst_buf + 32);
         const int64_t r_p2 = *reinterpret_cast<const int64_t*>(dst_buf + 64);
         if (r_p1 != 125000LL || r_p2 != 10000LL) {
-            printf("[FAIL] Wave E4-4d SupLambdaProvMod r_p1=%lld r_p2=%lld\n",
+            printf("[FAIL] SupLambdaProvMod r_p1=%lld r_p2=%lld\n",
                    static_cast<long long>(r_p1), static_cast<long long>(r_p2));
             return false;
         }
@@ -8011,13 +8011,13 @@ bool RunLateAccelUnitTests() {
         delete[] nd_arch;
         g_fn_e4_equip_valid_chain = saved_eq_fn;
         if (!cp_ok) {
-            printf("[FAIL] Wave E4-10 DetourProdLineCanProduce cp=[%u,%u,%u] calls=%d\n",
+            printf("[FAIL] DetourProdLineCanProduce cp=[%u,%u,%u] calls=%d\n",
                    cp0, cp1, cp2, s_e4_eq_calls);
             return false;
         }
     }
 
-    // Wave E5 Unit Tests: E5-2 CRT memcmp, E5-3a/b/c leaves, E5-4a/b air hotspots
+    // Unit tests: CRT memcmp, simulation leaves, and air hotspots
     {
         // E5-2: DetourE5CrtMemcmp exhaustive sizes 0..192 + 512, all alignments 0..15, unsigned byte edge cases
         alignas(64) uint8_t buf_a[560]{};
@@ -8028,7 +8028,7 @@ bool RunLateAccelUnitTests() {
         }
         // Null/zero-length safety
         if (DetourE5CrtMemcmp(nullptr, nullptr, 0u) != 0) {
-            printf("[FAIL] Wave E5-2 memcmp(null,null,0) != 0\n");
+            printf("[FAIL] CrtMemcmp(null,null,0) != 0\n");
             return false;
         }
         for (size_t off_a = 0u; off_a < 16u; ++off_a) {
@@ -8043,7 +8043,7 @@ bool RunLateAccelUnitTests() {
                     if (off_a + sz > sizeof(buf_a) || off_b + sz > sizeof(buf_b)) continue;
                     std::memcpy(buf_b + off_b, buf_a + off_a, sz);
                     if (DetourE5CrtMemcmp(buf_a + off_a, buf_b + off_b, sz) != 0) {
-                        printf("[FAIL] Wave E5-2 memcmp equal mismatch sz=%zu oa=%zu ob=%zu\n", sz, off_a, off_b);
+                        printf("[FAIL] CrtMemcmp equal mismatch sz=%zu oa=%zu ob=%zu\n", sz, off_a, off_b);
                         return false;
                     }
                     if (sz > 0u) {
@@ -8061,7 +8061,7 @@ bool RunLateAccelUnitTests() {
                             buf_a[off_a + pos] = orig_a;
                             buf_b[off_b + pos] = orig_b;
                             if (r1 != -1 || r2 != 1) {
-                                printf("[FAIL] Wave E5-2 memcmp diff mismatch sz=%zu pos=%zu r1=%d r2=%d\n",
+                                printf("[FAIL] CrtMemcmp diff mismatch sz=%zu pos=%zu r1=%d r2=%d\n",
                                        sz, pos, r1, r2);
                                 return false;
                             }
@@ -8092,7 +8092,7 @@ bool RunLateAccelUnitTests() {
         if (rmv_nodes[0][0x1E] != 1u || *reinterpret_cast<int64_t*>(rmv_nodes[0] + 0x38) != 500000LL ||
             rmv_nodes[1][0x1E] != 1u || *reinterpret_cast<int64_t*>(rmv_nodes[1] + 0x38) != 150000LL ||
             rmv_nodes[2][0x1E] != 1u || *reinterpret_cast<int64_t*>(rmv_nodes[2] + 0x38) != 100000LL) {
-            printf("[FAIL] Wave E5-3a DetourE5SupRouteMinVals mismatch\n");
+            printf("[FAIL] DetourE5SupRouteMinVals mismatch\n");
             return false;
         }
 
@@ -8149,7 +8149,7 @@ bool RunLateAccelUnitTests() {
         g_e5_hmgr_mid  = saved_mid;
         g_e5_hmgr_low  = saved_low;
         if (cap1 != 37500LL || cap2 != 50000LL || cap3 != 0LL || cap4 != 100LL) {
-            printf("[FAIL] Wave E5-3b DetourE5UnitStrCap caps=[%lld,%lld,%lld,%lld]\n",
+            printf("[FAIL] DetourE5UnitStrCap caps=[%lld,%lld,%lld,%lld]\n",
                    static_cast<long long>(cap1), static_cast<long long>(cap2),
                    static_cast<long long>(cap3), static_cast<long long>(cap4));
             return false;
@@ -8187,7 +8187,7 @@ bool RunLateAccelUnitTests() {
         delete[] abm_block;
         g_e5_airbase_metric_mul = saved_abm_mul;
         if (!abm0 || !abm1 || !abm2) {
-            printf("[FAIL] Wave E5-3c DetourE5AirBaseMetricVfunc ok=[%d,%d,%d]\n",
+            printf("[FAIL] DetourE5AirBaseMetricVfunc ok=[%d,%d,%d]\n",
                    abm0 ? 1 : 0, abm1 ? 1 : 0, abm2 ? 1 : 0);
             return false;
         }
@@ -8244,7 +8244,7 @@ bool RunLateAccelUnitTests() {
         g_e5_air_score_mult_slot = saved_air_mul;
         g_fn_e5_tag_idx          = saved_e5_tag;
         if (air_score != 1300000LL) {
-            printf("[FAIL] Wave E5-4a DetourE5CalcAirScore got=%lld exp=1300000\n",
+            printf("[FAIL] DetourE5CalcAirScore got=%lld exp=1300000\n",
                    static_cast<long long>(air_score));
             return false;
         }
@@ -8268,12 +8268,12 @@ bool RunLateAccelUnitTests() {
                              sdata[3] == 25 && sdata[4] == 30);
         t_free(&talloc, *reinterpret_cast<void**>(set_arr + 0x00));
         if (!set_ok) {
-            printf("[FAIL] Wave E5-4b E5InsertUniqueSortedI32 mismatch size=%d\n", ssize);
+            printf("[FAIL] E5InsertUniqueSortedI32 mismatch size=%d\n", ssize);
             return false;
         }
     }
 
-    printf("[PASS] LateAccel SDK unit tests (FormatInt/UInt, @TAG/@STATE/@NUMBER BuildVarName, EquipPool SSE2, CGui NULL Shield, OrderGetRoot/Parent LockFree + FindOwner SSE2, 78-Stat AccumSubUnitStats SSE2, TechSharingV16, RailwayAStar, WaveD SupplyLambdas/ClearScopeTree/MatchesCtryTag, WaveD2 CaseInsensRH/GradBorderSSE2/SupDistWX/SupStableSort, WaveE1 ArmyAirLambdas/LandAStar, WaveE2 OrgScopeWX/SupCtry2Prov/EquipValidChain/StrengthRatio, WaveE3 SupplyFlowCollect/ArenaAlloc40Zero, WaveE4 SupLambdas4x/CanProduce, WaveE5 CrtMemcmpSSE2/SupRouteMinVals/UnitStrCap/AirBaseMetric/CalcAirScore/CollectWings)\n");
+    printf("[PASS] LateAccel SDK unit tests (FormatInt/UInt, @TAG/@STATE/@NUMBER BuildVarName, EquipPool SSE2, CGui NULL Shield, OrderGetRoot/Parent LockFree + FindOwner SSE2, 78-Stat AccumSubUnitStats SSE2, TechSharingV16, RailwayAStar, SupplyLambdas/ClearScopeTree/MatchesCtryTag, CaseInsensRH/GradBorderSSE2/SupDistWX/SupStableSort, ArmyAirLambdas/LandAStar, OrgScopeWX/SupCtry2Prov/EquipValidChain/StrengthRatio, SupplyFlowCollect/ArenaAlloc40Zero, SupLambdas4x/CanProduce, CrtMemcmpSSE2/SupRouteMinVals/UnitStrCap/AirBaseMetric/CalcAirScore/CollectWings)\n");
     return true;
 }
 

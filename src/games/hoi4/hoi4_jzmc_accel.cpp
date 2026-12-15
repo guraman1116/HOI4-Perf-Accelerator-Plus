@@ -667,7 +667,7 @@ __forceinline void RunModifierBreakdownEpilogue(
     g_fn_mod_push_child(dst_mod + 0x18, &child);
 }
 
-// Wave E6-1: Fixed CModifier::AddModifier (0x0059FD70) sorted two-pointer batch merge.
+// CModifier::AddModifier (0x0059FD70) sorted two-pointer batch merge.
 // - Zero __chkstk (512B stack_buf[32] + noinline TLS spill for src_cnt > 32)
 // - Runs batch merge REGARDLESS of breakdown_depth (fixes 100% bailout since ctor initializes depth=1!)
 // - Executes exact 3-call vanilla breakdown epilogue when breakdown_depth > 0.
@@ -873,7 +873,7 @@ void __fastcall DetourModifierAddModifier(
     }
 }
 
-// Wave E6-1b: Companion O(M) linear fastpath for CModifier::CopyScaled (0x00655150).
+// Companion O(M) linear fastpath for CModifier::CopyScaled (0x00655150).
 // Eliminates M binary searches + M CPdxArray::InsertAt calls when copying scaled entries
 // into an empty fresh/recycled breakdown child (dst->size == 0) from strictly sorted src.
 void __fastcall DetourModifierCopyScaled(
@@ -1220,7 +1220,7 @@ FnSvConvertToken   g_fn_sv_convert_token    = nullptr;
 FnSvGetOrCreateVar g_orig_sv_get_or_create  = nullptr;
 FnSvClearVar       g_orig_sv_clear_var      = nullptr;
 
-// Wave E3-1 / Wave E4-1 / Wave E4-9 feature toggles
+// InlineResolveVarMapFast / TradeBitmatrix / ScriptVal micro-opt feature toggles
 bool               g_e3_rvm_fast_enabled    = true;
 bool               g_e4_trade_bitmatrix     = true;
 bool               g_e4_scriptval_opt       = true;
@@ -1399,7 +1399,7 @@ struct DynMapRegEntry {
 alignas(64) DynMapRegEntry   g_dyn_maps[kMaxDynMaps]{};
 alignas(64) std::atomic_flag g_dyn_map_lock = ATOMIC_FLAG_INIT;
 
-// Wave E4-9: 1-entry TLS fast-hit for ResolveDynMapBit (validates live buckets, size & session epoch)
+// 1-entry TLS fast-hit for ResolveDynMapBit (validates live buckets, size & session epoch)
 thread_local uintptr_t t_last_dyn_map = 0u;
 thread_local uintptr_t t_last_dyn_b   = 0u;
 thread_local uint64_t  t_last_dyn_s   = 0u;
@@ -1467,7 +1467,7 @@ __forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
 
 constexpr uint32_t kSvPrehashSlots  = 16384u;
 constexpr uint32_t kSvPrehashMask   = kSvPrehashSlots - 1u;
-constexpr uint64_t kSvPrehashMaxKey = 96ULL; // Wave E4-9: widened from 32B -> 96B for long mod var names
+constexpr uint64_t kSvPrehashMaxKey = 96ULL; // Widened from 32B -> 96B for long mod var names
 
 struct alignas(64) SvPrehashSlot {
     std::atomic<uint32_t> state{0u};        // 0 = empty, 1 = busy, >=2 = published_epoch_tag
@@ -1814,7 +1814,7 @@ struct TradeCanonSlot {
 
 alignas(64) TradeCanonSlot g_trade_canon[kTradeCanonSlots]{};
 
-// Wave E4-1 / E4+: Dynamic L1/L2-resident transposed trade-influence bitmatrix (supports up to 2048 countries;
+// Dynamic L1/L2-resident transposed trade-influence bitmatrix (supports up to 2048 countries;
 // e.g. N=600 -> 48 KB, N=1024 -> 128 KB). Built once per TradeP1 dispatch; strictly read-only during TradeP1.
 constexpr uint32_t kTradeBmMaxCountries = 2048u;
 constexpr uint32_t kTradeBmMaxWords     = kTradeBmMaxCountries / 64u;
@@ -1935,7 +1935,7 @@ __forceinline TradeCanonInfo QueryTradeCountryCanon(int32_t c_idx,
     const int32_t  dip_idx = (dip_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[dip_raw]);
     if (dip_idx != c_idx) return info;
 
-    // Wave E6-3: EvalCanTradeRelation(nullptr, ...) always returns 0, so nullptr slots (REB at k=0,
+    // EvalCanTradeRelation(nullptr, ...) always returns 0, so nullptr slots (REB at k=0,
     // self at k=c_idx, or defunct tags) preserve full canonical semantics and unlock O(1) bm_any==0 skip!
     auto is_k_canon_or_null = [&](int32_t k) noexcept -> bool {
         const uint8_t* const rel = rels[k];
@@ -2631,7 +2631,7 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     continue;
                 }
 
-                // Wave E6-3: Single-line +0x00 lookahead (distance 8) only — drops wasted +0x40 prefetch on rejected routes!
+                // Single-line +0x00 lookahead (distance 8) only — drops wasted +0x40 prefetch on rejected routes!
                 const int32_t p8_lim = (rcnt < 8) ? rcnt : 8;
                 for (int32_t p = 0; p < p8_lim; ++p) {
                     if (uint8_t* const rp = routes[p]) {
@@ -2653,7 +2653,7 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     std::memset(rel_ok,   0, static_cast<size_t>(rel_words) * sizeof(uint64_t));
                 }
 
-                // Wave E4-1 / E6-3: Flat linear loop (exact 0..rcnt-1 deterministic order) + single-line prefetch(routes[k+8])
+                // Flat linear loop (exact 0..rcnt-1 deterministic order) + single-line prefetch(routes[k+8])
                 // + 1-cycle L1/L2 ti_pos bit test + stack-local rel_seen/rel_ok memo per unique partner o_idx.
                 for (int32_t k = 0; k < rcnt; ++k) {
                     if (k + 8 < rcnt) {
@@ -2825,7 +2825,7 @@ void EndTradeScanWorkerBatch(void* ctx_raw) noexcept {
     FlushTradeScanItems(ctx_raw, matched, tls.local_items);
 }
 
-// Wave E6-2: Baseline-SSE2 sequential 4-wide int64_t > 0 row packer (zero aligned loads, zero branches).
+// Baseline-SSE2 sequential 4-wide int64_t > 0 row packer (zero aligned loads, zero branches).
 __forceinline uint32_t Pack4Int64PosSse2(const int64_t* p, const __m128i zero) noexcept {
     const __m128i a   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
     const __m128i b   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2));
@@ -3107,7 +3107,7 @@ void InstallJzmcAccelHooks(uintptr_t base,
             hooks_installed, hooks_failed);
     }
 
-    // Wave E6-1 / E6-1b: Bind 0-RVA breakdown helpers (gated by Body Contracts) + CModifier::AddModifier & CopyScaled
+    // Bind 0-RVA breakdown helpers (gated by Body Contracts) + CModifier::AddModifier & CopyScaled
     g_fn_mod_create_breakdown = (sigs.rva_mod_create_breakdown && sigs.near_mod_create_breakdown >= 5u)
         ? reinterpret_cast<FnModCreateBreakdown>(base + sigs.rva_mod_create_breakdown) : nullptr;
     g_fn_std_str_assign = (sigs.rva_std_str_assign && sigs.near_std_str_assign >= 5u)
@@ -3429,7 +3429,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             fake_sv, long_key, std::strlen(long_key), h_long, ep_long, neg_long);
         if (s_long != nullptr || h_long != algo::Fnv1a32(long_key, std::strlen(long_key))) return false;
 
-        // Wave E4-9: Widened SvPrehashSlot (>32B key up to 96B) caches on a fresh SV,
+        // Widened SvPrehashSlot (>32B key up to 96B) caches on a fresh SV,
         // Fnv1a32Continue matches full Fnv1a32 bit-for-bit, ProbeVarMapWithHash checks hash at +0,
         // and ResolveDynMapBit TLS fast-hit detects mutation cleanly.
         alignas(16) uint8_t fake_sv_long[0xB0]{};
@@ -3603,7 +3603,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
         if (total_atom.load() != 3 || out_arr.size != 3 || s_out_vec[2].route != route_to_2) return false;
 
-        // Wave E4-1: Transposed ti_pos bitmatrix parity + empty-country skip + duplicate-partner rel memo
+        // Transposed ti_pos bitmatrix parity + empty-country skip + duplicate-partner rel memo
         rels1[3] = rel3;
         OnJzmcSessionReset();
         {
@@ -3640,7 +3640,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             if (total_atom.load() != 0 || out_arr.size != 0) return false;
             ti2[1] = 500LL;
 
-            // Wave E4+: Non-canonical country (rels[0] == nullptr AND dip_ctry mismatch) STILL uses bitmatrix!
+            // Non-canonical country (rels[0] == nullptr AND dip_ctry mismatch) STILL uses bitmatrix!
             rels1[0] = nullptr;
             OnJzmcSessionReset();
             total_atom.store(0);
@@ -3658,7 +3658,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             if (total_atom.load() != 2 || out_arr.size != 2) return false;
             rels1[0] = rel0;
 
-            // Wave E4+: Dynamic bitmatrix N = 600 (> 512!) with c_idx = 550, o_idx = 590!
+            // Dynamic bitmatrix N = 600 (> 512!) with c_idx = 550, o_idx = 590!
             {
                 constexpr int32_t kBigN = 600;
                 std::vector<uint32_t> big_t2i(static_cast<size_t>(kBigN));
@@ -3739,7 +3739,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         g_fn_arr24_resize   = saved_arr24_rsz;
     }
 
-    // Wave E3-1: InlineResolveVarMapFast (global, explicit state, scope-walk country/state, explicit country fallback)
+    // InlineResolveVarMapFast (global, explicit state, scope-walk country/state, explicit country fallback)
     //          + single-pass dyn_neg_mask LookupOrPublishSvPrehash
     {
         const auto saved_gs_slot    = g_gamestate_slot;
@@ -3840,7 +3840,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         }
     }
 
-    // Wave E5-1 Unit Tests: CModifier::AddModifier batch merge + aliasing + mask/scale/dup/AddSingle parity
+    // Unit Tests: CModifier::AddModifier batch merge + aliasing + mask/scale/dup/AddSingle parity
     {
         struct FakeAlloc {
             void* const* vt;
@@ -3975,7 +3975,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Wave E6-1 Test 4b: Breakdown mode (dst+0xAC == 1) WITH helpers ready -> runs batch merge
+        // Test 4b: Breakdown mode (dst+0xAC == 1) WITH helpers ready -> runs batch merge
         // WITHOUT falling back to g_orig_mod_add_mod, then invokes exact 3-call vanilla epilogue!
         static int s_bd_calls = 0;
         static int32_t s_bd_last_depth = -99;
@@ -4042,7 +4042,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Wave E6-1 Test 4c: Empty guard parity (src_cnt==0 with x88!=0 STILL runs breakdown epilogue;
+        // Test 4c: Empty guard parity (src_cnt==0 with x88!=0 STILL runs breakdown epilogue;
         // src_cnt==0 && x88==0 && x34==0 returns early WITHOUT calling breakdown epilogue!)
         alignas(16) uint8_t empty_wrap[0x90]{};
         DetourModifierAddModifier(alias_wrap + 0x10, empty_wrap, 100000LL, 0x03, nullptr);
@@ -4063,7 +4063,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Wave E6-1 Test 4d: src_cnt = 48 (> kStackCap=32 TLS spill path!)
+        // Test 4d: src_cnt = 48 (> kStackCap=32 TLS spill path!)
         ModEntry big_src[48]{};
         for (int32_t k = 0; k < 48; ++k) {
             big_src[k] = ModEntry{ static_cast<uint32_t>(k * 3), 0u, static_cast<int64_t>(k + 1) * 100000LL };
@@ -4091,7 +4091,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Wave E6-1b Test 4e: DetourModifierCopyScaled bit-exact bit1/bit2/sign scaling + tail + fallbacks!
+        // Test 4e: DetourModifierCopyScaled bit-exact bit1/bit2/sign scaling + tail + fallbacks!
         {
             static int s_cs_orig_calls = 0;
             static int s_cs_rsz_calls  = 0;
@@ -4206,7 +4206,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         g_e5_mod_add_batch_enabled = prev_e5_en;
     }
 
-    // Wave E6-2 & E6-3 Unit Tests:
+    // SSE2 row packer & trade bitmatrix unit tests:
     //  - Exhaustive SSE2 Pack4Int64PosSse2 edge cases
     //  - SWAR 8x8 Transpose + BuildTradeTiBitmatrixFast parity vs scalar reference (including n=513)
     //  - QueryTradeCountryCanon full_canon == true when rels[0]==nullptr (REB) && rels[c_idx]==nullptr (self)

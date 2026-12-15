@@ -335,6 +335,21 @@ int main(int argc, char** argv) {
         printf("[PASS] Red-Team regression tests (P0-1 TOCTOU Pass-2 wake, P1-1 intra-hour naval port, P1-2 CalcAirScore overflow guard, P1-3 same-address reload & sparse-retain drain)\n");
     }
 
+    // Bug #2 & Bug #3 Regression Unit Tests
+    {
+        if (!hoi4_save::RunSaveSpoolBarrierUnitTest()) {
+            printf("[FAIL] Bug #2 FlushSaveSpoolBarrier async drain unit test failed!\n");
+            return 1;
+        }
+        printf("[PASS] Bug #2 SaveSpool FlushSaveSpoolBarrier drains queued async commits cleanly\n");
+
+        if (!hoi4_accel::RunL2JitTransientAbaRegressionTest()) {
+            printf("[FAIL] Bug #3 Bool-Trigger L2 JIT transient ABA regression test failed!\n");
+            return 1;
+        }
+        printf("[PASS] Bug #3 Bool-Trigger L2 JIT child_fp ABA shield (changed child ptr/vtable/payload/bad-ptr bypass)\n");
+    }
+
     // Verify sig_engine Normalized Body & Struct-Displacement Contract auto-sleep invariants
     {
         // Function A: mov rbx,[r8+0xB0]; movsxd rax,[r8+0xBC]; call +0x1234; cmp ebx,0x4E; ret
@@ -508,25 +523,25 @@ int main(int argc, char** argv) {
            cold.rva_tag_get_country2, cold.near_tag_get_country2,
            cold.rva_trade_influence, cold.near_trade_influence,
            cold.rva_gamestate_ptr, cold.off_gs_tag_to_idx, cold.off_gs_countries);
-    printf("  rva_wave4            = frustum=0x%08X(near=%u) script_val=0x%08X(near=%u) sparse_lk=0x%08X(near=%u) is_war=0x%08X(near=%u)\n",
+    printf("  rva_frustum_script   = frustum=0x%08X(near=%u) script_val=0x%08X(near=%u) sparse_lk=0x%08X(near=%u) is_war=0x%08X(near=%u)\n",
            cold.rva_frustum_cull, cold.near_frustum_cull,
            cold.rva_script_val_eval, cold.near_script_val_eval,
            cold.rva_sparse_lookup, cold.near_sparse_lookup,
            cold.rva_is_at_war_with, cold.near_is_at_war_with);
-    printf("  rva_wave5            = rel_trade=0x%08X(near=%u) gauss=0x%08X(near=%u) score=0x%08X(near=%u) rh24=0x%08X(near=%u) a4=0x%08X(near=%u)\n",
+    printf("  rva_trade_gauss_rh   = rel_trade=0x%08X(near=%u) gauss=0x%08X(near=%u) score=0x%08X(near=%u) rh24=0x%08X(near=%u) a4=0x%08X(near=%u)\n",
            cold.rva_rel_can_trade, cold.near_rel_can_trade,
            cold.rva_gauss_series, cold.near_gauss_series,
            cold.rva_score_eval, cold.near_score_eval,
            cold.rva_rh24_try_emplace, cold.near_rh24_try_emplace,
            cold.rva_arr4_push_back, cold.near_arr4_push_back);
-    printf("  rva_wave6            = tree48=0x%08X(near=%u, del=0x%08X) motor=0x%08X(near=%u, sc=0x%08X) snd=0x%08X(near=%u) usup=0x%08X(near=%u) vclr=0x%08X(near=%u) svf=0x%08X\n",
+    printf("  rva_tree_motor_snd   = tree48=0x%08X(near=%u, del=0x%08X) motor=0x%08X(near=%u, sc=0x%08X) snd=0x%08X(near=%u) usup=0x%08X(near=%u) vclr=0x%08X(near=%u) svf=0x%08X\n",
            cold.rva_tree48_clear, cold.near_tree48_clear, cold.rva_hoi4_op_delete,
            cold.rva_supply_motor_fac, cold.near_supply_motor_fac, cold.rva_supply_motor_ptr,
            cold.rva_sound_fade_upd, cold.near_sound_fade_upd,
            cold.rva_unit_supply_scan, cold.near_unit_supply_scan,
            cold.rva_varmap_clear, cold.near_varmap_clear,
            cold.rva_sv_formula_eval);
-    printf("  rva_wave7            = sqrt=0x%08X(near=%u) memo=0x%08X(near=%u) rsz=0x%08X(near=%u) ref=0x%08X(near=%u) rcalc=0x%08X(near=%u) h8=0x%08X(near=%u) ctrl=0x%08X(near=%u) teq=0x%08X(near=%u)\n",
+    printf("  rva_sqrt_memo_heap   = sqrt=0x%08X(near=%u) memo=0x%08X(near=%u) rsz=0x%08X(near=%u) ref=0x%08X(near=%u) rcalc=0x%08X(near=%u) h8=0x%08X(near=%u) ctrl=0x%08X(near=%u) teq=0x%08X(near=%u)\n",
            cold.rva_fixed_sqrt, cold.near_fixed_sqrt,
            cold.rva_supply_memo_lookup, cold.near_supply_memo_lk,
            cold.rva_arr4_resize, cold.near_arr4_resize,
@@ -535,61 +550,61 @@ int main(int argc, char** argv) {
            cold.rva_heap8_sift_down, cold.near_heap8_sift_down,
            cold.rva_state_ctrl_match, cold.near_state_ctrl_match,
            cold.rva_tag_is_same, cold.near_tag_is_same);
-    printf("  rva_wave7b_dijkstra  = d1=0x%08X(near=%u) d2=0x%08X(near=%u) | sea=0x%08X ha=0x%08X hb=0x%08X nmul=0x%08X nadd=0x%08X nmin=0x%08X calc=0x%08X rh12=0x%08X\n",
+    printf("  rva_supply_dijkstra  = d1=0x%08X(near=%u) d2=0x%08X(near=%u) | sea=0x%08X ha=0x%08X hb=0x%08X nmul=0x%08X nadd=0x%08X nmin=0x%08X calc=0x%08X rh12=0x%08X\n",
            cold.rva_supply_dijkstra1, cold.near_supply_dijkstra1,
            cold.rva_supply_dijkstra2, cold.near_supply_dijkstra2,
            cold.rva_dijk_sea_dist_ptr, cold.rva_dijk_hub_cost_a, cold.rva_dijk_hub_cost_b,
            cold.rva_dijk_naval_mul, cold.rva_dijk_naval_add, cold.rva_dijk_naval_min,
            cold.rva_dijk_calc_hub_cost, cold.rva_rh12_try_emplace);
-    printf("  rva_wave9_main_spike = nav_a*=0x%08X(near=%u) nav_tr=0x%08X(near=%u) sres=0x%08X(near=%u) hact=0x%08X(near=%u) | rec=0x%08X cnl=0x%08X prt=0x%08X gstat=0x%08X\n",
+    printf("  rva_naval_res_spike  = nav_a*=0x%08X(near=%u) nav_tr=0x%08X(near=%u) sres=0x%08X(near=%u) hact=0x%08X(near=%u) | rec=0x%08X cnl=0x%08X prt=0x%08X gstat=0x%08X\n",
            cold.rva_naval_astar, cold.near_naval_astar,
            cold.rva_naval_can_traverse, cold.near_naval_can_trav,
            cold.rva_state_res_output, cold.near_state_res_output,
            cold.rva_has_active_res, cold.near_has_active_res,
            cold.rva_naval_reconstruct, cold.rva_naval_canal_ok,
            cold.rva_naval_has_port, cold.rva_game_static_ptr);
-    printf("  rva_wave10_automined = fsp=0x%08X(near=%u) warov=0x%08X(near=%u) allyov=0x%08X(near=%u) mreq=0x%08X(near=%u) bs40=0x%08X(near=%u) air=0x%08X(near=%u)\n",
+    printf("  rva_state_path_air   = fsp=0x%08X(near=%u) warov=0x%08X(near=%u) allyov=0x%08X(near=%u) mreq=0x%08X(near=%u) bs40=0x%08X(near=%u) air=0x%08X(near=%u)\n",
            cold.rva_find_state_path, cold.near_find_state_path,
            cold.rva_find_war_overlord, cold.near_find_war_overlord,
            cold.rva_find_ally_overlord, cold.near_find_ally_overlord,
            cold.rva_supply_motor_req, cold.near_supply_motor_req,
            cold.rva_bsearch40, cold.near_bsearch40,
            cold.rva_airbase_update, cold.near_airbase_update);
-    printf("  rva_wave10_leaves    = trsync=0x%08X(near=%u) sort16=0x%08X(near=%u) fill16=0x%08X(near=%u) ring64=0x%08X(near=%u) gmul=0x%08X(near=%u)\n",
+    printf("  rva_trade_sort_leaf  = trsync=0x%08X(near=%u) sort16=0x%08X(near=%u) fill16=0x%08X(near=%u) ring64=0x%08X(near=%u) gmul=0x%08X(near=%u)\n",
            cold.rva_state_trade_sync, cold.near_state_trade_sync,
            cold.rva_sort_item16, cold.near_sort_item16,
            cold.rva_fill_u16, cold.near_fill_u16,
            cold.rva_ringbuf_accum64, cold.near_ringbuf_accum64,
            cold.rva_gauss_mul_leaf, cold.near_gauss_mul_leaf);
-    printf("  rva_wave10_helpers   = recon=0x%08X ally_s=0x%08X air(c1=0x%08X c2=0x%08X c3=0x%08X st=0x%08X tbl=0x%08X mul=0x%08X) tr(new=0x%08X ct=0x%08X dt=0x%08X er=0x%08X)\n",
+    printf("  rva_air_trade_helper = recon=0x%08X ally_s=0x%08X air(c1=0x%08X c2=0x%08X c3=0x%08X st=0x%08X tbl=0x%08X mul=0x%08X) tr(new=0x%08X ct=0x%08X dt=0x%08X er=0x%08X)\n",
            cold.rva_state_path_recon, cold.rva_is_allied_slow,
            cold.rva_air_wing_check1, cold.rva_air_wing_check2, cold.rva_air_wing_check3,
            cold.rva_air_wing_stat, cold.rva_air_table_ptr, cold.rva_air_mult_ptr,
            cold.rva_hoi4_op_new, cold.rva_trade_item_ctor, cold.rva_trade_entry_dtor, cold.rva_trade_arr_erase);
-    printf("  rva_wave11_sweep     = absum=0x%08X(near=%u) stmod=0x%08X(near=%u) stres=0x%08X(near=%u) rsup=0x%08X(near=%u) rspa=0x%08X(near=%u) | h(0x%08X,0x%08X,0x%08X)\n",
+    printf("  rva_air_state_supply = absum=0x%08X(near=%u) stmod=0x%08X(near=%u) stres=0x%08X(near=%u) rsup=0x%08X(near=%u) rspa=0x%08X(near=%u) | h(0x%08X,0x%08X,0x%08X)\n",
            cold.rva_airbase_count_sum, cold.near_airbase_count_sum,
            cold.rva_state_get_mod_val, cold.near_state_get_mod_val,
            cold.rva_state_get_res_base, cold.near_state_get_res_base,
            cold.rva_reset_supply_work, cold.near_reset_supply_work,
            cold.rva_reset_sparse_data, cold.near_reset_sparse_data,
            cold.rva_sparse_clear_arr, cold.rva_supply_clear_b8, cold.rva_supply_clear_2a8);
-    printf("  rva_wave12_zng       = def(i2=0x%08X d=0x%08X end=0x%08X rst=0x%08X) inf(i2=0x%08X i=0x%08X f=0x%08X end=0x%08X rst=0x%08X) crc=0x%08X adl=0x%08X\n",
+    printf("  rva_zlib_ng_targets  = def(i2=0x%08X d=0x%08X end=0x%08X rst=0x%08X) inf(i2=0x%08X i=0x%08X f=0x%08X end=0x%08X rst=0x%08X) crc=0x%08X adl=0x%08X\n",
            cold.rva_zlib_deflate_init2, cold.rva_zlib_deflate, cold.rva_zlib_deflate_end, cold.rva_zlib_deflate_reset,
            cold.rva_zlib_inflate_init2, cold.rva_zlib_inflate_init, cold.rva_zlib_inflate, cold.rva_zlib_inflate_end, cold.rva_zlib_inflate_reset,
            cold.rva_zlib_crc32_little, cold.rva_zlib_adler32);
-    printf("  rva_wave12_13_mp_jit = md5=0x%08X(near=%u) mm3=0x%08X(near=%u) mps=0x%08X(near=%u) mpr=0x%08X(near=%u) | jit(ev=0x%08X near=%u ct=0x%08X dt=0x%08X)\n",
+    printf("  rva_hash_mp_jit      = md5=0x%08X(near=%u) mm3=0x%08X(near=%u) mps=0x%08X(near=%u) mpr=0x%08X(near=%u) | jit(ev=0x%08X near=%u ct=0x%08X dt=0x%08X)\n",
            cold.rva_md5_transform, cold.near_md5_transform,
            cold.rva_murmurhash3_stream, cold.near_murmurhash3_stream,
            cold.rva_mp_send_chunk, cold.near_mp_send_chunk,
            cold.rva_mp_recv_chunk, cold.near_mp_recv_chunk,
            cold.rva_sv_formula_eval, cold.near_sv_formula_eval,
            cold.rva_sv_guard_ctor, cold.rva_sv_guard_dtor);
-    printf("  rva_wave13b_c        = and=0x%08X(near=%u) nor=0x%08X(near=%u) or=0x%08X(near=%u) sort16r=0x%08X(near=%u)\n",
+    printf("  rva_trig_jit_sort16  = and=0x%08X(near=%u) nor=0x%08X(near=%u) or=0x%08X(near=%u) sort16r=0x%08X(near=%u)\n",
            cold.rva_and_trig_eval, cold.near_and_trig_eval,
            cold.rva_nor_trig_eval, cold.near_nor_trig_eval,
            cold.rva_or_trig_eval, cold.near_or_trig_eval,
            cold.rva_sort_render16, cold.near_sort_render16);
-    printf("  rva_wave14_sweep     = tok=0x%08X(near=%u) grow=0x%08X(near=%u) flip=0x%08X(near=%u) srst=0x%08X(near=%u) smrg=0x%08X(near=%u) blk=0x%08X(near=%u) hash_twins=%u\n",
+    printf("  rva_token_hash_sup   = tok=0x%08X(near=%u) grow=0x%08X(near=%u) flip=0x%08X(near=%u) srst=0x%08X(near=%u) smrg=0x%08X(near=%u) blk=0x%08X(near=%u) hash_twins=%u\n",
            cold.rva_get_token_str, cold.near_get_token_str,
            cold.rva_grow_str_table, cold.near_grow_str_table,
            cold.rva_flip_dir, cold.near_flip_dir,
@@ -597,27 +612,27 @@ int main(int argc, char** argv) {
            cold.rva_sup_par_merge, cold.near_sup_par_merge,
            cold.rva_has_block_order, cold.near_has_block_order,
            cold.find_hash_str_count);
-    printf("  rva_wave14_globals   = tok(init=0x%08X max=0x%08X emp=0x%08X rw=0x%08X tbl=0x%08X) sup(ins1=0x%08X ins2=0x%08X)\n",
+    printf("  rva_token_globals    = tok(init=0x%08X max=0x%08X emp=0x%08X rw=0x%08X tbl=0x%08X) sup(ins1=0x%08X ins2=0x%08X)\n",
            cold.rva_tok_init_flag, cold.rva_tok_max_idx, cold.rva_tok_empty_str,
            cold.rva_tok_rwlock, cold.rva_tok_str_table,
            cold.rva_sup_arr_ins1, cold.rva_sup_arr_ins2);
-    printf("  rva_wave15_peace     = treaty=0x%08X(near=%u) ret_occ=0x%08X(near=%u) on_act=0x%08X(near=%u) st_ret=0x%08X(near=%u) st_ctrl=0x%08X(near=%u)\n",
+    printf("  rva_peace_conf       = treaty=0x%08X(near=%u) ret_occ=0x%08X(near=%u) on_act=0x%08X(near=%u) st_ret=0x%08X(near=%u) st_ctrl=0x%08X(near=%u)\n",
            cold.rva_peace_apply_treaty, cold.near_peace_apply_treaty,
            cold.rva_peace_return_occ, cold.near_peace_return_occ,
            cold.rva_peace_on_actions, cold.near_peace_on_actions,
            cold.rva_state_return_occ, cold.near_state_return_occ,
            cold.rva_state_set_ctrl, cold.near_state_set_ctrl);
-    printf("  rva_wave15_area_sup  = rebuild=0x%08X(near=%u) reg_prov=0x%08X(near=%u, pb=0x%08X) sup_acc=0x%08X(near=%u)\n",
+    printf("  rva_area_sup_accum   = rebuild=0x%08X(near=%u) reg_prov=0x%08X(near=%u, pb=0x%08X) sup_acc=0x%08X(near=%u)\n",
            cold.rva_enemies_rebuild_dty, cold.near_enemies_rebuild_dty,
            cold.rva_enemies_reg_provs, cold.near_enemies_reg_provs, cold.rva_arr8_push_back,
            cold.rva_sup_par_score_accum, cold.near_sup_par_score_accum);
-    printf("  rva_wave16_spikes    = res_amt=0x%08X(near=%u, mod_id=0x%X) res_exp=0x%08X(near=%u, extra=0x%08X) sqrt_w=0x%08X(near=%u) dist=0x%08X(near=%u) emp16=0x%08X(near=%u)\n",
+    printf("  rva_res_dist_leaves  = res_amt=0x%08X(near=%u, mod_id=0x%X) res_exp=0x%08X(near=%u, extra=0x%08X) sqrt_w=0x%08X(near=%u) dist=0x%08X(near=%u) emp16=0x%08X(near=%u)\n",
            cold.rva_state_get_res_amt, cold.near_state_get_res_amt, cold.mod_local_res_factor_id,
            cold.rva_state_res_export, cold.near_state_res_export, cold.rva_state_extra_res_fn,
            cold.rva_fixed_sqrt_wrap, cold.near_fixed_sqrt_wrap,
            cold.rva_map_get_dist, cold.near_map_get_dist,
            cold.rva_sup_score_emplace16, cold.near_sup_score_emplace16);
-    printf("  rva_wave17_workers   = pass_own=0x%08X(near=%u) nav_adj=0x%08X(near=%u) heap32=0x%08X(near=%u) rail=0x%08X erms=[0x%08X(%u), 0x%08X(%u), 0x%08X(%u)]\n",
+    printf("  rva_worker_erms_heap = pass_own=0x%08X(near=%u) nav_adj=0x%08X(near=%u) heap32=0x%08X(near=%u) rail=0x%08X erms=[0x%08X(%u), 0x%08X(%u), 0x%08X(%u)]\n",
            cold.rva_can_pass_state_own, cold.near_can_pass_state_own,
            cold.rva_can_naval_sup_adj, cold.near_can_naval_sup_adj,
            cold.rva_heap32_sift_down, cold.near_heap32_sift_down,
@@ -625,52 +640,52 @@ int main(int argc, char** argv) {
            cold.rva_sup_erms_site[0], cold.erms_site_len[0],
            cold.rva_sup_erms_site[1], cold.erms_site_len[1],
            cold.rva_sup_erms_site[2], cold.erms_site_len[2]);
-    printf("  rva_wave17_adj_hlp   = edge=0x%08X pa=0x%08X snavy=0x%08X s1=0x%08X s2=0x%08X rule=0x%08X pb=0x%08X\n",
+    printf("  rva_naval_adj_helper = edge=0x%08X pa=0x%08X snavy=0x%08X s1=0x%08X s2=0x%08X rule=0x%08X pb=0x%08X\n",
            cold.rva_adj_get_edge, cold.rva_adj_can_pass_a, cold.rva_adj_get_strat_navy,
            cold.rva_adj_check_sea_1, cold.rva_adj_check_sea_2, cold.rva_adj_check_rule,
            cold.rva_adj_can_pass_b);
-    printf("  rva_wave18_freeze    = allied=0x%08X(near=%u, id=0x%X) tvm=0x%08X getv=0x%08X(near=%u) hasv=0x%08X(near=%u) rh160=0x%08X(near=%u)\n",
+    printf("  rva_script_varmap    = allied=0x%08X(near=%u, id=0x%X) tvm=0x%08X getv=0x%08X(near=%u) hasv=0x%08X(near=%u) rh160=0x%08X(near=%u)\n",
            cold.rva_is_allied_slow, cold.near_is_allied_slow, cold.ally_rel_type_id,
            cold.rva_get_temp_varmap,
            cold.rva_varmap_get_var, cold.near_varmap_get_var,
            cold.rva_varmap_has_var, cold.near_varmap_has_var,
            cold.rva_rh160_try_emplace, cold.near_rh160_try_emplace);
-    printf("  rva_wave18_leaves    = wthr=0x%08X(near=%u) uw=0x%08X(near=%u) pcol=0x%08X(near=%u) awsum=0x%08X(near=%u) edty=0x%08X(near=%u) burn=0x%08X(near=%u)\n",
+    printf("  rva_weather_leaves   = wthr=0x%08X(near=%u) uw=0x%08X(near=%u) pcol=0x%08X(near=%u) awsum=0x%08X(near=%u) edty=0x%08X(near=%u) burn=0x%08X(near=%u)\n",
            cold.rva_weather_hourly_math, cold.near_weather_hourly,
            cold.rva_sup_unit_weight, cold.near_sup_unit_weight,
            cold.rva_sup_prov_collect, cold.near_sup_prov_collect,
            cold.rva_air_wing_flag_sum, cold.near_air_wing_flag_sum,
            cold.rva_entity_dirty_check, cold.near_entity_dirty_check,
            cold.rva_burning_toggle, cold.near_burning_toggle);
-    printf("  rva_wave19_stubs     = pair(loop=0x%08X cont=0x%08X) frust3(loop=0x%08X cull=0x%08X pass=0x%08X)\n",
+    printf("  rva_pair_frust_stubs = pair(loop=0x%08X cont=0x%08X) frust3(loop=0x%08X cull=0x%08X pass=0x%08X)\n",
            cold.rva_startup_pair_loop, cold.rva_startup_pair_cont,
            cold.rva_w3_frustum_loop, cold.rva_w3_frustum_cull, cold.rva_w3_frustum_pass);
-    printf("  rva_wave20_self_work = gmap=0x%08X(near=%u) trade_scan=0x%08X(near=%u, rsz24=0x%08X) bldg_ratio=0x%08X(near=%u)\n",
+    printf("  rva_trade_bldg_gmap  = gmap=0x%08X(near=%u) trade_scan=0x%08X(near=%u, rsz24=0x%08X) bldg_ratio=0x%08X(near=%u)\n",
            cold.rva_gmap_update, cold.near_gmap_update,
            cold.rva_trade_eligible_scan, cold.near_trade_eligible_scan, cold.rva_arr24_resize,
            cold.rva_bldg_health_ratio, cold.near_bldg_health_ratio);
-    printf("  rva_wave21_final     = anim=0x%08X(near=%u) strhash=0x%08X(near=%u)\n",
+    printf("  rva_anim_strhash     = anim=0x%08X(near=%u) strhash=0x%08X(near=%u)\n",
            cold.rva_entity_anim_update, cold.near_entity_anim_update,
            cold.rva_str_hashmap_find, cold.near_str_hashmap_find);
-    printf("  rva_wave22_sweep     = sw_thk=0x%08X hw_yld=0x%08X nav_z=0x%08X(near=%u) rail_d=0x%08X(near=%u)\n",
+    printf("  rva_naval_rail_yield = sw_thk=0x%08X hw_yld=0x%08X nav_z=0x%08X(near=%u) rail_d=0x%08X(near=%u)\n",
            cold.rva_switch_to_thread_thunk, cold.rva_hourly_wait_yield,
            cold.rva_update_naval_zones, cold.near_update_naval_zones,
            cold.rva_rail_river_dijk, cold.near_rail_river_dijk);
-    printf("  rva_wave22_helpers   = alloc=0x%08X svtbl=0x%08X pdist=0x%08X dmul=0x%08X nacc=0x%08X nreg=0x%08X rctor=0x%08X rass=0x%08X rmgr=0x%08X rlvl=0x%08X g123=(0x%08X,0x%08X,0x%08X)\n",
+    printf("  rva_rail_nav_helpers = alloc=0x%08X svtbl=0x%08X pdist=0x%08X dmul=0x%08X nacc=0x%08X nreg=0x%08X rctor=0x%08X rass=0x%08X rmgr=0x%08X rlvl=0x%08X g123=(0x%08X,0x%08X,0x%08X)\n",
            cold.rva_pdx_new_del_alloc, cold.rva_small_alloc_vtbl,
            cold.rva_prov_get_dist, cold.rva_sup_dist_mul_ptr,
            cold.rva_get_naval_access, cold.rva_can_pass_naval_reg,
            cold.rva_rail_res_arr_ctor, cold.rva_rail_res_assign,
            cold.rva_river_mgr_ptr, cold.rva_river_lvl_ptr,
            cold.rva_rail_cap_g1, cold.rva_rail_cap_g2, cold.rva_rail_cap_g3);
-    printf("  rva_wave23_leaves    = rng_dtor=0x%08X(near=%u) e8_dtor=0x%08X(near=%u) s60_dtor=0x%08X(near=%u) f32=0x%08X(near=%u) p64=0x%08X(near=%u) clrf0=0x%08X(near=%u)\n",
+    printf("  rva_supply_dtor_leaf = rng_dtor=0x%08X(near=%u) e8_dtor=0x%08X(near=%u) s60_dtor=0x%08X(near=%u) f32=0x%08X(near=%u) p64=0x%08X(near=%u) clrf0=0x%08X(near=%u)\n",
            cold.rva_supply_prov_range_dtor, cold.near_supply_prov_range_dtor,
            cold.rva_supply_obj_e8_dtor, cold.near_supply_obj_e8_dtor,
            cold.rva_supply_obj_60_dtor, cold.near_supply_obj_60_dtor,
            cold.rva_gs_find_int32_arr, cold.near_gs_find_int32_arr,
            cold.rva_rh24_pair64_find, cold.near_rh24_pair64_find,
            cold.rva_clear_ctry_slot_f0, cold.near_clear_ctry_slot_f0);
-    printf("  rva_wave25_md        = id8=%u[0x%08X(%u),0x%08X(%u),0x%08X(%u)] tiv=0x%08X(near=%u) aq=0x%08X(near=%u) eq16=0x%08X(near=%u) eq24=0x%08X(near=%u) dvis=0x%08X(near=%u)\n",
+    printf("  rva_trigger_dec_eq   = id8=%u[0x%08X(%u),0x%08X(%u),0x%08X(%u)] tiv=0x%08X(near=%u) aq=0x%08X(near=%u) eq16=0x%08X(near=%u) eq24=0x%08X(near=%u) dvis=0x%08X(near=%u)\n",
            cold.find_obj_by_id8_count,
            cold.rva_find_obj_by_id8[0], cold.near_find_obj_by_id8[0],
            cold.rva_find_obj_by_id8[1], cold.near_find_obj_by_id8[1],
@@ -680,12 +695,12 @@ int main(int argc, char** argv) {
            cold.rva_sorted_equip_ratio16, cold.near_sorted_equip_ratio16,
            cold.rva_sorted_equip_ratio24, cold.near_sorted_equip_ratio24,
            cold.rva_decision_visible, cold.near_decision_visible);
-    printf("  rva_wave25_helpers   = prof=0x%08X tlog=0x%08X scv=0x%08X tls=0x%08X nochk=0x%08X sctor=0x%08X sset=0x%08X sdtor=0x%08X\n",
+    printf("  rva_scope_dec_helper = prof=0x%08X tlog=0x%08X scv=0x%08X tls=0x%08X nochk=0x%08X sctor=0x%08X sset=0x%08X sdtor=0x%08X\n",
            cold.rva_prof_enabled_flag, cold.rva_trig_log_flag,
            cold.rva_check_scope_valid, cold.rva_hoi4_tls_index,
            cold.rva_decision_nochecks, cold.rva_scope_ctor,
            cold.rva_scope_set_ctry, cold.rva_scope_dtor);
-    printf("  rva_wave26_md_deep   = war=0x%08X(near=%u) sub=0x%08X(near=%u) svg(c=0x%08X/%u d=0x%08X/%u) da=0x%08X(near=%u,mod=0x%X) smax=0x%08X(near=%u) frt=0x%08X(near=%u) | cmask=0x%08X smask=0x%08X\n",
+    printf("  rva_war_front_dec    = war=0x%08X(near=%u) sub=0x%08X(near=%u) svg(c=0x%08X/%u d=0x%08X/%u) da=0x%08X(near=%u,mod=0x%X) smax=0x%08X(near=%u) frt=0x%08X(near=%u) | cmask=0x%08X smask=0x%08X\n",
            cold.rva_has_war_between_provs, cold.near_has_war_between_provs,
            cold.rva_subunit_matches_list, cold.near_subunit_matches_list,
            cold.rva_sv_guard_ctor, cold.near_sv_guard_ctor,
@@ -2416,7 +2431,7 @@ int main(int argc, char** argv) {
            cold.rva_loc_mutator1, cold.near_loc_mutator1,
            cold.rva_loc_mutator2, cold.near_loc_mutator2,
            cold.rva_loc_mutator3, cold.near_loc_mutator3);
-    printf("[INFO] WaveD 0-RVA: l6=0x%08X/%u(c=0x%08X) l4=0x%08X/%u(c=0x%08X) lrst=0x%08X/%u(c=0x%08X) cst=0x%08X/%u(app=0x%08X) mct=0x%08X/%u(ctor=0x%08X dtor=0x%08X dyn=0x%08X res=0x%08X idx=0x%08X)\n",
+    printf("[INFO] Supply/Scope 0-RVA: l6=0x%08X/%u(c=0x%08X) l4=0x%08X/%u(c=0x%08X) lrst=0x%08X/%u(c=0x%08X) cst=0x%08X/%u(app=0x%08X) mct=0x%08X/%u(ctor=0x%08X dtor=0x%08X dyn=0x%08X res=0x%08X idx=0x%08X)\n",
            cold.rva_sup_lambda6, cold.near_sup_lambda6, cold.rva_sup_lambda6_callee,
            cold.rva_sup_lambda4, cold.near_sup_lambda4, cold.rva_sup_lambda4_callee,
            cold.rva_sup_lambda_rst, cold.near_sup_lambda_rst, cold.rva_sup_lambda_rst_callee,
@@ -2424,13 +2439,13 @@ int main(int argc, char** argv) {
            cold.rva_matches_ctry_tag, cold.near_matches_ctry_tag,
            cold.rva_mct_scope_ctor, cold.rva_mct_scope_dtor,
            cold.rva_mct_eval_dyn_tag, cold.rva_mct_resolve_tag, cold.rva_mct_tag_idx);
-    printf("[INFO] WaveD2 0-RVA: ci_rh=0x%08X/%u(loc=0x%08X) grad=0x%08X/%u sup_dist=0x%08X/%u(loop=0x%08X nl=0x%08X last=0x%08X) sup_sort=0x%08X/%u\n",
+    printf("[INFO] Grad/Dist/Sort 0-RVA: ci_rh=0x%08X/%u(loc=0x%08X) grad=0x%08X/%u sup_dist=0x%08X/%u(loop=0x%08X nl=0x%08X last=0x%08X) sup_sort=0x%08X/%u\n",
            cold.rva_ci_rh_lookup, cold.near_ci_rh_lookup, cold.rva_crt_locale_changed,
            cold.rva_grad_border_fill, cold.near_grad_border_fill,
            cold.rva_sup_dist_fn, cold.near_sup_dist_fn,
            cold.rva_sup_dist_idiv_loop, cold.rva_sup_dist_nonlast, cold.rva_sup_dist_last,
            cold.rva_sup_node_stable_sort, cold.near_sup_node_stable_sort);
-    printf("[INFO] WaveE1 0-RVA: army_lxd=0x%08X/%u air_lxd=0x%08X/%u(body=0x%08X) trade_p1=0x%08X/%u(lam=0x%08X/%u) att_loc=0x%08X/%u att_bone=0x%08X/%u qt=0x%08X/%u land_astar=0x%08X/%u\n",
+    printf("[INFO] ParFor/LandAStar 0-RVA: army_lxd=0x%08X/%u air_lxd=0x%08X/%u(body=0x%08X) trade_p1=0x%08X/%u(lam=0x%08X/%u) att_loc=0x%08X/%u att_bone=0x%08X/%u qt=0x%08X/%u land_astar=0x%08X/%u\n",
            cold.rva_army_member_lambda, cold.near_army_member_lambda,
            cold.rva_strat_air_lambda, cold.near_strat_air_lambda, cold.rva_strat_air_lambda_callee,
            cold.rva_parfor_trade_p1, cold.near_parfor_trade_p1,
@@ -2439,7 +2454,7 @@ int main(int argc, char** argv) {
            cold.rva_find_bone_by_name, cold.near_find_bone_by_name,
            cold.rva_entity_quadtree_upd, cold.near_entity_quadtree_upd,
            cold.rva_land_astar, cold.near_land_astar);
-    printf("[INFO] WaveE2 0-RVA: org=0x%08X/%u(site=0x%08X->0x%08X mod=0x%X) frt=0x%08X/%u(0x%08X..0x%08X stub=0x%08X) refptr=0x%08X/%u+0x%08X/%u(flg=0x%08X) bdr=0x%08X/%u(p3=0x%08X a3=0x%08X hl=0x%08X) ctry2=0x%08X/%u eq=0x%08X/%u str=0x%08X/%u ol=0x%08X/%u\n",
+    printf("[INFO] Combat/Border/BFS 0-RVA: org=0x%08X/%u(site=0x%08X->0x%08X mod=0x%X) frt=0x%08X/%u(0x%08X..0x%08X stub=0x%08X) refptr=0x%08X/%u+0x%08X/%u(flg=0x%08X) bdr=0x%08X/%u(p3=0x%08X a3=0x%08X hl=0x%08X) ctry2=0x%08X/%u eq=0x%08X/%u str=0x%08X/%u ol=0x%08X/%u\n",
            cold.rva_army_calc_org_regain, cold.near_army_calc_org_regain,
            cold.rva_org_scope_patch_site, cold.rva_org_scope_skip_dst, cold.org_dyn_mod_id,
            cold.rva_frontline_dbg_fn, cold.near_frontline_dbg_fn,
@@ -2452,14 +2467,14 @@ int main(int argc, char** argv) {
            cold.rva_equip_valid_chain, cold.near_equip_valid_chain,
            cold.rva_calc_strength_ratio, cold.near_calc_strength_ratio,
            cold.rva_openlist_bfs_fn, cold.near_openlist_bfs_fn);
-    printf("[INFO] WaveE3 0-RVA: log_fl=0x%08X/%u(vfile=0x%08X) wake_n=0x%08X/%u(slot=0x%08X) prod=0x%08X/%u sfc=0x%08X/%u arena40=0x%08X/%u rvm_tok=(0x%X,0x%X,0x%X)\n",
+    printf("[INFO] Log/Wake/Prod 0-RVA: log_fl=0x%08X/%u(vfile=0x%08X) wake_n=0x%08X/%u(slot=0x%08X) prod=0x%08X/%u sfc=0x%08X/%u arena40=0x%08X/%u rvm_tok=(0x%X,0x%X,0x%X)\n",
            cold.rva_file_logger_flush, cold.near_file_logger_flush, cold.rva_vfile_physfs_vtbl,
            cold.rva_worker_wake_n, cold.near_worker_wake_n, cold.rva_worker_wake_slot,
            cold.rva_prod_hourly_update, cold.near_prod_hourly_update,
            cold.rva_supply_flow_collect, cold.near_supply_flow_collect,
            cold.rva_arena_alloc40_zero, cold.near_arena_alloc40_zero,
            cold.rvm_tok_20, cold.rvm_tok_18, cold.rvm_tok_28);
-    printf("[INFO] WaveE4 0-RVA: wake=0x%08X/%u sup_sort=0x%08X/%u sup_cprov=0x%08X/%u(drf=0x%08X c2=0x%08X) sup_cupd=0x%08X/%u(c=0x%08X) sup_pmod=0x%08X/%u(mod=0x%X c1=0x%08X fm=0x%08X c2=0x%08X c3=0x%08X) can_prod=0x%08X/%u\n",
+    printf("[INFO] SupLambda/CanProd 0-RVA: wake=0x%08X/%u sup_sort=0x%08X/%u sup_cprov=0x%08X/%u(drf=0x%08X c2=0x%08X) sup_cupd=0x%08X/%u(c=0x%08X) sup_pmod=0x%08X/%u(mod=0x%X c1=0x%08X fm=0x%08X c2=0x%08X c3=0x%08X) can_prod=0x%08X/%u\n",
            cold.rva_worker_wake, cold.near_worker_wake,
            cold.rva_sup_lambda_sort, cold.near_sup_lambda_sort,
            cold.rva_sup_lambda_ctry_prov, cold.near_sup_lambda_ctry_prov,
@@ -2475,7 +2490,7 @@ int main(int argc, char** argv) {
         !cold.rva_supply_flow_collect || cold.near_supply_flow_collect < 5u ||
         !cold.rva_arena_alloc40_zero || cold.near_arena_alloc40_zero < 5u ||
         !cold.rvm_tok_20 || !cold.rvm_tok_18 || !cold.rvm_tok_28) {
-        printf("[FAIL] Wave E3 0-RVA resolution incomplete!\n");
+        printf("[FAIL] Log/Wake/Prod 0-RVA resolution incomplete!\n");
         return 7;
     }
     printf("[INFO] Body-Contract Auto-Sleep Guard: %u/%u verified (slept=%u)\n",
@@ -2489,26 +2504,26 @@ int main(int argc, char** argv) {
     }
     if (!hoi4_sim::VerifyLandAStarBindingOffline(
             reinterpret_cast<uintptr_t>(img.data()), cold.rva_land_astar, cold.near_land_astar)) {
-        printf("[FAIL] Wave E1-C ValidateAndBindLandAStar failed on mapped hoi4.exe!\n");
+        printf("[FAIL] ValidateAndBindLandAStar failed on mapped hoi4.exe!\n");
         return 8;
     }
-    printf("[PASS] Wave E1-C ValidateAndBindLandAStar extracted all 18 helpers/globals from hoi4.exe\n");
+    printf("[PASS] ValidateAndBindLandAStar extracted all 18 helpers/globals from hoi4.exe\n");
     if (!hoi4_sim::VerifyWaveE3BindingsOffline(
             reinterpret_cast<uintptr_t>(img.data()),
             cold.rva_prod_hourly_update, cold.near_prod_hourly_update,
             cold.rva_supply_flow_collect, cold.near_supply_flow_collect,
             cold.rva_arena_alloc40_zero, cold.near_arena_alloc40_zero,
             cold.rva_assert_enabled_flag)) {
-        printf("[FAIL] Wave E3-7/E3-8 ValidateAndBind failed on mapped hoi4.exe!\n");
+        printf("[FAIL] ProdHourly/SupplyFlowCollect/Arena40 ValidateAndBind failed on mapped hoi4.exe!\n");
         return 8;
     }
-    printf("[PASS] Wave E3-7/E3-8 ValidateAndBind extracted all ProdHourly/SupplyFlowCollect/Arena40 helpers from hoi4.exe\n");
+    printf("[PASS] ValidateAndBind extracted all ProdHourly/SupplyFlowCollect/Arena40 helpers from hoi4.exe\n");
     if (!hoi4_sim::VerifyWaveE4BindingsOffline(reinterpret_cast<uintptr_t>(img.data()), cold)) {
-        printf("[FAIL] Wave E4-4/E4-10 ValidateAndBind failed on mapped hoi4.exe!\n");
+        printf("[FAIL] UpdateSupply lambdas / CanProduce ValidateAndBind failed on mapped hoi4.exe!\n");
         return 8;
     }
-    printf("[PASS] Wave E4-4/E4-10 ValidateAndBind verified all 4 UpdateSupply lambdas + CanProduce on hoi4.exe\n");
-    printf("[INFO] Wave E5 0-RVA: mod_add=0x%X(near=%u) crt_memcmp=0x%X(near=%u) rmv=0x%X(near=%u) unit_str_cap=0x%X(near=%u,hnd=0x%X) ab_metric=0x%X(near=%u) calc_air_score=0x%X(near=%u) collect_wings=0x%X(near=%u)\n",
+    printf("[PASS] ValidateAndBind verified all 4 UpdateSupply lambdas + CanProduce on hoi4.exe\n");
+    printf("[INFO] Mod/Memcmp/Air 0-RVA: mod_add=0x%X(near=%u) crt_memcmp=0x%X(near=%u) rmv=0x%X(near=%u) unit_str_cap=0x%X(near=%u,hnd=0x%X) ab_metric=0x%X(near=%u) calc_air_score=0x%X(near=%u) collect_wings=0x%X(near=%u)\n",
            cold.rva_weather_mod_add, cold.near_weather_mod_add,
            cold.rva_crt_memcmp, cold.near_crt_memcmp,
            cold.rva_sup_route_minvals, cold.near_sup_route_minvals,
@@ -2517,11 +2532,11 @@ int main(int argc, char** argv) {
            cold.rva_calc_air_score, cold.near_calc_air_score,
            cold.rva_collect_mission_wings, cold.near_collect_mission_wings);
     if (!hoi4_sim::VerifyWaveE5BindingsOffline(reinterpret_cast<uintptr_t>(img.data()), cold)) {
-        printf("[FAIL] Wave E5 ValidateAndBind failed on mapped hoi4.exe!\n");
+        printf("[FAIL] CrtMemcmp/SimLeaves/AirHotspots ValidateAndBind failed on mapped hoi4.exe!\n");
         return 8;
     }
-    printf("[PASS] Wave E5 ValidateAndBind verified CrtMemcmp/SupRouteMinVals/UnitStrCap/AirBaseMetric/CalcAirScore/CollectWings on hoi4.exe\n");
-    printf("[INFO] Wave E6 0-RVA: create_bd=0x%X(near=%u) str_assign=0x%X(near=%u) push_child=0x%X(near=%u) copy_scaled=0x%X(near=%u) ch_resize=0x%X\n",
+    printf("[PASS] ValidateAndBind verified CrtMemcmp/SupRouteMinVals/UnitStrCap/AirBaseMetric/CalcAirScore/CollectWings on hoi4.exe\n");
+    printf("[INFO] ModBreakdown/CopyScaled 0-RVA: create_bd=0x%X(near=%u) str_assign=0x%X(near=%u) push_child=0x%X(near=%u) copy_scaled=0x%X(near=%u) ch_resize=0x%X\n",
            cold.rva_mod_create_breakdown, cold.near_mod_create_breakdown,
            cold.rva_std_str_assign, cold.near_std_str_assign,
            cold.rva_mod_push_child, cold.near_mod_push_child,
@@ -2531,10 +2546,39 @@ int main(int argc, char** argv) {
         !cold.rva_mod_copy_scaled || !cold.rva_mod_children_resize ||
         cold.near_mod_create_breakdown < 5u || cold.near_std_str_assign < 5u ||
         cold.near_mod_push_child < 5u || cold.near_mod_copy_scaled < 5u) {
-        printf("[FAIL] Wave E6 0-RVA modifier helper resolution or body contract failed!\n");
+        printf("[FAIL] Modifier breakdown/CopyScaled 0-RVA resolution or body contract failed!\n");
         return 8;
     }
-    printf("[PASS] Wave E6 0-RVA verified CreateBreakdown/StrAssign/PushChild/CopyScaled/ChildrenResize on hoi4.exe\n");
+    printf("[PASS] Modifier 0-RVA verified CreateBreakdown/StrAssign/PushChild/CopyScaled/ChildrenResize on hoi4.exe\n");
+    {
+        uint32_t ai_dlc_off = 0u, ai_tmpl_off = 0u;
+        if (!hoi4_accel::VerifyAiRoleScorerOffsetsOffline(
+                reinterpret_cast<uintptr_t>(img.data()), cold.rva_ai_role_template_score,
+                ai_dlc_off, ai_tmpl_off) ||
+            ai_tmpl_off < 0x424u || ai_tmpl_off > 0x448u) {
+            printf("[FAIL] Bug #1 VerifyAiRoleScorerOffsetsOffline failed (dlc=0x%X tmpl=0x%X)\n",
+                   ai_dlc_off, ai_tmpl_off);
+            return 8;
+        }
+        printf("[PASS] Bug #1 AiRoleTemplateScore dynamic offsets verified on hoi4.exe (g_off_ai_tmpl_flag=0x%X, g_off_ai_dlc_flag=0x%X)\n",
+               ai_tmpl_off, ai_dlc_off);
+
+        uint32_t deinit_rva = 0u, exit_iat_rva = 0u;
+        if (!hoi4_save::VerifySaveQuitBarrierTargetsOffline(
+                reinterpret_cast<uintptr_t>(img.data()), deinit_rva, exit_iat_rva)) {
+            printf("[FAIL] Bug #2 VerifySaveQuitBarrierTargetsOffline failed on hoi4.exe!\n");
+            return 8;
+        }
+        printf("[PASS] Bug #2 SaveAccel quit barriers verified on hoi4.exe (PHYSFS_deinit=0x%08X, IAT!ExitProcess=0x%08X)\n",
+               deinit_rva, exit_iat_rva);
+
+        printf("[INFO] Bug #3 MetaEvalGuard 0-RVA: trig_eval=0x%08X(%u) trig_tt1=0x%08X(%u) trig_tt2=0x%08X(%u) eff_exec=0x%08X(%u) eff_tt=0x%08X(%u)\n",
+               cold.rva_meta_trig_eval, cold.near_meta_trig_eval,
+               cold.rva_meta_trig_tt1, cold.near_meta_trig_tt1,
+               cold.rva_meta_trig_tt2, cold.near_meta_trig_tt2,
+               cold.rva_meta_eff_exec, cold.near_meta_eff_exec,
+               cold.rva_meta_eff_tt, cold.near_meta_eff_tt);
+    }
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 4 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
            69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + 32u + 3u + 5u + 6u + 7u + 1u + cold.find_obj_by_id8_count + cold.find_hash_str_count);

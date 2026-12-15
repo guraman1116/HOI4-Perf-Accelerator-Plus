@@ -1680,7 +1680,7 @@ __forceinline void IncTree48EmptyFast() noexcept {
 }
 
 void __fastcall DetourTree48Clear(Tree48* tree) noexcept {
-    // Wave E4-2: Empty-tree fast-return skips cold heap head->parent deref + 3 dirty writes on ~290M empty clears!
+    // Empty-tree fast-return skips cold heap head->parent deref + 3 dirty writes on ~290M empty clears!
     if (g_e4_tree48_empty_fast && tree->size == 0) {
         IncTree48EmptyFast();
         return;
@@ -3161,7 +3161,7 @@ FnNavalCanalOk    g_naval_canal_ok       = nullptr;
 FnNavalHasPort    g_naval_has_port       = nullptr;
 uint32_t          g_wave9_hooked         = 0;
 
-// Wave E4-7: Compact 8B A* node state (3x smaller working set than 24B NavalNode24!).
+// Compact 8B A* node state (3x smaller working set than 24B NavalNode24!).
 // Materializes NavalNode24 chain only when u == goal_id (zero f/g needed by ReconstructPath).
 struct NavalNode8 {
     uint32_t g;
@@ -3319,19 +3319,19 @@ struct NavalCompactGraph {
     std::vector<NavalEdgeStatic> edges;
     std::vector<uint32_t>        sea_comp;
 
-    // Wave E4-7: Per-edge canal index table (up to 32 unique canals)
+    // Per-edge canal index table (up to 32 unique canals)
     const void*           canals[32]{};
     uint32_t              num_canals      = 0u;
     bool                  canals_overflow = false;
 
-    // Wave E4-7: 250-node static sea-region adjacency bitsets (for check_reg == 1 BFS pre-check)
+    // 250-node static sea-region adjacency bitsets (for check_reg == 1 BFS pre-check)
     bool                  reg_graph_valid = false;
     int32_t               max_reg_id      = -1;
     int32_t               null_reg_id     = -1;
     uint32_t              reg_words       = 0u;
     std::vector<uint64_t> reg_adj; // [num_reg_nodes * kNavalRegWords]
 
-    // Wave E4-7: L1 port_bits bitset (2 KB for 16K provinces, rebuilt lazily on port_mgr/hour change)
+    // L1 port_bits bitset (2 KB for 16K provinces, rebuilt lazily on port_mgr/hour change)
     const uint8_t*        port_mgr_key   = nullptr;
     const uint8_t*        port_b_key     = nullptr;
     int32_t               port_sz_key    = -1;
@@ -3341,7 +3341,7 @@ struct NavalCompactGraph {
     uint64_t              port_bits_gen  = 0ULL;
     std::vector<uint64_t> port_bits;
 
-    // Wave E4-7: Per-hour 2048-slot exact naval path memo (allocated lazily on first use)
+    // Per-hour 2048-slot exact naval path memo (allocated lazily on first use)
     std::vector<NavalMemoEntry> memo;
 
     __declspec(noinline) void RebuildPortBits(
@@ -3464,7 +3464,7 @@ struct NavalCompactGraph {
             provs[static_cast<size_t>(u)].edge_cnt   = static_cast<uint16_t>(cnt <= 65535u ? cnt : 65535u);
         }
 
-        // Wave E3-5: Undirected Union-Find sea components + exact edge/canal symmetry audit
+        // Undirected Union-Find sea components + exact edge/canal symmetry audit
         sea_comp.resize(static_cast<size_t>(n_provs));
         for (int32_t i = 0; i < n_provs; ++i) {
             sea_comp[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
@@ -3480,7 +3480,7 @@ struct NavalCompactGraph {
         const NavalProvStatic* const sp = provs.data();
         const NavalEdgeStatic* const se = edges.data();
 
-        // Wave E4-7: Build static sea-region adjacency bitset over ALL transitions in s_edges
+        // Build static sea-region adjacency bitset over ALL transitions in s_edges
         // (including null-reg synthetic node so port/land/unregioned transitions NEVER false-reject!).
         reg_graph_valid = (rid_valid && max_rid >= 0);
         max_reg_id      = max_rid;
@@ -3502,7 +3502,7 @@ struct NavalCompactGraph {
                 const uint32_t ru_c = uf_find(static_cast<uint32_t>(u));
                 const uint32_t rv_c = uf_find(static_cast<uint32_t>(v));
                 if (ru_c != rv_c) sea_comp[rv_c] = ru_c;
-                // Wave E4+: Sea-to-sea edges ONLY! Land provinces are dead-end leaves (cannot transit overland);
+                // Sea-to-sea edges ONLY! Land provinces are dead-end leaves (cannot transit overland);
                 // adding sea<->land edges created land-region wormholes bridging opposite seas (e.g. Med<->Atlantic).
                 if (reg_graph_valid && u_sea && sp[v].is_land == 0u) {
                     const int32_t rv = sp[v].reg ? sp[v].reg_id : null_reg_id;
@@ -3811,7 +3811,7 @@ void __fastcall DetourFindNavalPath(
         return;
     }
 
-    // Wave E4-7 / E4+: Exact Per-Hour Naval Path Memo (2048-slot direct-mapped, exact 2-bit reg_acc for <=512 regions)
+    // Exact Per-Hour Naval Path Memo (2048-slot direct-mapped, exact 2-bit reg_acc for <=512 regions)
     const bool memo_eligible =
         g_e4_naval_opt && use_canal_mask && (port_b != nullptr) &&
         (!check_reg || (ng.reg_graph_valid && ng.max_reg_id < static_cast<int32_t>(kNavalMemoMaxReg)));
@@ -3873,7 +3873,7 @@ void __fastcall DetourFindNavalPath(
         }
     }
 
-    // Wave E4-7 / E4+: Sea-Only Region Reachability Bitset BFS Pre-Check (check_reg == 1)
+    // Sea-Only Region Reachability Bitset BFS Pre-Check (check_reg == 1)
     // Projects land start/goal ports onto their unique port_sea_id so overland land-region wormholes are impossible.
     if (g_e4_naval_opt && check_reg && ng.reg_graph_valid) {
         const bool start_land = (s_provs[start_id].is_land != 0u);
@@ -4280,7 +4280,7 @@ struct StatePathTls {
     StateHeapEntry16* heap        = nullptr;
     int32_t           heap_cap    = 0;
 
-    // Wave E3-3: Static undirected land components + gen-stamped CanPassStateOwner memo
+    // Static undirected land components + gen-stamped CanPassStateOwner memo
     std::vector<uint32_t> land_comp;
     const uint8_t* const* land_key_pt = nullptr;
     int32_t               land_key_cnt = 0;
@@ -4416,7 +4416,7 @@ uint8_t __fastcall DetourFindStatePath(
 
     StatePathTls& tls = t_state_path_tls;
 
-    // Wave E3-3a: Lazily build static undirected land components and O(1) reject unreachable starts
+    // Lazily build static undirected land components and O(1) reject unreachable starts
     const uint8_t* const s1 = (states_pt && states_cnt > 1) ? states_pt[1] : nullptr;
     const uint8_t* const d1 = s1 ? *reinterpret_cast<const uint8_t* const*>(s1 + 0x30) : nullptr;
     if (g_e3_state_path_opt &&
@@ -4448,7 +4448,7 @@ uint8_t __fastcall DetourFindStatePath(
         return 0u;
     }
 
-    // Wave E3-3b: Hoisted + TLS-gen-memoized CanPassStateOwner when edge_pred == CanPassStateOwner
+    // Hoisted + TLS-gen-memoized CanPassStateOwner when edge_pred == CanPassStateOwner
     const bool use_inline_can_pass =
         g_e3_state_path_opt && pred_ctx != nullptr &&
         g_off_gs_tag_to_idx != 0u && g_off_gs_countries != 0u &&
@@ -5033,7 +5033,7 @@ FnTradeItemCtor  g_trade_item_ctor       = nullptr;
 FnTradeEntryDtor g_trade_entry_dtor      = nullptr;
 FnTradeArrErase  g_trade_arr_erase       = nullptr;
 
-// Wave E3-6: TLS gen-stamped state_id set (zero 8KB stack memset, no O(S^2) cliff at >640 states!)
+// TLS gen-stamped state_id set (zero 8KB stack memset, no O(S^2) cliff at >640 states!)
 struct StateTradeSyncTls {
     uint32_t*       seen_gen = nullptr;
     const uint8_t** seen_ptr = nullptr;
@@ -6636,7 +6636,7 @@ void __fastcall DetourEnemiesRegisterProvinces(void* area_mgr_raw) {
     }
 }
 
-// Wave E4-5: Per-task TLS 4096-entry Hub-Memoization + factor==100k/0 fastpath + lock-xadd batching
+// Per-task TLS 4096-entry Hub-Memoization + factor==100k/0 fastpath + lock-xadd batching
 struct HubScoreMemoEntry {
     uint32_t gen;
     uint32_t key;
@@ -6928,7 +6928,7 @@ int64_t* __fastcall DetourFixedSqrtWrapper(const int64_t* in, int64_t* out) noex
     return out;
 }
 
-// Wave E4-8: Shared lock-free lazy d2 LUT for DetourMapGetDistance (0-LSB bit-exact!)
+// Shared lock-free lazy d2 LUT for DetourMapGetDistance (0-LSB bit-exact!)
 //   d2 in (0, 262144):          flat 1 MB atomic<uint32_t> table (0 collisions)
 //   d2 in [262144, 2097152):    65536-slot packed atomic<uint64_t> (key<<32 | val)
 //   d2 >= 2097152 (k=d2>>10<16384): flat 64 KB atomic<uint32_t> table (stores val<<5)
@@ -11169,6 +11169,11 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                 ++g_bool_trig_hooked;
                 any = true;
             }
+        }
+        // Always guard CMetaTrigger/CMetaEffect whenever Bool Trigger L2 JIT is active.
+        {
+            uint32_t meta_inst = 0u, meta_fail = 0u;
+            hoi4_accel::InstallMetaEvalGuardHooks(host_base, s, meta_inst, meta_fail);
         }
     }
 
@@ -15494,7 +15499,7 @@ bool RunSimAccelUnitTests() {
         }
     }
 
-    // Wave E3-3: DetourFindStatePath land-component O(1) reject + CanPassStateOwner target reject & controller memo
+    // DetourFindStatePath land-component O(1) reject + CanPassStateOwner target reject & controller memo
     {
         const auto saved_gs   = g_gamestate_slot;
         const auto saved_sea  = g_dijk_sea_dist_ptr;
@@ -15591,12 +15596,12 @@ bool RunSimAccelUnitTests() {
         g_off_gs_countries            = saved_ctry;
         g_e3_state_path_opt           = saved_opt;
         if (!comp_ok || !tgt_ok || r_ok != 1u) {
-            printf("[FAIL] Wave E3-3 FindStatePath opt mismatch comp=%d tgt=%d ok=%u\n", comp_ok, tgt_ok, r_ok);
+            printf("[FAIL] FindStatePath opt mismatch comp=%d tgt=%d ok=%u\n", comp_ok, tgt_ok, r_ok);
             return false;
         }
     }
 
-    // Wave E3-5: DetourFindNavalPath sea-component O(1) reject + unenterable goal + 1-hop blocked pre-check
+    // DetourFindNavalPath sea-component O(1) reject + unenterable goal + 1-hop blocked pre-check
     {
         const auto saved_gs    = g_gamestate_slot;
         const auto saved_sea   = g_dijk_sea_dist_ptr;
@@ -15701,13 +15706,13 @@ bool RunSimAccelUnitTests() {
         g_naval_reconstruct = saved_rec;
         g_e3_naval_path_opt = saved_opt;
         if (!np_comp_ok || !np_1hop_ok || !np_goal_ok || !np_reach_ok) {
-            printf("[FAIL] Wave E3-5 FindNavalPath pre-check mismatch comp=%d 1hop=%d goal=%d reach=%d\n",
+            printf("[FAIL] FindNavalPath pre-check mismatch comp=%d 1hop=%d goal=%d reach=%d\n",
                    np_comp_ok, np_1hop_ok, np_goal_ok, np_reach_ok);
             return false;
         }
     }
 
-    // Wave E3-6: DetourStateTradeSync TLS gen-stamped state_id set + exists checked BEFORE eligible + >640 states!
+    // DetourStateTradeSync TLS gen-stamped state_id set + exists checked BEFORE eligible + >640 states!
     {
         const auto saved_gs   = g_gamestate_slot;
         const auto saved_tag  = g_off_gs_tag_to_idx;
@@ -15799,14 +15804,14 @@ bool RunSimAccelUnitTests() {
         g_trade_item_ctor   = saved_ctor;
         g_e3_state_trade_opt = saved_opt;
         if (!sts_ok) {
-            printf("[FAIL] Wave E3-6 DetourStateTradeSync TLS state_id set mismatch ctors=%d\n", s_ctor_calls_e36);
+            printf("[FAIL] DetourStateTradeSync TLS state_id set mismatch ctors=%d\n", s_ctor_calls_e36);
             return false;
         }
     }
 
-    printf("[PASS] SimAccel Wave E3 unit tests (FindStatePath land-comp/CanPassStateOwner memo, FindNavalPath sea-comp/goal/1-hop, StateTradeSync TLS state_id set + exists-before-eligible)\n");
+    printf("[PASS] SimAccel path/trade unit tests (FindStatePath land-comp/CanPassStateOwner memo, FindNavalPath sea-comp/goal/1-hop, StateTradeSync TLS state_id set + exists-before-eligible)\n");
 
-    // Wave E4 unit tests: E4-2 Tree48 empty fast-return, E4-7 Naval region BFS + exact memo + port_bits + 8B A*,
+    // Tree48 empty fast-return, Naval region BFS + exact memo + port_bits + 8B A*,
     //                     E4-8 MapGetDistance shared lock-free d2 LUT 0-LSB parity
     {
         // E4-2: Empty Tree48 (size == 0) returns without touching head pointer!
@@ -15815,7 +15820,7 @@ bool RunSimAccelUnitTests() {
         DetourTree48Clear(&empty_tree); // Would crash if head->parent were dereferenced!
         if (empty_tree.size != 0u ||
             g_e4_t48_empty_hits.load(std::memory_order_relaxed) < t48_before) {
-            printf("[FAIL] Wave E4-2 DetourTree48Clear empty fast-return failed\n");
+            printf("[FAIL] DetourTree48Clear empty fast-return failed\n");
             return false;
         }
 
@@ -15833,7 +15838,7 @@ bool RunSimAccelUnitTests() {
             const int64_t v1 = LookupMapDistD2Exact(d2); // cold populate
             const int64_t v2 = LookupMapDistD2Exact(d2); // warm LUT hit
             if (v1 != expected_d2 || v2 != expected_d2) {
-                printf("[FAIL] Wave E4-8 d2 LUT mismatch d2=%d ref=%lld v1=%lld v2=%lld\n",
+                printf("[FAIL] MapGetDistance d2 LUT mismatch d2=%d ref=%lld v1=%lld v2=%lld\n",
                        d2, static_cast<long long>(expected_d2), static_cast<long long>(v1), static_cast<long long>(v2));
                 return false;
             }
@@ -15939,7 +15944,7 @@ bool RunSimAccelUnitTests() {
         const bool reg_bfs_ok = (s_e47_len == 0) &&
                                 (g_e4_nav_reg_rejects.load(std::memory_order_relaxed) == reg_before + 1u);
 
-        // 3. Wave E4+: Land-region wormhole regression + 304-region (>256!) memo test!
+        // 3. Land-region wormhole regression + 304-region (>256!) memo test!
         // Sea0 (reg 300) -- Sea1 (reg 301, BLOCKED) -- Sea2 (reg 302) -- Sea3 (reg 304)
         // Plus LandPort4 (in LandReg 303, port=Sea0) and LandPort5 (in SAME LandReg 303, port=Sea3)!
         // Old reg_adj teleported Sea0 -> LandReg 303 -> Sea3; fixed sea-only reg_adj MUST reject!
@@ -16015,13 +16020,13 @@ bool RunSimAccelUnitTests() {
         g_e3_naval_path_opt = saved_e3;
         g_e4_naval_opt      = saved_e4;
         if (!p1_ok || !memo_ok || !reg_bfs_ok || !e4p_memo304_ok || !e4p_land_ok) {
-            printf("[FAIL] Wave E4-7 FindNavalPath opt mismatch p1=%d memo=%d reg_bfs=%d memo304=%d land=%d\n",
+            printf("[FAIL] FindNavalPath opt mismatch p1=%d memo=%d reg_bfs=%d memo304=%d land=%d\n",
                    p1_ok, memo_ok, reg_bfs_ok, e4p_memo304_ok, e4p_land_ok);
             return false;
         }
     }
 
-    printf("[PASS] SimAccel Wave E4 unit tests (Tree48 empty fast-return, Naval 8B A* + region BFS + exact memo, MapGetDistance lock-free d2 LUT 0-LSB parity)\n");
+    printf("[PASS] SimAccel memo/LUT unit tests (Tree48 empty fast-return, Naval 8B A* + region BFS + exact memo, MapGetDistance lock-free d2 LUT 0-LSB parity)\n");
     return true;
 }
 

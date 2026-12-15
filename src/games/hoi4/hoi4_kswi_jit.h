@@ -27,6 +27,12 @@ void InstallKswiJitHooks(uintptr_t base,
                          uint32_t& hooks_installed,
                          uint32_t& hooks_failed);
 
+// Idempotently installs ScopedMetaEval guards on CMetaTrigger/CMetaEffect virtual entrypoints.
+void InstallMetaEvalGuardHooks(uintptr_t base,
+                               const hoi4_sigs::ResolvedSigs& sigs,
+                               uint32_t& hooks_installed,
+                               uint32_t& hooks_failed);
+
 void OnKswiJitSessionReset();
 
 void GetKswiJitStats(KswiJitStats& out);
@@ -76,5 +82,6 @@ bool IsOffsiteBuildingEffect(void* effect_ptr);
 void ShutdownKswiJit(bool process_terminating = false) noexcept;
 
 bool RunKswiJitUnitTests();
+bool RunL2JitTransientAbaRegressionTest();
 
 } // namespace hoi4_accel

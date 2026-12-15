@@ -180,6 +180,7 @@ void* ScoreAiRoleTemplatesLazy(uint8_t* const* templates,
                                void* tmpl_validator,
                                float fp_scale,
                                uint8_t ignore_role_tags,
+                               uint32_t tmpl_flag_off,
                                double* out_best_score,
                                double* out_template_score,
                                const AiRoleScoringCallbacks& cb,
@@ -238,7 +239,7 @@ void* ScoreAiRoleTemplatesLazy(uint8_t* const* templates,
             if (cb.is_tmpl_usable(tmpl_validator, tmpl, cb.ctx) == 0u) {
                 continue;
             }
-            if (tmpl[0x424] != 0u) {
+            if (tmpl[tmpl_flag_off] != 0u) {
                 continue;
             }
 
@@ -348,7 +349,8 @@ uint8_t LiveAiIsTmplUsable(void* validator, void* tmpl, void*) noexcept {
     return g_fn_ai_is_tmpl_usable(validator, tmpl, 0u);
 }
 
-uint32_t g_off_ai_dlc_flag = 0xBE0u;
+uint32_t g_off_ai_dlc_flag  = 0xBE0u;
+uint32_t g_off_ai_tmpl_flag = 0x42Cu;
 
 void* __fastcall DetourAiRoleTemplateScore(uint8_t* self,
                                            uint8_t* role,
@@ -398,7 +400,7 @@ void* __fastcall DetourAiRoleTemplateScore(uint8_t* self,
     void* const res = ScoreAiRoleTemplatesLazy(
         templates, template_cnt, role_tags, role_tag_cnt,
         role_entries, role_entry_cnt, ctry_tag, tmpl_validator,
-        g_ai_role_fp_scale, ignore_role_tags,
+        g_ai_role_fp_scale, ignore_role_tags, g_off_ai_tmpl_flag,
         out_best_score, out_template_score, kLiveCb, &hits);
     if (hits != 0u) {
         auto& st = LocalStats().ai_role_cache_hits;
@@ -419,7 +421,7 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     uint32_t call_n = 0u;
     uint32_t fp_const_rva = 0u;
     bool seen_v9_call = false;
-    bool seen_flag424 = false;
+    uint32_t dec_tmpl_flag = 0u;
     bool seen_cvtsi230 = false;
     uint32_t dec_dlc_flag = 0u;
 
@@ -442,9 +444,9 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
             sig_x64::ExtractRipRelTarget(p, ins.len, fn_rva + static_cast<uint32_t>(off), fp_const_rva);
         }
         // cmp byte ptr [r14+0x424..0x448], 0 -> 41 80 BE <disp32> 00 (0x424 in 1.20.1, 0x42C in 1.20.2+)
-        if (ins.len == 8u && p[0] == 0x41u && p[1] == 0x80u && p[2] == 0xBEu &&
+        if (!dec_tmpl_flag && ins.len == 8u && p[0] == 0x41u && p[1] == 0x80u && p[2] == 0xBEu &&
             ins.disp32 >= 0x424 && ins.disp32 <= 0x448 && p[7] == 0x00u) {
-            seen_flag424 = true;
+            dec_tmpl_flag = static_cast<uint32_t>(ins.disp32);
         }
         // call qword ptr [rax+0x48] -> FF 50 48
         if (ins.len == 3u && p[0] == 0xFFu && p[1] == 0x50u && p[2] == 0x48u) {
@@ -466,7 +468,7 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
         off += ins.len;
     }
 
-    if (call_n < 9u || !fp_const_rva || !seen_v9_call || !seen_flag424 || !seen_cvtsi230 || !dec_dlc_flag) {
+    if (call_n < 9u || !fp_const_rva || !seen_v9_call || !dec_tmpl_flag || !seen_cvtsi230 || !dec_dlc_flag) {
         return false;
     }
     // Sanity check ordering: calls[5..8] must appear around the hot scoring loop.
@@ -481,6 +483,7 @@ bool ExtractAiRoleScorerHelpers(uintptr_t base, uint32_t fn_rva) noexcept {
     }
 
     g_off_ai_dlc_flag        = dec_dlc_flag;
+    g_off_ai_tmpl_flag       = dec_tmpl_flag;
     g_ai_role_fp_scale       = scale_val;
     g_fn_ai_get_tag          = reinterpret_cast<FnPtrToPtr>(base + calls[0]);
     g_fn_ai_get_country      = reinterpret_cast<FnPtrToU8Ptr>(base + calls[1]);
@@ -3575,7 +3578,7 @@ bool TestCompSubtractAndOverlap() noexcept {
 
 bool TestRoleEntryCacheLazyHoist() noexcept {
     struct MockTmpl {
-        uint8_t pad[0x428]{};
+        uint8_t pad[0x450]{};
         int32_t tag = 0;
         uint8_t usable = 1u;
         int32_t id = 0;
@@ -3595,14 +3598,14 @@ bool TestRoleEntryCacheLazyHoist() noexcept {
         }
     };
 
-    auto run_case = [](int32_t num_entries) -> bool {
+    auto run_case = [](int32_t num_entries, uint32_t tmpl_flag_off) -> bool {
         std::vector<MockTmpl> tmpls(4);
         std::vector<uint8_t*> tmpl_ptrs(4);
         for (int32_t i = 0; i < 4; ++i) {
             tmpls[i].id = i;
             tmpls[i].tag = (i == 0) ? 77 : 99; // Only tmpl 0 matches role_tag 77 -> triggers bl=0->bl=1 retry!
             tmpls[i].usable = (i == 1) ? 0u : 1u;
-            tmpls[i].pad[0x424] = (i == 2) ? 1u : 0u;
+            tmpls[i].pad[tmpl_flag_off] = (i == 2) ? 1u : 0u;
             tmpl_ptrs[i] = reinterpret_cast<uint8_t*>(&tmpls[i]);
         }
 
@@ -3654,7 +3657,7 @@ bool TestRoleEntryCacheLazyHoist() noexcept {
         void* const got_ptr = ScoreAiRoleTemplatesLazy(
             tmpl_ptrs.data(), 4, role_tags, 1,
             entry_ptrs.data(), num_entries,
-            nullptr, nullptr, 100000.0f, 0u,
+            nullptr, nullptr, 100000.0f, 0u, tmpl_flag_off,
             &got_best, &got_tscore, cb, &cache_hits);
 
         double ref_best = -1.0;
@@ -3666,7 +3669,7 @@ bool TestRoleEntryCacheLazyHoist() noexcept {
                 uint8_t* const tmpl = tmpl_ptrs[static_cast<size_t>(ti)];
                 if (bl == 0u && cb.has_tag_overlap(tmpl, role_tags, 1, &ctx) == 0u) continue;
                 if (cb.is_tmpl_usable(nullptr, tmpl, &ctx) == 0u) continue;
-                if (tmpl[0x424] != 0u) continue;
+                if (tmpl[tmpl_flag_off] != 0u) continue;
                 for (int32_t ki = 0; ki < num_entries; ++ki) {
                     uint8_t* const entry = entry_ptrs[static_cast<size_t>(ki)];
                     const auto* me = reinterpret_cast<const MockEntry*>(entry);
@@ -3698,7 +3701,7 @@ bool TestRoleEntryCacheLazyHoist() noexcept {
         return true;
     };
 
-    return run_case(16) && run_case(300);
+    return run_case(16, 0x424u) && run_case(16, 0x42Cu) && run_case(300, 0x42Cu);
 }
 
 bool TestEquipPoolIsAllZeroSse2() noexcept {
@@ -3961,6 +3964,20 @@ void GetUnitAiAccelStats(UnitAiAccelStats& out) noexcept {
     out.naval_spot_skips      = std::atomic_ref<uint64_t>(g_naval_spot_skips_raw).load(std::memory_order_relaxed);
     out.tf_mod_weather_skips  = 0u;
     out.army_loop_uaf_rescues = std::atomic_ref<uint64_t>(g_army_loop_uaf_rescues_raw).load(std::memory_order_relaxed);
+}
+
+bool VerifyAiRoleScorerOffsetsOffline(uintptr_t base,
+                                      uint32_t fn_rva,
+                                      uint32_t& out_dlc_flag_off,
+                                      uint32_t& out_tmpl_flag_off) noexcept {
+    out_dlc_flag_off  = 0u;
+    out_tmpl_flag_off = 0u;
+    if (!ExtractAiRoleScorerHelpers(base, fn_rva)) {
+        return false;
+    }
+    out_dlc_flag_off  = g_off_ai_dlc_flag;
+    out_tmpl_flag_off = g_off_ai_tmpl_flag;
+    return true;
 }
 
 bool RunUnitAiAccelUnitTests() noexcept {
