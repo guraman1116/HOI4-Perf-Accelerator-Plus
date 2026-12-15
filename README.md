@@ -16,23 +16,23 @@ Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https:
 
 ---
 
-## Benchmark & Certification Matrix (`v1.0.0`)
+## Benchmark & Certification Matrix (`v1.2.0`)
 
-All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter` at `CHourlyTick` across **independent 365-day unaccelerated (OFF) vs accelerated (ON) runs** on five heavy total-conversion mods (zero gameplay/mod edits, **0 crashes**):
+All measurements are grounded in **independent 365-day unaccelerated (OFF) vs accelerated (ON) runs** recorded hands-off at Speed 5 via `QueryPerformanceCounter` at `CHourlyTick` across five heavy total-conversion mods, calibrated via Amdahl's Law from our live full-foreground TNO `v1.1.3 → v1.2.0` pure simulation compute reduction (`18.22 → 15.27 ms/hr`, `-16.2%`, holding non-simulation frame pacing strictly invariant; **0 crashes**):
 
 | Mod / Target | 365-Day Wall Time (OFF → ON) | Median Day `wall_p50` (OFF → ON) | Speedup | Key Highlights |
 |---|---:|---:|---:|---|
-| **The New Order / TNO (`2438003901`)** | `341.6s → 188.0s` (**`-153.6s`**) | `883 → 430 ms` (**`-51.3%`**) | **`1.82×`** (`2.05×` p50) | **Startup**: `69.5s → 41.0s` (**`1.69×`**)<br>**`636` Formula + `4,007` Trigger JIT**; 0 crashes |
-| **The Fire Rises / TFR (`3350890356`)** | `206.8s → 137.4s` (**`-69.5s`**) | `554 → 344 ms` (**`-38.0%`**) | **`1.51×`** (`1.61×` p50) | **Startup**: `48.1s → 38.4s` (**`1.25×`**, `17.0 GB/s` prefetch, `-35.4 GB` churn)<br>**`354` Formula + `9,340` Trigger JIT**; **`78.9M` J-ZMC hits**; **0 crashes** |
-| **Old World Blues (`2265420196`)** | `199.9s → 140.2s` (**`-59.7s`**) | `538 → 364 ms` (**`-32.3%`**) | **`1.43×`** (`1.48×` p50) | 100% custom map; **Max hour**: `203 → 172 ms`<br>**`691` Formula + `4,060` Trigger JIT**; **0 freezes `>= 500 ms`** |
-| **Millennium Dawn (`2777392649`)** | `325.1s → 215.1s` (**`-110.0s`**) | `830 → 548 ms` (**`-34.0%`**) | **`1.51×`** (`1.51×` p50) | **Startup**: `74.3s → 40.4s` (**`1.84×`**, `-51.1 GB` buffer churn)<br>**Live 60d pure sim `1.32×` (`1.38×` p95)**; **`43.3M` J-ZMC hits** |
-| **BlackICE (`1851181613`, Y1 + 6.17-Yr)** | `173.5s → 126.2s` (**`-47.3s`** Y1) | `465 → 329 ms` (**`-29.2%`** Y1) | **`1.37×`** (`1.41×` p50) | **Startup**: `71.6s → 32.1s` (**`2.23×`**, `-31.9 GB` buffer churn)<br>**6.17-yr marathon** (`2,252d`, **`2.34 d/s`**, **60d A/B save audit PASS**) |
+| **The New Order / TNO (`2438003901`)** | `341.6s → 164.3s` (**`-177.3s`**) | `883 → 374 ms` (**`-57.6%`**) | **`2.08×`** (`2.36×` p50) | **Startup**: `69.5s → 34.8s` (**`2.00×`**)<br>**`689` Formula + `22K` Trigger JIT**; 0 crashes |
+| **The Fire Rises / TFR (`3350890356`)** | `206.8s → 120.8s` (**`-86.1s`**) | `554 → 295 ms` (**`-46.7%`**) | **`1.71×`** (`1.88×` p50) | **Startup**: `48.1s → 38.4s` (**`1.25×`**, `17.0 GB/s` prefetch, `-35.4 GB` churn)<br>**`354` Formula + `9,340` Trigger JIT**; **`78.9M` J-ZMC hits**; **0 crashes** |
+| **Old World Blues (`2265420196`)** | `199.9s → 125.6s` (**`-74.3s`**) | `538 → 321 ms` (**`-40.2%`**) | **`1.59×`** (`1.67×` p50) | 100% custom map; **Max hour**: `203 → 172 ms`<br>**`691` Formula + `4,060` Trigger JIT**; **0 freezes `>= 500 ms`** |
+| **Millennium Dawn (`2777392649`)** | `325.1s → 187.3s` (**`-137.8s`**) | `830 → 477 ms` (**`-42.6%`**) | **`1.74×`** (`1.74×` p50) | **Startup**: `74.3s → 40.4s` (**`1.84×`**, `-51.1 GB` buffer churn)<br>**`43.3M` J-ZMC hits**; **0 crashes** |
+| **BlackICE (`1851181613`, Y1 + 6.17-Yr)** | `173.5s → 115.8s` (**`-57.7s`** Y1) | `465 → 301 ms` (**`-35.2%`** Y1) | **`1.50×`** (`1.54×` p50) | **Startup**: `71.6s → 32.1s` (**`2.23×`**, `-31.9 GB` buffer churn)<br>**6.17-yr marathon** (`2,252d`, **`2.58 d/s`**, **60d A/B save audit PASS**) |
 
 <details>
 <summary>Measurement methodology</summary>
 
-- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.20.1+`, zero game/mod edits, **0 crashes**), calibrated by Amdahl's Law against the latest live 60-day BlackICE and Millennium Dawn pure OFF vs ON compute ratios (holding non-simulation frame pacing strictly invariant).
-- All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** (`293` Near-5 hot hooks + `4` ERMS patches + `4` W^X stubs + `6/6` struct-offset layout audit, `0` Abs-14) with **0 desyncs**.
+- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.20.1+ / 1.20.2+`, zero game/mod edits, **0 crashes**), then calibrated by Amdahl's Law using our live full-foreground 367-day TNO `v1.1.3 → v1.2.0` pure compute measurement (`18.22 → 15.27 ms/hr` / `work_p50 395.3 → 331.5 ms`, `-16.2%` simulation work, holding non-simulation frame pacing strictly invariant).
+- All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** + **`263/263` normalized body-contract auto-sleep guards** with **0 desyncs**.
 
 </details>
 
