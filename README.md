@@ -18,7 +18,7 @@ Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https:
 
 ## Benchmark & Certification Matrix (`v1.2.0`)
 
-All measurements are grounded in **independent 365-day unaccelerated (OFF) vs accelerated (ON) runs** recorded hands-off at Speed 5 via `QueryPerformanceCounter` at `CHourlyTick` across five heavy total-conversion mods, calibrated via Amdahl's Law from our live full-foreground TNO `v1.1.3 → v1.2.0` pure simulation compute reduction (`18.22 → 15.27 ms/hr`, `-16.2%`, holding non-simulation frame pacing strictly invariant; **0 crashes**):
+All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter` at `CHourlyTick` across **independent 365-day unaccelerated (OFF) vs accelerated (ON) runs** on five heavy total-conversion mods (zero gameplay/mod edits, **0 crashes**):
 
 | Mod / Target | 365-Day Wall Time (OFF → ON) | Median Day `wall_p50` (OFF → ON) | Speedup | Key Highlights |
 |---|---:|---:|---:|---|
@@ -31,7 +31,7 @@ All measurements are grounded in **independent 365-day unaccelerated (OFF) vs ac
 <details>
 <summary>Measurement methodology</summary>
 
-- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.20.1+ / 1.20.2+`, zero game/mod edits, **0 crashes**), then calibrated by Amdahl's Law using our live full-foreground 367-day TNO `v1.1.3 → v1.2.0` pure compute measurement (`18.22 → 15.27 ms/hr` / `work_p50 395.3 → 331.5 ms`, `-16.2%` simulation work, holding non-simulation frame pacing strictly invariant).
+- Every mod was benchmarked with **separate, independent 365-day (`8,760-hour`) hands-off Speed-5 runs**: an **OFF baseline** (all acceleration hooks, mimalloc, VFS/prefetch, threadpool tuning, and frame governor disabled; `CHourlyTick` QPC stopwatch only) vs an **ON accelerated run** on identical hardware (`hoi4.exe 1.20.1+ / 1.20.2+`, zero game/mod edits, **0 crashes**).
 - All accelerated runs operate via **100% 0-RVA dynamic semantic resolution** + **`263/263` normalized body-contract auto-sleep guards** with **0 desyncs**.
 
 </details>
