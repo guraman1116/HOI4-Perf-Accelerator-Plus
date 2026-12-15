@@ -495,6 +495,111 @@ struct ResolvedSigs {
     uint32_t rva_meta_eff_exec           = 0; // CMetaEffect::v[13] Execute (transient heap AST guard)
     uint32_t rva_meta_eff_tt             = 0; // CMetaEffect::v[8] GetTooltip
 
+    // Wave D live-XRay hotspots (UpdateSupply lock-xadd lambdas, ClearScopeTree, MatchesCountryTag)
+    uint32_t rva_sup_lambda6             = 0; // UpdateSupply lambda_6 (4.66s / 94% lock-xadd self)
+    uint32_t rva_sup_lambda6_callee      = 0; // Callee of lambda_6 (0x12B4760 fast-path check)
+    uint32_t rva_sup_lambda4             = 0; // UpdateSupply lambda_4 (3.82s / 1.43s lock-xadd self)
+    uint32_t rva_sup_lambda4_callee      = 0; // Callee of lambda_4 (0x12B8860)
+    uint32_t rva_sup_lambda_rst          = 0; // UpdateSupply lambda_AD0 (17.93s, Blame #6)
+    uint32_t rva_sup_lambda_rst_callee   = 0; // Callee of lambda_AD0 (0x12B47D0)
+    uint32_t rva_clear_scope_tree        = 0; // ClearScopeTreeNode (2.53s / 2.37s self leaf no-op)
+    uint32_t rva_clear_scope_tree_append = 0; // Callee ArrayAppend (0x018E830)
+    uint32_t rva_matches_ctry_tag        = 0; // FindTargetEntryByCountryTag (1.79s / 1.49s self)
+    uint32_t rva_mct_scope_ctor          = 0; // CScope ctor (0x57D580)
+    uint32_t rva_mct_scope_dtor          = 0; // CScope dtor (0x57DC90)
+    uint32_t rva_mct_eval_dyn_tag        = 0; // Eval scripted dynamic tag (0x58C330)
+    uint32_t rva_mct_resolve_tag         = 0; // Resolve static/var tag (0xC0C000)
+    uint32_t rva_mct_tag_idx             = 0; // CCountryTag::GetIndex (0xC0C530)
+
+    // Wave D2 live-XRay hotspots (0-RVA, 100% bit-exact)
+    uint32_t rva_ci_rh_lookup            = 0; // H3: Case-insensitive FNV-1a RH string table lookup (0x2547D20, Spike #7)
+    uint32_t rva_crt_locale_changed      = 0; // H3: CRT __locale_changed global flag (0x36A568C, derived via _strnicmp)
+    uint32_t rva_grad_border_fill        = 0; // H1: CGradientBorder::CFillBufferThreaded (0x163BCC0, Startup #1 = 9.66s + 1.59s)
+    uint32_t rva_sup_dist_fn             = 0; // H2: Supply distribution worker containing idiv loop (0x12B0FF0, 1.50s self)
+    uint32_t rva_sup_dist_idiv_loop      = 0; // H2: Inner loop top & idiv r14 site (0x12B1AD0)
+    uint32_t rva_sup_dist_nonlast        = 0; // H2: Non-last continuation target (0x12B1B1B)
+    uint32_t rva_sup_dist_last           = 0; // H2: Last-element continuation target (0x12B1B3D)
+    uint32_t rva_sup_node_stable_sort    = 0; // Bonus: SupplyNode dual std::stable_sort worker (0x0F45A50, Blame #3 = 372ms)
+
+    // Wave E1 hotspots (0-RVA, 100% bit-exact)
+    uint32_t rva_army_member_lambda      = 0; // E1-A: CArmy/CTaskForce PdxParallelForMemberFn lambda (0x0020D460)
+    uint32_t rva_strat_air_lambda        = 0; // E1-A: CStrategicAir PdxParallelFor lambda (0x00CC8400)
+    uint32_t rva_strat_air_lambda_callee = 0; // E1-A: Callee of StratAir lambda (0x00CAAD40)
+    uint32_t rva_parfor_trade_p1         = 0; // E1-A: TradeEligibleScan PdxParallelFor (0x001CFCF0)
+    uint32_t rva_lambda_trade_p1         = 0; // E1-A: TradeEligibleScan worker lambda (0x0020D810)
+    uint32_t rva_find_locator_or_bone    = 0; // E1-B: 3D mesh attachment locator/bone lookup (0x02392D40)
+    uint32_t rva_find_bone_by_name       = 0; // E1-B: Skeleton bone name lookup (0x0243ACD0)
+    uint32_t rva_land_astar              = 0; // E1-C: Land pathfinding A* (0x00E9F680)
+
+    // Wave E2 hotspots (0-RVA, 100% bit-exact)
+    uint32_t rva_army_calc_org_regain    = 0; // P1: CArmy::CalcOrgRegain (0x00CE3830)
+    uint32_t rva_org_scope_patch_site    = 0; // P1: Unconditional CTriggerScope ctor site (0x00CE4AE5)
+    uint32_t rva_org_scope_skip_dst      = 0; // P1: Skip target after CTriggerScope::Dtor (0x00CE4DBE)
+    uint32_t org_dyn_mod_id              = 0; // P1: Extracted dynamic modifier ID (0x4D)
+    uint32_t rva_frontline_dbg_fn        = 0; // P2a: Player frontline update fn (0x015745A0)
+    uint32_t rva_frontline_dbg_start     = 0; // P2a: Dead debug loop start (0x01574B45)
+    uint32_t rva_frontline_dbg_end       = 0; // P2a: Dead debug loop end / epilogue (0x015756DC)
+    uint32_t rva_frontline_dbg_stub      = 0; // P2a: Verified ret-0 debug logger stub (0x001542E0)
+    uint32_t rva_refptr_get_mut          = 0; // P2b: CRefPtr::_pPtr mut leaf (0x01564CD0)
+    uint32_t rva_refptr_get_const        = 0; // P2b: CRefPtr::_pPtr const leaf (0x01564D50)
+    uint32_t rva_assert_enabled_flag     = 0; // P2b: Global g_assert_enabled byte (0x0369FFD1)
+    uint32_t rva_update_borders_fn       = 0; // P3: CGraphicalMap::UpdateBordersThreaded (0x01315FA0)
+    uint32_t rva_bdr_p3_entry            = 0; // P3: Phase 3 entry site (0x01316B0A)
+    uint32_t rva_bdr_arg3_entry          = 0; // P3: arg3 set-scan entry (0x01316C77)
+    uint32_t rva_bdr_arg3_skip           = 0; // P3: arg3 skip target (0x01316E45)
+    uint32_t rva_bdr_arg3_loop           = 0; // P3: arg3 per-entry loop top (0x01316CC1)
+    uint32_t rva_bdr_arg3_next           = 0; // P3: arg3 loop advance (0x01316E14)
+    uint32_t rva_bdr_hl_scan             = 0; // P3: Phase 3 highlight linear scan entry (0x01316F82)
+    uint32_t rva_bdr_hl_miss             = 0; // P3: Highlight miss target (0x01316ED4)
+    uint32_t rva_bdr_hl_hit              = 0; // P3: Highlight hit target (0x01316F64)
+    uint32_t rva_sup_ctry2_prov          = 0; // P4: Supply country consumer->province dist (0x012B6200)
+    uint32_t rva_sup_ctry2_helper        = 0; // P4: Per-slot helper 0x0129D070
+    uint32_t rva_sup_ctry2_mul           = 0; // P4: Global int64 multiplier (0x033F3E60)
+    uint32_t rva_equip_valid_chain       = 0; // P5a: Equipment validity chain (0x00CF5230)
+    uint32_t rva_eq_scope_ctor           = 0; // P5a: CTriggerScope::Ctor (0x0057D580)
+    uint32_t rva_eq_scope_set_ctry       = 0; // P5a: CTriggerScope::SetCountry (0x00583010)
+    uint32_t rva_eq_scope_dtor           = 0; // P5a: CTriggerScope::Dtor (0x0057DC90)
+    uint32_t rva_calc_strength_ratio     = 0; // P5b: Strength ratio zero-idiv leaf (0x00FFBDE0)
+    uint32_t rva_openlist_bfs_fn         = 0; // P5c: OpenList BFS fn (0x01567BE0)
+    uint32_t rva_openlist_idiv[5]{};          // P5c: 5x ring-buffer idiv wrap sites in OpenList BFS
+
+    // Wave E3 hotspots (0-RVA, 100% bit-exact)
+    uint32_t rva_file_logger_flush       = 0; // E3-2: CFileLogger::Flush (0x02293500)
+    uint32_t rva_vfile_physfs_vtbl       = 0; // E3-2: SVirtualFile_PHYSFS vtable (0x02C14018)
+    uint32_t rva_worker_wake_n           = 0; // E3-4: WorkerWakeN (0x02561FB0)
+    uint32_t rva_worker_wake_slot        = 0; // E3-4: WorkerWakeSlot (0x02562140)
+    uint32_t rva_prod_hourly_update      = 0; // E3-7a: CProduction::HourlyUpdate (0x00EDFAC0)
+    uint32_t rva_supply_flow_collect     = 0; // E3-7b: Country supply-flow collector (0x0117F3D0)
+    uint32_t rva_arena_alloc40_zero      = 0; // E3-8: 40B-stride arena zero allocator (0x00EFEBD0)
+
+    // Wave E4 hotspots (0-RVA, 100% bit-exact)
+    uint32_t rva_sup_lambda_sort         = 0; // E4-4a: UpdateSupply node-sort lambda (0x00F52CA0)
+    uint32_t rva_sup_lambda_ctry_prov    = 0; // E4-4b: UpdateSupply country-prov lambda (0x00F52D10)
+    uint32_t rva_sup_lambda_deref        = 0; // E4-4:  Shared CRefPtr deref helper (0x00F45850)
+    uint32_t rva_sup_lambda_ctry_prov_c2 = 0; // E4-4b: 2nd callee of 0x00F52D10 (0x012C5EF0)
+    uint32_t rva_sup_lambda_ctry_upd     = 0; // E4-4c: UpdateSupply country-update lambda (0x00F522C0)
+    uint32_t rva_sup_lambda_ctry_upd_c   = 0; // E4-4c: Callee of 0x00F522C0 (0x012C3FE0)
+    uint32_t rva_sup_lambda_prov_mod     = 0; // E4-4d: UpdateSupply prov-modifier lambda (0x00F52110)
+    uint32_t rva_sup_lambda_pm_c1        = 0; // E4-4d: Callee 1 of 0x00F52110 (0x00FA1ED0)
+    uint32_t rva_sup_lambda_pm_mod       = 0; // E4-4d: Callee 2/5 of 0x00F52110 (0x005A68B0)
+    uint32_t rva_sup_lambda_pm_c2        = 0; // E4-4d: Callee 3 of 0x00F52110 (0x00A26F40)
+    uint32_t rva_sup_lambda_pm_c3        = 0; // E4-4d: Callee 4 of 0x00F52110 (0x00FA1FF0)
+    uint32_t rva_prod_line_can_produce   = 0; // E4-10: CProductionLine::CanProduce (0x00C30880)
+    // Wave E5: Safe Final-Polish Wave (0-RVA resolved)
+    uint32_t rva_crt_memcmp              = 0; // E5-2: Static CRT scalar/qword memcmp (0x02611CE0)
+    uint32_t rva_sup_route_minvals       = 0; // E5-3a: Supply route min-val updater (0x012C3840)
+    uint32_t rva_unit_str_cap            = 0; // E5-3b: Unit strength-cap updater (0x00C8D2C0)
+    uint32_t rva_resolve_handle          = 0; // E5-3b/4b: Global handle resolver (0x0228E760)
+    uint32_t rva_airbase_metric_vfunc    = 0; // E5-3c: Airbase/unit metric vfunc (0x00CD5960)
+    uint32_t rva_calc_air_score          = 0; // E5-4a: CCountry::CalcAirScore (0x0072E260)
+    uint32_t rva_collect_mission_wings   = 0; // E5-4b: CAirTheater::CollectMissionWings (0x00CC70A0)
+    // Wave E6: Precision Fixes (0-RVA resolved from CModifier::AddModifier call graph)
+    uint32_t rva_mod_create_breakdown    = 0; // E6-1: CModifier::CreateBreakdownChild (0x00654E70)
+    uint32_t rva_std_str_assign          = 0; // E6-1: std::string::assign(const char*, size_t) (0x0012B670)
+    uint32_t rva_mod_push_child          = 0; // E6-1: CPdxArray<CModifierWrapper*>::PushBack (0x00121FB0)
+    uint32_t rva_mod_copy_scaled         = 0; // E6-1b: CModifier::CopyScaled (0x00655150)
+    uint32_t rva_mod_children_resize     = 0; // E6-1b: CPdxArray<CModifierWrapper*>::Resize (0x002050D0)
+
     // Dynamically extracted struct offsets (0 = unresolved -> hook disabled safely)
     uint32_t off_task_impl              = 0; // CTask -> task_impl* (0x18)
     uint32_t off_task_state             = 0; // task_impl -> state byte (0x60)
@@ -516,6 +621,10 @@ struct ResolvedSigs {
     uint32_t off_techdef_maxlvl         = 0; // CTechnology -> _nMaxLevel int32 (0x3DC)
     uint32_t off_ctry_access_mgr        = 0; // CCountry -> access/wargoal manager ptr
     uint32_t off_access_list[5]{};           // 5 CPdxArray offsets inside access/wargoal manager
+    uint32_t rvm_tok_20                 = 0; // E3-1: ResolveVarMap scope-walk token -> +0x20 (0x298F)
+    uint32_t rvm_tok_18                 = 0; // E3-1: ResolveVarMap scope-walk token -> +0x18 (0x2C94)
+    uint32_t rvm_tok_28                 = 0; // E3-1: ResolveVarMap scope-walk token -> +0x28 (0x2C95)
+    uint32_t sup_lambda_pm_mod_id       = 0; // E4-4d: Extracted modifier ID in 0x00F52110 (0x236)
 
     // Pre-computed safe prologue hook lengths (via sig_x64::AutoComputeNearLen)
     uint8_t  near_task_wait         = 0;
@@ -763,6 +872,53 @@ struct ResolvedSigs {
     uint8_t  near_meta_trig_tt2          = 0;
     uint8_t  near_meta_eff_exec          = 0;
     uint8_t  near_meta_eff_tt            = 0;
+    uint8_t  near_sup_lambda6            = 0;
+    uint8_t  near_sup_lambda4            = 0;
+    uint8_t  near_sup_lambda_rst         = 0;
+    uint8_t  near_clear_scope_tree       = 0;
+    uint8_t  near_matches_ctry_tag       = 0;
+    uint8_t  near_ci_rh_lookup           = 0;
+    uint8_t  near_grad_border_fill       = 0;
+    uint8_t  near_sup_dist_fn            = 0;
+    uint8_t  near_sup_node_stable_sort   = 0;
+    uint8_t  near_army_member_lambda     = 0;
+    uint8_t  near_strat_air_lambda       = 0;
+    uint8_t  near_parfor_trade_p1        = 0;
+    uint8_t  near_lambda_trade_p1        = 0;
+    uint8_t  near_find_locator_or_bone   = 0;
+    uint8_t  near_find_bone_by_name      = 0;
+    uint8_t  near_land_astar             = 0;
+    uint8_t  near_army_calc_org_regain   = 0;
+    uint8_t  near_frontline_dbg_fn       = 0;
+    uint8_t  near_refptr_get_mut         = 0;
+    uint8_t  near_refptr_get_const       = 0;
+    uint8_t  near_update_borders_fn      = 0;
+    uint8_t  near_sup_ctry2_prov         = 0;
+    uint8_t  near_equip_valid_chain      = 0;
+    uint8_t  near_calc_strength_ratio    = 0;
+    uint8_t  near_openlist_bfs_fn        = 0;
+    uint8_t  near_file_logger_flush      = 0;
+    uint8_t  near_worker_wake_n          = 0;
+    uint8_t  near_prod_hourly_update     = 0;
+    uint8_t  near_supply_flow_collect    = 0;
+    uint8_t  near_arena_alloc40_zero     = 0;
+    uint8_t  near_worker_wake            = 0;
+    uint8_t  near_sup_lambda_sort        = 0;
+    uint8_t  near_sup_lambda_ctry_prov   = 0;
+    uint8_t  near_sup_lambda_ctry_upd    = 0;
+    uint8_t  near_sup_lambda_prov_mod    = 0;
+    uint8_t  near_prod_line_can_produce  = 0;
+    uint8_t  near_weather_mod_add        = 0; // E5-1: CModifier::AddModifier (rva_weather_mod_add)
+    uint8_t  near_crt_memcmp             = 0;
+    uint8_t  near_sup_route_minvals      = 0;
+    uint8_t  near_unit_str_cap           = 0;
+    uint8_t  near_airbase_metric_vfunc   = 0;
+    uint8_t  near_calc_air_score         = 0;
+    uint8_t  near_collect_mission_wings  = 0;
+    uint8_t  near_mod_create_breakdown   = 0;
+    uint8_t  near_std_str_assign         = 0;
+    uint8_t  near_mod_push_child         = 0;
+    uint8_t  near_mod_copy_scaled        = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;

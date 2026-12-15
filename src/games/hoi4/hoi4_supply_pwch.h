@@ -34,6 +34,7 @@ struct SupplyPwchStats {
     uint64_t sparse_retain_resets  = 0u;
     uint64_t sparse_retain_reuses  = 0u;
     uint64_t sparse_retain_trimmed = 0u;
+    uint64_t sparse_retain_neg_hits = 0u;
 };
 
 struct SupplyPwchContext {
@@ -151,6 +152,9 @@ void OnSparseMapGrowing(void* sparse_data) noexcept;
 // If `arr_slot` belongs to a tracked `CSupplySparseMap` with `retained_hwm > end_idx`, returns
 // `retained_hwm` and clears tracking so the destructor frees 100% of retained tail buffers!
 int32_t ExpandSparseRangeDtorEnd(uint8_t** arr_slot, int32_t begin_idx, int32_t end_idx) noexcept;
+
+int32_t GetSparseRetainActiveCountForTest() noexcept;
+uint64_t GetSparseSetGenSumForTest() noexcept;
 
 bool RunSupplyPwchUnitTests();
 

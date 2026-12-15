@@ -4,11 +4,13 @@
 #include <intrin.h>
 
 #include "hoi4_lpt_sched.h"
+#include "hoi4_jzmc_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "os_tune.h"
 #include "x64_len_dec.h"
 #include "dual_end_lpt.h"
+#include "shadow_soa.h"
 
 #include <atomic>
 #include <cstdio>
@@ -39,12 +41,14 @@ using FnAiV2            = void(__fastcall*)(void* ai_obj);
 
 using LptDispatcher = ckit::sched::DualEndLptDispatcher<4096u, 9u, 8192u>;
 
-LptSchedContext g_lpt_ctx{};
-uint32_t        g_lpt_hooks_installed = 0u;
-uint32_t        g_lpt_sites_active    = 0u;
-uint32_t        g_lpt_p_cores         = 4u;
-uint32_t        g_lpt_e_cores         = 0u;
-bool            g_lpt_shadow_steal    = false;
+LptSchedContext       g_lpt_ctx{};
+uint32_t              g_lpt_hooks_installed = 0u;
+uint32_t              g_lpt_sites_active    = 0u;
+alignas(64) std::atomic<uint32_t> g_lpt_p_cores{4u};
+alignas(64) std::atomic<uint32_t> g_lpt_e_cores{0u};
+alignas(64) std::atomic<uint32_t> g_lpt_pool_gen{1u};
+bool                              g_lpt_shadow_steal = false;
+alignas(64) algo_core::OnlineTierSpeedModel g_tier_speed_model;
 
 LptDispatcher   g_disp_ai_update{};
 LptDispatcher   g_disp_ctry_hourly{};
@@ -61,6 +65,8 @@ LptDispatcher   g_disp_sup_consumer{};
 LptDispatcher   g_disp_sup_prov{};
 LptDispatcher   g_disp_sup_hub{};
 LptDispatcher   g_disp_sup_ctry2{};
+LptDispatcher   g_disp_trade_p1{};
+alignas(64) std::atomic<uint64_t> g_trade_lpt_dispatches{0u};
 
 FnParFor        g_orig_parfor_ai_update   = nullptr;
 FnWorkerLambda  g_orig_lambda_ai_update   = nullptr;
@@ -120,6 +126,10 @@ FnParFor         g_orig_parfor_sup_ctry2    = nullptr;
 FnWorkerLambda   g_orig_lambda_sup_ctry2    = nullptr;
 FnParForFallback g_fb_sup_ctry2             = nullptr;
 
+FnParFor         g_orig_parfor_trade_p1     = nullptr;
+FnWorkerLambda   g_orig_lambda_trade_p1     = nullptr;
+FnParForFallback g_fb_trade_p1              = nullptr;
+
 __forceinline bool IsECoreWorker() noexcept {
     return g_lpt_ctx.is_ecore_fn ? g_lpt_ctx.is_ecore_fn() : false;
 }
@@ -141,43 +151,102 @@ void ApplyToAllDispatchers(Fn&& fn) noexcept {
     fn(g_disp_sup_prov);
     fn(g_disp_sup_hub);
     fn(g_disp_sup_ctry2);
+    fn(g_disp_trade_p1);
+}
+
+void SyncDispatcherPoolSplit(uint32_t p_cores, uint32_t e_cores) noexcept {
+    p_cores = std::clamp<uint32_t>(p_cores, 1u, LptDispatcher::kMaxStaticWorkers);
+    e_cores = std::min<uint32_t>(e_cores, LptDispatcher::kMaxStaticWorkers - p_cores);
+    const uint32_t e_spd = g_tier_speed_model.SpeedQ8(algo_core::CoreTier::ECoreL3);
+    const uint32_t prev_p = g_lpt_p_cores.load(std::memory_order_relaxed);
+    const uint32_t prev_e = g_lpt_e_cores.load(std::memory_order_relaxed);
+    if (prev_p != p_cores || prev_e != e_cores) {
+        g_lpt_p_cores.store(p_cores, std::memory_order_relaxed);
+        g_lpt_e_cores.store(e_cores, std::memory_order_relaxed);
+        g_lpt_pool_gen.fetch_add(1u, std::memory_order_release);
+    }
+    ApplyToAllDispatchers([&](LptDispatcher& d) noexcept {
+        d.SetHeteroConfig(p_cores, e_cores, e_spd);
+    });
 }
 
 void ConfigureDispatchersFromTopology() noexcept {
-    const auto& topo = eng::os::GetTopologyInfo();
     uint32_t p_cores = 4u;
     uint32_t e_cores = 0u;
-    if (topo.is_hybrid_p_e && topo.bg_phys_cores > 0u && topo.perf_phys_cores > 0u) {
-        p_cores = topo.perf_phys_cores;
-        e_cores = topo.bg_phys_cores;
-    } else if (topo.is_hybrid_p_e || topo.is_asymmetric_l3 || topo.bg_cpu_set_count > 0u) {
-        p_cores = (topo.perf_cpu_set_count > 0u)
-            ? topo.perf_cpu_set_count
-            : ((topo.perf_phys_cores > 0u) ? topo.perf_phys_cores : 1u);
-        e_cores = (topo.bg_cpu_set_count > 0u) ? topo.bg_cpu_set_count : topo.bg_phys_cores;
-    } else if (topo.logical_cpus > 0u) {
-        p_cores = topo.logical_cpus;
-        e_cores = 0u;
+    if (g_lpt_ctx.get_pool_split_fn) {
+        g_lpt_ctx.get_pool_split_fn(p_cores, e_cores);
+    } else {
+        const auto& topo = eng::os::GetTopologyInfo();
+        const uint32_t perf_cap = static_cast<uint32_t>(
+            std::max<int32_t>(eng::os::ComputeSafeNormalWorkerCap(topo), 2));
+        const auto rec = eng::os::RecommendOptimalWorkers(topo, 64u, 32u);
+        const uint32_t total_norm = std::max<uint32_t>(rec.normal_workers, 2u);
+        if (eng::os::IsAsymmetricTopology()) {
+            const uint32_t p_workers = std::min<uint32_t>(total_norm, perf_cap);
+            const uint32_t e_workers = (total_norm > p_workers) ? (total_norm - p_workers) : 0u;
+            // Match actual non-E-core worker pool + 1 main thread slot so StaticShadowSteal never collides.
+            p_cores = std::clamp<uint32_t>(p_workers + 1u, 1u, LptDispatcher::kMaxStaticWorkers);
+            e_cores = std::min<uint32_t>(e_workers, LptDispatcher::kMaxStaticWorkers - p_cores);
+        } else {
+            p_cores = std::clamp<uint32_t>(total_norm + 1u, 1u, LptDispatcher::kMaxStaticWorkers);
+            e_cores = 0u;
+        }
     }
-    g_lpt_p_cores = p_cores;
-    g_lpt_e_cores = e_cores;
-    ApplyToAllDispatchers([&](LptDispatcher& d) noexcept {
-        d.SetHeteroConfig(p_cores, e_cores);
-    });
+    SyncDispatcherPoolSplit(p_cores, e_cores);
+}
+
+__forceinline void RefreshPoolSplitBeforeDispatch(LptDispatcher& disp) noexcept {
+    const uint32_t e_spd = g_tier_speed_model.SpeedQ8(algo_core::CoreTier::ECoreL3);
+    if (!g_lpt_ctx.get_pool_split_fn) {
+        disp.SetHeteroConfig(g_lpt_p_cores.load(std::memory_order_relaxed),
+                             g_lpt_e_cores.load(std::memory_order_relaxed),
+                             e_spd);
+        return;
+    }
+    uint32_t p_slots = 0u;
+    uint32_t e_slots = 0u;
+    g_lpt_ctx.get_pool_split_fn(p_slots, e_slots);
+    p_slots = std::clamp<uint32_t>(p_slots, 1u, LptDispatcher::kMaxStaticWorkers);
+    e_slots = std::min<uint32_t>(e_slots, LptDispatcher::kMaxStaticWorkers - p_slots);
+    if (p_slots != g_lpt_p_cores.load(std::memory_order_relaxed) ||
+        e_slots != g_lpt_e_cores.load(std::memory_order_relaxed)) {
+        SyncDispatcherPoolSplit(p_slots, e_slots);
+    } else {
+        disp.SetHeteroConfig(p_slots, e_slots, e_spd);
+    }
+}
+
+__forceinline bool BeginLptDispatch(LptDispatcher& disp,
+                                    uint32_t n,
+                                    uintptr_t capture_token,
+                                    const uintptr_t* keys) noexcept {
+    RefreshPoolSplitBeforeDispatch(disp);
+    return disp.BeginDispatch(n, capture_token, keys);
 }
 
 __forceinline uint32_t GetLptWorkerSlot(bool is_ecore) noexcept {
     static std::atomic<uint32_t> s_next_p{0u};
     static std::atomic<uint32_t> s_next_e{0u};
+    static std::atomic<uint32_t> s_reset_gen{1u};
     thread_local uint32_t tl_slot  = 0xFFFFFFFFu;
     thread_local bool     tl_was_e = false;
-    if (tl_slot == 0xFFFFFFFFu || tl_was_e != is_ecore) {
+    thread_local uint32_t tl_gen   = 0u;
+    const uint32_t gen = g_lpt_pool_gen.load(std::memory_order_acquire);
+    if (tl_slot == 0xFFFFFFFFu || tl_was_e != is_ecore || tl_gen != gen) {
+        uint32_t expected_gen = s_reset_gen.load(std::memory_order_relaxed);
+        if (expected_gen != gen &&
+            s_reset_gen.compare_exchange_strong(expected_gen, gen, std::memory_order_acq_rel)) {
+            s_next_p.store(0u, std::memory_order_relaxed);
+            s_next_e.store(0u, std::memory_order_relaxed);
+        }
         tl_was_e = is_ecore;
-        const uint32_t p = (g_lpt_p_cores > 0u) ? g_lpt_p_cores : 1u;
-        if (!is_ecore || g_lpt_e_cores == 0u) {
+        tl_gen   = gen;
+        const uint32_t p = std::max<uint32_t>(g_lpt_p_cores.load(std::memory_order_relaxed), 1u);
+        const uint32_t e = g_lpt_e_cores.load(std::memory_order_relaxed);
+        if (!is_ecore || e == 0u) {
             tl_slot = s_next_p.fetch_add(1u, std::memory_order_relaxed) % p;
         } else {
-            tl_slot = p + (s_next_e.fetch_add(1u, std::memory_order_relaxed) % g_lpt_e_cores);
+            tl_slot = p + (s_next_e.fetch_add(1u, std::memory_order_relaxed) % e);
         }
     }
     return tl_slot;
@@ -191,9 +260,23 @@ __forceinline int32_t PopWorkerSlot(LptDispatcher& disp, bool from_tail) noexcep
 }
 
 __forceinline uint32_t WorkerSpeedQ8(bool from_tail) noexcept {
-    return from_tail
-        ? ckit::sched::EwmaCostTable<8192u>::kDefaultECoreQ8
-        : ckit::sched::EwmaCostTable<8192u>::kDefaultSpeedQ8;
+    return g_tier_speed_model.SpeedQ8(from_tail
+        ? algo_core::CoreTier::ECoreL3
+        : algo_core::CoreTier::PPhysPrimary);
+}
+
+__forceinline void RecordWorkerSlotCycles(LptDispatcher& disp,
+                                          int32_t slot,
+                                          uint64_t dt,
+                                          bool from_tail,
+                                          uint32_t spd_q8) noexcept {
+    disp.RecordSlotCycles(slot, dt, spd_q8);
+    if (from_tail) {
+        const uint32_t est = disp.SlotEstCost(slot);
+        if (est >= 4096u) {
+            g_tier_speed_model.Observe(algo_core::CoreTier::ECoreL3, static_cast<uint64_t>(est), dt);
+        }
+    }
 }
 
 __forceinline bool RangeEligibleForLpt(const ParallelRange* range, const void* capture, uint32_t& out_n) noexcept {
@@ -279,7 +362,7 @@ __forceinline void RunLptFallbackWorker(void* arg,
         const int32_t range_pair[2] = { static_cast<int32_t>(idx), static_cast<int32_t>(idx + 1u) };
         const uint64_t t0 = __rdtsc();
         fb(cap_ptr, range_pair);
-        disp.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
+        RecordWorkerSlotCycles(disp, slot, __rdtsc() - t0, from_tail, spd_q8);
     }
 }
 
@@ -295,7 +378,7 @@ void __fastcall DetourParForAiUpdate(
                 for (uint32_t i = 0u; i < n; ++i) {
                     keys[i] = reinterpret_cast<uintptr_t>(data[i]);
                 }
-                if (g_disp_ai_update.BeginDispatch(n, reinterpret_cast<uintptr_t>(arr), keys)) {
+                if (BeginLptDispatch(g_disp_ai_update, n, reinterpret_cast<uintptr_t>(arr), keys)) {
                     DispatchGuard guard{ g_disp_ai_update };
                     g_orig_parfor_ai_update(range, capture, mgr, dep, dbg);
                     return;
@@ -331,7 +414,7 @@ void __fastcall DetourLambdaAiUpdate(void* arg) {
         const uint64_t t0  = __rdtsc();
         const void* const* vt = *reinterpret_cast<const void* const* const*>(ai);
         reinterpret_cast<FnAiV2>(vt[2])(ai);
-        g_disp_ai_update.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
+        RecordWorkerSlotCycles(g_disp_ai_update, slot, __rdtsc() - t0, from_tail, spd_q8);
     }
 }
 
@@ -347,7 +430,7 @@ void __fastcall DetourParForCtryHourly(
                 for (uint32_t i = 0u; i < n; ++i) {
                     keys[i] = reinterpret_cast<uintptr_t>(data[i]);
                 }
-                if (g_disp_ctry_hourly.BeginDispatch(n, reinterpret_cast<uintptr_t>(arr), keys)) {
+                if (BeginLptDispatch(g_disp_ctry_hourly, n, reinterpret_cast<uintptr_t>(arr), keys)) {
                     DispatchGuard guard{ g_disp_ctry_hourly };
                     g_orig_parfor_ctry_hourly(range, capture, mgr, dep, dbg);
                     return;
@@ -383,7 +466,7 @@ void __fastcall DetourLambdaCtryHourly(void* arg) {
         void* const ctry   = data[idx];
         const uint64_t t0  = __rdtsc();
         g_fn_ctry_hourly_body(ctry, flag);
-        g_disp_ctry_hourly.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
+        RecordWorkerSlotCycles(g_disp_ctry_hourly, slot, __rdtsc() - t0, from_tail, spd_q8);
     }
 }
 
@@ -410,7 +493,7 @@ void __fastcall DetourParForCtryDaily(
                         }
                         keys[i] = reinterpret_cast<uintptr_t>(countries[ci]);
                     }
-                    if (bounds_ok && g_disp_ctry_daily.BeginDispatch(n, reinterpret_cast<uintptr_t>(cap), keys)) {
+                    if (bounds_ok && BeginLptDispatch(g_disp_ctry_daily, n, reinterpret_cast<uintptr_t>(cap), keys)) {
                         DispatchGuard guard{ g_disp_ctry_daily };
                         g_orig_parfor_ctry_daily(range, capture, mgr, dep, dbg);
                         return;
@@ -449,7 +532,7 @@ void __fastcall DetourLambdaCtryDaily(void* arg) {
         void* const ctry   = countries[idx_data[idx]];
         const uint64_t t0  = __rdtsc();
         g_fn_ctry_daily_body(ctry);
-        g_disp_ctry_daily.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
+        RecordWorkerSlotCycles(g_disp_ctry_daily, slot, __rdtsc() - t0, from_tail, spd_q8);
     }
 }
 
@@ -475,7 +558,7 @@ void __fastcall DetourParForSupCtry(
                     }
                     keys[i] = reinterpret_cast<uintptr_t>(slots[si]);
                 }
-                if (bounds_ok && g_disp_sup_ctry.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                if (bounds_ok && BeginLptDispatch(g_disp_sup_ctry, n, MixPtrToken(idx_arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_ctry };
                     g_orig_parfor_sup_ctry(range, capture, mgr, dep, dbg);
                     return;
@@ -511,7 +594,7 @@ void __fastcall DetourLambdaSupCtry(void* arg) {
         void* const obj    = slots[idx_data[idx]];
         const uint64_t t0  = __rdtsc();
         if (obj) g_fn_sup_ctry_body(obj);
-        g_disp_sup_ctry.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
+        RecordWorkerSlotCycles(g_disp_sup_ctry, slot, __rdtsc() - t0, from_tail, spd_q8);
     }
 }
 
@@ -531,7 +614,7 @@ void __fastcall DetourParForSupNonLocal(
                     keys[i] = reinterpret_cast<uintptr_t>(nodes_base) +
                               static_cast<uintptr_t>(static_cast<uint32_t>(idx_data[i])) * 0x320ULL;
                 }
-                if (g_disp_sup_nonlocal.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                if (BeginLptDispatch(g_disp_sup_nonlocal, n, MixPtrToken(idx_arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_nonlocal };
                     g_orig_parfor_sup_nonlocal(range, capture, mgr, dep, dbg);
                     return;
@@ -570,7 +653,7 @@ void __fastcall DetourParForCtryDaily2(
                         }
                         keys[i] = reinterpret_cast<uintptr_t>(countries[ci]);
                     }
-                    if (bounds_ok && g_disp_ctry_daily2.BeginDispatch(n, reinterpret_cast<uintptr_t>(cap), keys)) {
+                    if (bounds_ok && BeginLptDispatch(g_disp_ctry_daily2, n, reinterpret_cast<uintptr_t>(cap), keys)) {
                         DispatchGuard guard{ g_disp_ctry_daily2 };
                         g_orig_parfor_ctry_daily2(range, capture, mgr, dep, dbg);
                         return;
@@ -601,7 +684,7 @@ void __fastcall DetourParForActiveCtry(
                     for (uint32_t i = 0u; i < n; ++i) {
                         keys[i] = reinterpret_cast<uintptr_t>(data[i]);
                     }
-                    if (g_disp_active_ctry.BeginDispatch(n, reinterpret_cast<uintptr_t>(cap), keys)) {
+                    if (BeginLptDispatch(g_disp_active_ctry, n, reinterpret_cast<uintptr_t>(cap), keys)) {
                         DispatchGuard guard{ g_disp_active_ctry };
                         g_orig_parfor_active_ctry(range, capture, mgr, dep, dbg);
                         return;
@@ -630,7 +713,7 @@ void __fastcall DetourParForTradeP2(
                 for (uint32_t i = 0u; i < n; ++i) {
                     keys[i] = *reinterpret_cast<const uintptr_t*>(data + static_cast<size_t>(i) * 24u + 0x10u);
                 }
-                if (g_disp_trade_p2.BeginDispatch(n, reinterpret_cast<uintptr_t>(arr), keys)) {
+                if (BeginLptDispatch(g_disp_trade_p2, n, reinterpret_cast<uintptr_t>(arr), keys)) {
                     DispatchGuard guard{ g_disp_trade_p2 };
                     g_orig_parfor_trade_p2(range, capture, mgr, dep, dbg);
                     return;
@@ -644,6 +727,69 @@ void __fastcall DetourParForTradeP2(
 template <bool kDirectCtx>
 void __fastcall DetourLambdaTradeP2(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_trade_p2, g_orig_lambda_trade_p2, g_fb_trade_p2, false);
+}
+
+// Wave E1-A + E4-1: TradeEligibleScan P1 (0x001CFCF0 / 0x0020D810 / 0x001DDE70)
+// StaticShadowSteal LPT over countries + worker-batched spinlock flush + L1 transposed ti_pos bitmatrix.
+void __fastcall DetourParForTradeP1(
+    ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
+    if (!range || range->start == range->end) {
+        g_orig_parfor_trade_p1(range, capture, mgr, dep, dbg);
+        return;
+    }
+    hoi4_accel::ScopedTradeTiBitmatrix ti_bm_guard{};
+    uint32_t n = 0u;
+    if (RangeEligibleForLpt(range, capture, n)) {
+        const uint8_t* const arr     = *reinterpret_cast<const uint8_t* const*>(capture);
+        const uint8_t* const out_arr = *reinterpret_cast<const uint8_t* const*>(
+            reinterpret_cast<const uint8_t*>(capture) + 8);
+        if (arr && out_arr && *reinterpret_cast<const int32_t*>(arr + 0x0C) >= static_cast<int32_t>(n)) {
+            const uintptr_t* const ptrs = *reinterpret_cast<const uintptr_t* const*>(arr);
+            if (ptrs) {
+                uintptr_t keys[LptDispatcher::kMaxCount];
+                for (uint32_t i = 0u; i < n; ++i) {
+                    keys[i] = ptrs[i];
+                }
+                if (BeginLptDispatch(g_disp_trade_p1, n, MixPtrToken(arr, out_arr), keys)) {
+                    g_trade_lpt_dispatches.fetch_add(1u, std::memory_order_relaxed);
+                    DispatchGuard guard{ g_disp_trade_p1 };
+                    g_orig_parfor_trade_p1(range, capture, mgr, dep, dbg);
+                    return;
+                }
+            }
+        }
+    }
+    g_orig_parfor_trade_p1(range, capture, mgr, dep, dbg);
+}
+
+template <bool kDirectCtx>
+void __fastcall DetourLambdaTradeP1(void* arg) {
+    const uint8_t* const ctx = kDirectCtx
+        ? reinterpret_cast<const uint8_t*>(arg)
+        : *reinterpret_cast<const uint8_t* const*>(reinterpret_cast<const uint8_t*>(arg) + 8);
+    const int32_t   start = *reinterpret_cast<const int32_t*>(ctx + 0x14);
+    const uint32_t  n     = *reinterpret_cast<const uint32_t*>(ctx + 0x18);
+    const uintptr_t tok   = MixPtrToken(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x28),
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x30));
+    if (start != 0 || !g_disp_trade_p1.MatchesWorker(n, tok)) {
+        g_orig_lambda_trade_p1(arg);
+        return;
+    }
+
+    void* const cap_ptr   = const_cast<uint8_t*>(ctx + 0x28);
+    const bool from_tail  = IsECoreWorker();
+    const uint32_t spd_q8 = WorkerSpeedQ8(from_tail);
+    hoi4_accel::ScopedTradeScanWorkerBatch batch_guard(cap_ptr);
+    for (;;) {
+        const int32_t slot = PopWorkerSlot(g_disp_trade_p1, from_tail);
+        if (slot < 0) break;
+        const int32_t idx = static_cast<int32_t>(g_disp_trade_p1.OriginalIndex(slot));
+        const int32_t pair[2] = { idx, idx + 1 };
+        const uint64_t t0 = __rdtsc();
+        g_fb_trade_p1(cap_ptr, pair);
+        RecordWorkerSlotCycles(g_disp_trade_p1, slot, __rdtsc() - t0, from_tail, spd_q8);
+    }
 }
 
 void __fastcall DetourParForSupScore(
@@ -660,7 +806,7 @@ void __fastcall DetourParForSupScore(
                 for (uint32_t i = 0u; i < n; ++i) {
                     keys[i] = reinterpret_cast<uintptr_t>(data + static_cast<size_t>(i) * 0xD8u);
                 }
-                if (g_disp_sup_score.BeginDispatch(n, MixPtrToken(arr, sys), keys)) {
+                if (BeginLptDispatch(g_disp_sup_score, n, MixPtrToken(arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_score };
                     g_orig_parfor_sup_score(range, capture, mgr, dep, dbg);
                     return;
@@ -691,7 +837,7 @@ void __fastcall DetourParForSupRail(
                 for (uint32_t i = 0u; i < n; ++i) {
                     keys[i] = static_cast<uintptr_t>(static_cast<uint32_t>(idx_data[i])) + 1ULL;
                 }
-                if (g_disp_sup_rail.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                if (BeginLptDispatch(g_disp_sup_rail, n, MixPtrToken(idx_arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_rail };
                     g_orig_parfor_sup_rail(range, capture, mgr, dep, dbg);
                     return;
@@ -738,7 +884,7 @@ void __fastcall DetourParForAiUpdateV3(
                 for (uint32_t i = 0u; i < n; ++i) {
                     keys[i] = reinterpret_cast<uintptr_t>(data[i]);
                 }
-                if (g_disp_ai_update_v3.BeginDispatch(n, reinterpret_cast<uintptr_t>(arr), keys)) {
+                if (BeginLptDispatch(g_disp_ai_update_v3, n, reinterpret_cast<uintptr_t>(arr), keys)) {
                     DispatchGuard guard{ g_disp_ai_update_v3 };
                     g_orig_parfor_ai_update_v3(range, capture, mgr, dep, dbg);
                     return;
@@ -774,7 +920,7 @@ void __fastcall DetourLambdaAiUpdateV3(void* arg) {
         const uint64_t t0  = __rdtsc();
         const void* const* vt = *reinterpret_cast<const void* const* const*>(ai);
         reinterpret_cast<FnAiV2>(vt[3])(ai);
-        g_disp_ai_update_v3.RecordSlotCycles(slot, __rdtsc() - t0, spd_q8);
+        RecordWorkerSlotCycles(g_disp_ai_update_v3, slot, __rdtsc() - t0, from_tail, spd_q8);
     }
 }
 
@@ -794,7 +940,7 @@ void __fastcall DetourParForSupConsumer(
                     keys[i] = reinterpret_cast<uintptr_t>(nodes_base) +
                               static_cast<uintptr_t>(static_cast<uint32_t>(idx_data[i])) * 0x320ULL;
                 }
-                if (g_disp_sup_consumer.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                if (BeginLptDispatch(g_disp_sup_consumer, n, MixPtrToken(idx_arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_consumer };
                     g_orig_parfor_sup_consumer(range, capture, mgr, dep, dbg);
                     return;
@@ -824,7 +970,7 @@ void __fastcall DetourParForSupProv(
                 for (uint32_t i = 0u; i < n; ++i) {
                     keys[i] = static_cast<uintptr_t>(static_cast<uint32_t>(idx_data[i])) + 1ULL;
                 }
-                if (g_disp_sup_prov.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                if (BeginLptDispatch(g_disp_sup_prov, n, MixPtrToken(idx_arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_prov };
                     g_orig_parfor_sup_prov(range, capture, mgr, dep, dbg);
                     return;
@@ -856,7 +1002,7 @@ void __fastcall DetourParForSupHub(
                     keys[i] = reinterpret_cast<uintptr_t>(nodes_base) +
                               static_cast<uintptr_t>(static_cast<uint32_t>(idx_data[i])) * 0x320ULL;
                 }
-                if (g_disp_sup_hub.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                if (BeginLptDispatch(g_disp_sup_hub, n, MixPtrToken(idx_arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_hub };
                     g_orig_parfor_sup_hub(range, capture, mgr, dep, dbg);
                     return;
@@ -894,7 +1040,7 @@ void __fastcall DetourParForSupCtry2(
                     }
                     keys[i] = reinterpret_cast<uintptr_t>(slots[si]);
                 }
-                if (bounds_ok && g_disp_sup_ctry2.BeginDispatch(n, MixPtrToken(idx_arr, sys), keys)) {
+                if (bounds_ok && BeginLptDispatch(g_disp_sup_ctry2, n, MixPtrToken(idx_arr, sys), keys)) {
                     DispatchGuard guard{ g_disp_sup_ctry2 };
                     g_orig_parfor_sup_ctry2(range, capture, mgr, dep, dbg);
                     return;
@@ -940,6 +1086,7 @@ bool InstallLptPair(uintptr_t host_base,
 bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
     g_lpt_ctx = ctx;
     ConfigureDispatchersFromTopology();
+    SetLptDispatchMode(ctx.static_shadow_steal);
     const auto& s = hoi4_sigs::g_sigs;
     bool any = false;
 
@@ -1040,6 +1187,19 @@ bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
                            reinterpret_cast<void*>(&DetourLambdaTradeP2<false>),
                            reinterpret_cast<void*>(&DetourLambdaTradeP2<true>),
                            reinterpret_cast<void**>(&g_orig_lambda_trade_p2))) {
+            any = true;
+        }
+    }
+
+    if (s.rva_trade_eligible_scan && s.rva_parfor_trade_p1 && s.rva_lambda_trade_p1) {
+        g_fb_trade_p1 = reinterpret_cast<FnParForFallback>(host_base + s.rva_trade_eligible_scan);
+        if (InstallLptPair(host_base,
+                           "HOI4_LPT_ParFor_TradeP1", s.rva_parfor_trade_p1, s.near_parfor_trade_p1,
+                           reinterpret_cast<void*>(&DetourParForTradeP1), reinterpret_cast<void**>(&g_orig_parfor_trade_p1),
+                           "HOI4_LPT_Lambda_TradeP1", s.rva_lambda_trade_p1, s.near_lambda_trade_p1,
+                           reinterpret_cast<void*>(&DetourLambdaTradeP1<false>),
+                           reinterpret_cast<void*>(&DetourLambdaTradeP1<true>),
+                           reinterpret_cast<void**>(&g_orig_lambda_trade_p1))) {
             any = true;
         }
     }
@@ -1157,8 +1317,9 @@ bool IsLptStaticShadowStealEnabled() noexcept {
 
 LptSchedStats GetLptSchedStats() noexcept {
     LptSchedStats st{};
-    st.hooks_installed = g_lpt_hooks_installed;
-    st.sites_active    = g_lpt_sites_active;
+    st.hooks_installed      = g_lpt_hooks_installed;
+    st.sites_active         = g_lpt_sites_active;
+    st.trade_lpt_dispatches = g_trade_lpt_dispatches.load(std::memory_order_relaxed);
     return st;
 }
 
@@ -1417,6 +1578,9 @@ bool RunLptSchedUnitTests() {
     }
 
     {
+        static_assert(LptDispatcher::kSlotMetricsStride == 64u, "LPT SlotMetrics must be 64B-padded");
+        static_assert(sizeof(algo_core::OnlineTierSpeedModel) >= 512u, "OnlineTierSpeedModel tiers must be 64B-isolated");
+        const bool saved_shadow_mode = IsLptStaticShadowStealEnabled();
         ConfigureDispatchersFromTopology();
         if (g_lpt_p_cores == 0u) {
             printf("[FAIL] LptSched topology p_cores resolved to 0\n");
@@ -1425,7 +1589,7 @@ bool RunLptSchedUnitTests() {
         SetLptDispatchMode(true);
         if (!IsLptStaticShadowStealEnabled() ||
             g_disp_ctry_hourly.GetDispatchMode() != ckit::sched::DispatchMode::StaticShadowSteal) {
-            SetLptDispatchMode(false);
+            SetLptDispatchMode(saved_shadow_mode);
             printf("[FAIL] LptSched SetLptDispatchMode(true) did not enable StaticShadowSteal\n");
             return false;
         }
@@ -1439,7 +1603,7 @@ bool RunLptSchedUnitTests() {
         for (uint32_t i = 0u; i < kM; ++i) keys[i] = 0x200000ULL + static_cast<uintptr_t>(i) * 32ULL;
 
         if (!disp.BeginDispatch(kM, 0x51A7u, keys)) {
-            SetLptDispatchMode(false);
+            SetLptDispatchMode(saved_shadow_mode);
             printf("[FAIL] LptSched StaticShadowSteal warmup BeginDispatch failed\n");
             return false;
         }
@@ -1452,7 +1616,7 @@ bool RunLptSchedUnitTests() {
         disp.EndDispatch();
 
         if (!disp.BeginDispatch(kM, 0x51A8u, keys) || disp.StaticWorkerCount() != 8u) {
-            SetLptDispatchMode(false);
+            SetLptDispatchMode(saved_shadow_mode);
             printf("[FAIL] LptSched StaticShadowSteal round 2 BeginDispatch failed\n");
             return false;
         }
@@ -1472,14 +1636,87 @@ bool RunLptSchedUnitTests() {
         }
         for (auto& th : workers) th.join();
         disp.EndDispatch();
-        SetLptDispatchMode(false);
 
         for (uint32_t i = 0u; i < kM; ++i) {
             if (hits[i].load(std::memory_order_relaxed) != 1u) {
+                SetLptDispatchMode(saved_shadow_mode);
                 printf("[FAIL] LptSched StaticShadowSteal exact-once violation at idx=%u hits=%u\n",
                        i, hits[i].load(std::memory_order_relaxed));
                 return false;
             }
+        }
+
+        // End-to-end production-mode StaticShadowSteal test via DetourParForCtryHourly + pool split refresh
+        static std::atomic<uint32_t> s_ss_seen[32]{};
+        static std::atomic<uint32_t> s_split_calls{0u};
+        for (auto& x : s_ss_seen) x.store(0u);
+        s_split_calls.store(0u);
+
+        struct MockCtrySS { uint32_t id; };
+        MockCtrySS objs[32]{};
+        void* ptrs[32]{};
+        for (uint32_t i = 0u; i < 32u; ++i) { objs[i].id = i; ptrs[i] = &objs[i]; }
+        struct MockArrSS { void** data; int32_t cap; int32_t size; };
+        MockArrSS arr{ ptrs, 32, 32 };
+        struct MockCapSS { MockArrSS* arr; int32_t flag; };
+        MockCapSS cap{ &arr, 3 };
+        struct MockJobCtxSS {
+            int32_t       cur;
+            int32_t       pad;
+            ParallelRange range;
+            MockArrSS*    arr;
+            int32_t       flag;
+        };
+        struct MockTaskSS { void* vtable; MockJobCtxSS* ctx; };
+
+        const auto saved_ctx  = g_lpt_ctx;
+        const auto saved_pf   = g_orig_parfor_ctry_hourly;
+        const auto saved_lm   = g_orig_lambda_ctry_hourly;
+        const auto saved_body = g_fn_ctry_hourly_body;
+
+        static thread_local bool tl_ecore_ss = false;
+        g_lpt_ctx.is_ecore_fn = +[]() noexcept -> bool { return tl_ecore_ss; };
+        g_lpt_ctx.get_pool_split_fn = +[](uint32_t& out_p, uint32_t& out_e) noexcept {
+            s_split_calls.fetch_add(1u, std::memory_order_relaxed);
+            out_p = 3u;
+            out_e = 2u;
+        };
+        g_fn_ctry_hourly_body = +[](void* c, int32_t) noexcept {
+            const uint32_t id = static_cast<MockCtrySS*>(c)->id;
+            if (id < 32u) s_ss_seen[id].fetch_add(1u, std::memory_order_relaxed);
+        };
+        g_orig_parfor_ctry_hourly = +[](ParallelRange* r, const void* c, void*, void*, const void*) noexcept {
+            const auto* mc = static_cast<const MockCapSS*>(c);
+            MockJobCtxSS jctx{};
+            jctx.range = *r;
+            jctx.arr   = mc->arr;
+            jctx.flag  = mc->flag;
+            MockTaskSS task{ nullptr, &jctx };
+            std::thread t1([&]() { tl_ecore_ss = false; DetourLambdaCtryHourly<false>(&task); });
+            std::thread t2([&]() { tl_ecore_ss = false; DetourLambdaCtryHourly<false>(&task); });
+            std::thread t3([&]() { tl_ecore_ss = true;  DetourLambdaCtryHourly<false>(&task); });
+            std::thread t4([&]() { tl_ecore_ss = true;  DetourLambdaCtryHourly<false>(&task); });
+            t1.join(); t2.join(); t3.join(); t4.join();
+        };
+
+        ParallelRange rng{};
+        rng.start = 0; rng.end = 32; rng.num_threads = 4; rng.step = 1; rng.job_type = 2;
+        DetourParForCtryHourly(&rng, &cap, nullptr, nullptr, nullptr);
+
+        g_lpt_ctx                 = saved_ctx;
+        g_orig_parfor_ctry_hourly = saved_pf;
+        g_orig_lambda_ctry_hourly = saved_lm;
+        g_fn_ctry_hourly_body     = saved_body;
+        ResetLptSchedHistory();
+        SetLptDispatchMode(saved_shadow_mode);
+
+        bool ss_ok = (s_split_calls.load() >= 1u);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if (s_ss_seen[i].load() != 1u) ss_ok = false;
+        }
+        if (!ss_ok) {
+            printf("[FAIL] LptSched StaticShadowSteal E2E CountryHourly + RefreshPoolSplit failed\n");
+            return false;
         }
     }
 

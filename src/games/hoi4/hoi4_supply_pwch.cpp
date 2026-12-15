@@ -26,7 +26,9 @@ constexpr uint32_t kMaxProvinces        = 65536u;
 constexpr int32_t  kMaxDijkProvs        = 65530;
 constexpr uint32_t kMaxNavalRegions     = 8192u;
 constexpr uint32_t kSparseTableSize     = 4096u;
-constexpr uint32_t kSparseTableMask     = kSparseTableSize - 1u;
+constexpr uint32_t kSparseWays          = 4u;
+constexpr uint32_t kSparseNumSets       = kSparseTableSize / kSparseWays; // 1024 4-way sets
+constexpr uint32_t kSparseSetMask       = kSparseNumSets - 1u;
 constexpr uint32_t kMaxAllyTagIdx       = 4096u;
 constexpr int64_t  kMemoSentinel        = -100000LL;
 constexpr uint32_t kTlsMemoDefaultCap   = 32768u;
@@ -70,34 +72,58 @@ FnSupplyNonLocalRoute g_orig_supply_nonlocal      = nullptr;
 FnSupplyHubProvDist   g_orig_supply_hub_prov_dist = nullptr;
 FnSupplyHubAllyMotor  g_orig_supply_hub_ally_mot  = nullptr;
 
-std::atomic<uint64_t> g_session_epoch{1u};
-std::atomic<uint64_t> g_supply_full_reset_epoch{1u};
-std::atomic<uint64_t> g_supply_tick_epoch{1u};
-std::atomic<uint64_t> g_global_rail_epoch{1u};
-std::atomic<uint64_t> g_rail_presence_epoch{1u};
+alignas(64) std::atomic<uint64_t> g_session_epoch{1u};
+std::atomic<uint64_t>             g_supply_full_reset_epoch{1u};
+std::atomic<uint64_t>             g_supply_tick_epoch{1u};
+std::atomic<uint64_t>             g_global_rail_epoch{1u};
+std::atomic<uint64_t>             g_rail_presence_epoch{1u};
 
-// Telemetry atomics (flushed in batches on hot paths to avoid bus contention)
-std::atomic<uint32_t> g_hooks_installed{0u};
-std::atomic<uint32_t> g_hooks_failed{0u};
+// Cold install counters isolated from read-hot epochs and write-hot telemetry
+alignas(64) std::atomic<uint32_t> g_hooks_installed{0u};
+std::atomic<uint32_t>             g_hooks_failed{0u};
 
-std::atomic<uint64_t> g_stat_dijk_hits{0u};
-std::atomic<uint64_t> g_stat_dijk_misses{0u};
-std::atomic<uint64_t> g_stat_dijk_replays{0u};
-std::atomic<uint64_t> g_stat_rail_skips{0u};
-std::atomic<uint64_t> g_stat_rail_changes{0u};
-std::atomic<uint64_t> g_stat_full_resets{0u};
-std::atomic<uint64_t> g_stat_naval_skips{0u};
-std::atomic<uint64_t> g_stat_naval_misses{0u};
-std::atomic<uint64_t> g_stat_memo_hits{0u};
-std::atomic<uint64_t> g_stat_memo_misses{0u};
-std::atomic<uint64_t> g_stat_memo_fallbacks{0u};
-std::atomic<uint64_t> g_stat_hub_hoist_hits{0u};
-std::atomic<uint64_t> g_stat_hub_hoist_misses{0u};
-std::atomic<uint64_t> g_stat_ally_motor_calls{0u};
-std::atomic<uint64_t> g_stat_ally_motor_prereserves{0u};
-std::atomic<uint64_t> g_stat_sparse_retain_resets{0u};
-std::atomic<uint64_t> g_stat_sparse_retain_reuses{0u};
-std::atomic<uint64_t> g_stat_sparse_retain_trimmed{0u};
+// Telemetry atomics isolated onto dedicated 64B cache lines (flushed in batches on hot paths)
+alignas(64) std::atomic<uint64_t> g_stat_dijk_hits{0u};
+alignas(64) std::atomic<uint64_t> g_stat_dijk_misses{0u};
+alignas(64) std::atomic<uint64_t> g_stat_dijk_replays{0u};
+alignas(64) std::atomic<uint64_t> g_stat_rail_skips{0u};
+alignas(64) std::atomic<uint64_t> g_stat_rail_changes{0u};
+alignas(64) std::atomic<uint64_t> g_stat_full_resets{0u};
+alignas(64) std::atomic<uint64_t> g_stat_naval_skips{0u};
+alignas(64) std::atomic<uint64_t> g_stat_naval_misses{0u};
+alignas(64) std::atomic<uint64_t> g_stat_memo_hits{0u};
+alignas(64) std::atomic<uint64_t> g_stat_memo_misses{0u};
+alignas(64) std::atomic<uint64_t> g_stat_memo_fallbacks{0u};
+alignas(64) std::atomic<uint64_t> g_stat_hub_hoist_hits{0u};
+alignas(64) std::atomic<uint64_t> g_stat_hub_hoist_misses{0u};
+alignas(64) std::atomic<uint64_t> g_stat_ally_motor_calls{0u};
+alignas(64) std::atomic<uint64_t> g_stat_ally_motor_prereserves{0u};
+alignas(64) std::atomic<uint64_t> g_stat_sparse_retain_resets{0u};
+alignas(64) std::atomic<uint64_t> g_stat_sparse_retain_reuses{0u};
+alignas(64) std::atomic<uint64_t> g_stat_sparse_retain_trimmed{0u};
+alignas(64) std::atomic<uint64_t> g_stat_sparse_neg_hits{0u};
+
+__forceinline void IncSparseNegHitBatched() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_stat_sparse_neg_hits.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_stat_sparse_neg_hits.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncDijkMissBatched() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_stat_dijk_misses.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
 
 __forceinline uint32_t SupplyMurmur32(uint32_t x) noexcept {
     x = (x ^ (x >> 16)) * 0x45D9F3Bu;
@@ -1266,7 +1292,14 @@ struct alignas(64) SparseRetainSlot {
     std::atomic<int32_t>   retained_hwm{0};
 };
 
+struct alignas(64) SparseSetGen {
+    std::atomic<uint64_t> gen{1u};
+};
+static_assert(sizeof(SparseSetGen) == 64u, "SparseSetGen must occupy one 64B cache line");
+
 SparseRetainSlot g_sparse_retain_tbl[kSparseTableSize]{};
+alignas(64) SparseSetGen g_sparse_set_gen[kSparseNumSets]{};
+alignas(64) std::atomic<int32_t>  g_sparse_retain_active_cnt{0};
 
 __forceinline uint32_t HashPtrU32(uintptr_t p) noexcept {
     uint64_t x = static_cast<uint64_t>(p) >> 4;
@@ -1276,13 +1309,27 @@ __forceinline uint32_t HashPtrU32(uintptr_t p) noexcept {
     return static_cast<uint32_t>(x);
 }
 
+__forceinline uint32_t SparseSetIdx(uintptr_t sparse_ptr) noexcept {
+    return HashPtrU32(sparse_ptr) & kSparseSetMask;
+}
+
+__forceinline uint32_t SparseSetBaseIdx(uintptr_t sparse_ptr) noexcept {
+    return SparseSetIdx(sparse_ptr) << 2u;
+}
+
+__forceinline uint32_t SparseSetIdxOfSlot(const SparseRetainSlot* slot) noexcept {
+    return static_cast<uint32_t>(slot - g_sparse_retain_tbl) >> 2u;
+}
+
+// Wave E4-6: 4-way set-associative lookup (max 4 probes, zero tombstone issue!).
 // Finds an active slot matching `sparse_ptr` and transitions it 2 -> 1 (exclusive lock).
 // Caller MUST restore `state` to 2 (active) or 0 (free) with release ordering.
 SparseRetainSlot* FindActiveSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
     if (sparse_ptr == 0u) return nullptr;
-    uint32_t idx = HashPtrU32(sparse_ptr) & kSparseTableMask;
-    for (uint32_t probe = 0u; probe < 64u; ++probe) {
-        SparseRetainSlot& s = g_sparse_retain_tbl[idx];
+    if (g_sparse_retain_active_cnt.load(std::memory_order_acquire) <= 0) return nullptr;
+    const uint32_t base_idx = SparseSetBaseIdx(sparse_ptr);
+    for (uint32_t w = 0u; w < kSparseWays; ++w) {
+        SparseRetainSlot& s = g_sparse_retain_tbl[base_idx + w];
         for (uint32_t retry = 0u; retry < 64u; ++retry) {
             const uint8_t st = s.state.load(std::memory_order_acquire);
             if (st == 0u) {
@@ -1308,20 +1355,20 @@ SparseRetainSlot* FindActiveSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
             }
             _mm_pause();
         }
-        idx = (idx + 1u) & kSparseTableMask;
     }
     return nullptr;
 }
 
-// Finds an active slot for `sparse_ptr` (2 -> 1) or claims a free slot (0 -> 1).
-// Never attempts CAS 1 -> 1; caller MUST publish 2 or release 0 with release ordering.
-SparseRetainSlot* FindOrClaimSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
+// Finds an active slot for `sparse_ptr` (2 -> 1, out_was_active=true) or claims a free way in its 4-way set
+// (0 -> 1, out_was_active=false). Never attempts CAS 1 -> 1; caller MUST publish 2 or release 0.
+SparseRetainSlot* FindOrClaimSparseSlotLocked(uintptr_t sparse_ptr, bool& out_was_active) noexcept {
+    out_was_active = false;
     if (sparse_ptr == 0u) return nullptr;
-    const uint32_t base_idx = HashPtrU32(sparse_ptr) & kSparseTableMask;
+    const uint32_t base_idx = SparseSetBaseIdx(sparse_ptr);
     uint32_t first_free = UINT32_MAX;
 
-    for (uint32_t probe = 0u; probe < 64u; ++probe) {
-        const uint32_t idx = (base_idx + probe) & kSparseTableMask;
+    for (uint32_t w = 0u; w < kSparseWays; ++w) {
+        const uint32_t idx = base_idx + w;
         SparseRetainSlot& s = g_sparse_retain_tbl[idx];
         for (uint32_t retry = 0u; retry < 64u; ++retry) {
             const uint8_t st = s.state.load(std::memory_order_acquire);
@@ -1339,6 +1386,7 @@ SparseRetainSlot* FindOrClaimSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
             uint8_t exp = 2u;
             if (s.state.compare_exchange_strong(exp, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 if (s.sparse_ptr.load(std::memory_order_relaxed) == sparse_ptr) {
+                    out_was_active = true;
                     return &s;
                 }
                 s.state.store(2u, std::memory_order_release);
@@ -1363,8 +1411,8 @@ SparseRetainSlot* FindOrClaimSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
             return &s;
         }
     }
-    for (uint32_t probe = 0u; probe < 64u; ++probe) {
-        const uint32_t idx = (base_idx + probe) & kSparseTableMask;
+    for (uint32_t w = 0u; w < kSparseWays; ++w) {
+        const uint32_t idx = base_idx + w;
         SparseRetainSlot& s = g_sparse_retain_tbl[idx];
         const uint8_t st = s.state.load(std::memory_order_acquire);
         if (st == 1u) {
@@ -1510,11 +1558,52 @@ void InstallSupplyPwchHooks(uintptr_t base,
 }
 
 void OnSupplyPwchSessionReset() noexcept {
+    // Drain/clear all retained sparse-map slots (2 -> 1 -> clear -> 0), reset active count,
+    // and bump every per-set generation with acq_rel to invalidate all worker TLS caches.
+    for (uint32_t i = 0u; i < kSparseTableSize; ++i) {
+        SparseRetainSlot& s = g_sparse_retain_tbl[i];
+        for (uint32_t retry = 0u; retry < 128u; ++retry) {
+            const uint8_t st = s.state.load(std::memory_order_acquire);
+            if (st == 0u) break;
+            if (st == 1u) {
+                _mm_pause();
+                continue;
+            }
+            uint8_t exp = 2u;
+            if (s.state.compare_exchange_strong(exp, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                s.retained_hwm.store(0, std::memory_order_relaxed);
+                s.dense_cap.store(0, std::memory_order_relaxed);
+                s.dense_ptr.store(nullptr, std::memory_order_relaxed);
+                s.sparse_ptr.store(0u, std::memory_order_relaxed);
+                s.state.store(0u, std::memory_order_release);
+                break;
+            }
+            if (exp == 0u) break;
+            _mm_pause();
+        }
+    }
+    g_sparse_retain_active_cnt.store(0, std::memory_order_release);
+    for (uint32_t set_idx = 0u; set_idx < kSparseNumSets; ++set_idx) {
+        g_sparse_set_gen[set_idx].gen.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
     g_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_supply_full_reset_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_supply_tick_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_global_rail_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_rail_presence_epoch.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+int32_t GetSparseRetainActiveCountForTest() noexcept {
+    return g_sparse_retain_active_cnt.load(std::memory_order_acquire);
+}
+
+uint64_t GetSparseSetGenSumForTest() noexcept {
+    uint64_t sum = 0ULL;
+    for (uint32_t set_idx = 0u; set_idx < kSparseNumSets; ++set_idx) {
+        sum += g_sparse_set_gen[set_idx].gen.load(std::memory_order_acquire);
+    }
+    return sum;
 }
 
 void GetSupplyPwchStats(SupplyPwchStats& out) noexcept {
@@ -1538,6 +1627,7 @@ void GetSupplyPwchStats(SupplyPwchStats& out) noexcept {
     out.sparse_retain_resets   = g_stat_sparse_retain_resets.load(std::memory_order_relaxed);
     out.sparse_retain_reuses   = g_stat_sparse_retain_reuses.load(std::memory_order_relaxed);
     out.sparse_retain_trimmed  = g_stat_sparse_retain_trimmed.load(std::memory_order_relaxed);
+    out.sparse_retain_neg_hits = g_stat_sparse_neg_hits.load(std::memory_order_relaxed);
 }
 
 bool TryReplaySupplyDijkstraWitness(bool is_mode2,
@@ -1562,12 +1652,12 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
 
     CountryDijkPwc* const slot = g_dijk_pwc[cidx].load(std::memory_order_acquire);
     if (!slot) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
     BusyGuard guard(slot->busy);
     if (!guard.acquired || !slot->valid) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
 
@@ -1578,7 +1668,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         slot->is_mode2 != is_mode2 ||
         slot->num_provs != num_provs ||
         slot->r8_graph != r8_graph) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
 
@@ -1587,7 +1677,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     norm_start[0x1E] = 0u;
     norm_start[0x1F] = 0u;
     if (std::memcmp(slot->start_node, norm_start, 32u) != 0) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
 
@@ -1599,20 +1689,20 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     const int64_t        cur_nmin  = g_dijk_naval_min    ? *g_dijk_naval_min    : 0LL;
     if (slot->sea_obj != cur_sea || slot->hub_cost_a != cur_hca || slot->hub_cost_b != cur_hcb ||
         slot->naval_mul != cur_nmul || slot->naval_add != cur_nadd || slot->naval_min != cur_nmin) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
 
     const int32_t* const sys_arr160 = *reinterpret_cast<const int32_t* const*>(r12_sys + 0x160);
     const int32_t        sys_cnt160 = *reinterpret_cast<const int32_t*>(r12_sys + 0x16C);
     if (sys_cnt160 < 0 || static_cast<size_t>(sys_cnt160) != slot->sys_arr160.size()) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
     if (sys_cnt160 > 0 &&
         (!sys_arr160 || std::memcmp(sys_arr160, slot->sys_arr160.data(),
                                     static_cast<size_t>(sys_cnt160) * sizeof(int32_t)) != 0)) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
 
@@ -1621,18 +1711,18 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     uint8_t* const    hubs       = *reinterpret_cast<uint8_t* const*>(r14_out + 0xB8);
     const int32_t     total_hubs = *reinterpret_cast<const int32_t*>(r14_out + 0xC4);
     if (hub_cnt < 0 || total_hubs < 0 || static_cast<size_t>(hub_cnt) != slot->hub_map.size()) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
     if (hub_cnt > 0) {
         if (!hmap || !hubs ||
             std::memcmp(hmap, slot->hub_map.data(), static_cast<size_t>(hub_cnt) * sizeof(PairI32)) != 0) {
-            g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+            IncDijkMissBatched();
             return false;
         }
         for (const DijkHubInputRec& hi : slot->hub_inputs) {
             if (hi.hub_idx < 0 || hi.hub_idx >= total_hubs) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
             const uint8_t* const h = hubs + static_cast<int64_t>(hi.hub_idx) * 0xE8LL;
@@ -1640,16 +1730,16 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
                 *reinterpret_cast<const int32_t*>(h + 0x08) != hi.hub_type ||
                 *reinterpret_cast<const int64_t*>(h + 0x10) != hi.base10 ||
                 *reinterpret_cast<const int64_t*>(h + 0x48) != hi.old48) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
             const uint8_t is_loc = (*reinterpret_cast<const int32_t*>(h + 0x80) <= 0) ? 1u : 0u;
             if (is_loc != hi.is_local) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
             if (hi.hub_type == 3 && *reinterpret_cast<const int64_t*>(h + 0x50) != hi.naval_cap_in) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
         }
@@ -1659,7 +1749,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         const uint64_t pair_u64 = static_cast<uint64_t>(static_cast<uint32_t>(ho.prov_id)) |
                                   (static_cast<uint64_t>(static_cast<uint32_t>(ho.hub_type)) << 32);
         if (EvalHubCostExact(r12_sys, pair_u64) != ho.f48) {
-            g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+            IncDijkMissBatched();
             return false;
         }
     }
@@ -1672,34 +1762,34 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         if (nc1 < 0 || nc2 < 0 ||
             static_cast<size_t>(nc1) != slot->nav_list1.size() ||
             static_cast<size_t>(nc2) != slot->nav_list2.size()) {
-            g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+            IncDijkMissBatched();
             return false;
         }
         if (nc1 > 0 && (!nav1 || std::memcmp(nav1, slot->nav_list1.data(),
                                              static_cast<size_t>(nc1) * sizeof(PairI32)) != 0)) {
-            g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+            IncDijkMissBatched();
             return false;
         }
         if (nc2 > 0 && (!nav2 || std::memcmp(nav2, slot->nav_list2.data(),
                                              static_cast<size_t>(nc2) * sizeof(int32_t)) != 0)) {
-            g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+            IncDijkMissBatched();
             return false;
         }
         if (!slot->naval_hub_inputs.empty()) {
             if (!hubs) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
             for (const DijkNavalHubInputRec& nhi : slot->naval_hub_inputs) {
                 if (nhi.hub_idx < 0 || nhi.hub_idx >= total_hubs) {
-                    g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                    IncDijkMissBatched();
                     return false;
                 }
                 const uint8_t* const nh = hubs + static_cast<int64_t>(nhi.hub_idx) * 0xE8LL;
                 if (*reinterpret_cast<const int32_t*>(nh + 0x04) != nhi.prov_id ||
                     *reinterpret_cast<const int64_t*>(nh + 0x50) != nhi.naval_cap_in ||
                     *reinterpret_cast<const int64_t*>(nh + 0x48) != nhi.old48) {
-                    g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                    IncDijkMissBatched();
                     return false;
                 }
             }
@@ -1708,20 +1798,20 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         const int16_t* const  arr248 = *reinterpret_cast<const int16_t* const*>(r14_out + 0x248);
         const uint16_t* const arr260 = *reinterpret_cast<const uint16_t* const*>(r14_out + 0x260);
         if (!slot->naval_port_states.empty() && (!arr230 || !arr248)) {
-            g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+            IncDijkMissBatched();
             return false;
         }
         for (const DijkNavalPortStateRec& ps : slot->naval_port_states) {
             const int16_t z230 = arr230[ps.prov_id];
             const int16_t z248 = arr248[ps.prov_id];
             if (z230 != ps.z230 || z248 != ps.z248) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
             const int16_t z = (z230 >= 0) ? z230 : z248;
             if (z >= 0) {
                 if (!arr260 || arr260[static_cast<uint16_t>(z)] != ps.reg260) {
-                    g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                    IncDijkMissBatched();
                     return false;
                 }
             }
@@ -1733,7 +1823,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     if (slot->saved_global_rail_ep != cur_rail_ep || slot->outer_graph_size != cur_osize) {
         for (const DijkRailWitnessRec& rw : slot->witness_rail_present) {
             if (g_rail_tracks[rw.prov_u].ver.load(std::memory_order_acquire) != rw.ver) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
         }
@@ -1741,7 +1831,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         if (slot->saved_presence_ep != cur_pres_ep || slot->outer_graph_size != cur_osize) {
             for (uint16_t abs_u : slot->witness_rail_absent) {
                 if (OuterRailGraphContains(r8_graph, static_cast<int32_t>(abs_u))) {
-                    g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                    IncDijkMissBatched();
                     return false;
                 }
             }
@@ -1751,18 +1841,18 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     const uint8_t* const allow_arr = *reinterpret_cast<const uint8_t* const*>(r14_out + 0xD0);
     if (!slot->witness_req_zero.empty() || !slot->witness_req_nonzero.empty()) {
         if (!allow_arr) {
-            g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+            IncDijkMissBatched();
             return false;
         }
         for (uint16_t p : slot->witness_req_zero) {
             if (allow_arr[p] != 0u) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
         }
         for (uint16_t p : slot->witness_req_nonzero) {
             if (allow_arr[p] == 0u) {
-                g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+                IncDijkMissBatched();
                 return false;
             }
         }
@@ -1770,7 +1860,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
 
     // Pre-validate replay capabilities BEFORE mutating a single byte of r14_out!
     if (!slot->arr148_hits.empty() && !g_fn_arr4_push) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
 
@@ -1780,7 +1870,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     const bool     use_rh24_dir = slot->rh24_direct_ok && rh24_buckets != nullptr &&
                                   rh24_mask == slot->rh24_mask && rh24_maxp == slot->rh24_max_psl;
     if (!use_rh24_dir && !slot->rh24_slots.empty() && !g_fn_rh24_emplace) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
 
@@ -1790,7 +1880,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     const bool     use_rh12_dir = slot->rh12_direct_ok && rh12_buckets != nullptr &&
                                   rh12_mask == slot->rh12_mask && rh12_maxp == slot->rh12_max_psl;
     if (!use_rh12_dir && !slot->rh12_slots.empty() && !g_fn_rh12_emplace) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
+        IncDijkMissBatched();
         return false;
     }
 
@@ -2351,7 +2441,8 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
         return false;
     }
 
-    SparseRetainSlot* const slot = FindOrClaimSparseSlotLocked(reinterpret_cast<uintptr_t>(self));
+    bool was_active = false;
+    SparseRetainSlot* const slot = FindOrClaimSparseSlotLocked(reinterpret_cast<uintptr_t>(self), was_active);
     if (!slot) {
         return false;
     }
@@ -2430,12 +2521,23 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
         slot->dense_cap.store(cap, std::memory_order_relaxed);
         slot->retained_hwm.store(new_hwm, std::memory_order_relaxed);
         slot->state.store(2u, std::memory_order_release);
+        if (!was_active) {
+            g_sparse_retain_active_cnt.fetch_add(1, std::memory_order_release);
+            // Wave E6-5: Only bump per-set generation on 0->2 registration (invalidates prior negative TLS hits
+            // in this set). Steady-state 2->1->2 updates perform ZERO global/set atomic RMWs!
+            g_sparse_set_gen[SparseSetIdxOfSlot(slot)].gen.fetch_add(1u, std::memory_order_acq_rel);
+        }
     } else {
+        const uint32_t set_idx = SparseSetIdxOfSlot(slot);
         slot->retained_hwm.store(0, std::memory_order_relaxed);
         slot->dense_cap.store(0, std::memory_order_relaxed);
         slot->dense_ptr.store(nullptr, std::memory_order_relaxed);
         slot->sparse_ptr.store(0u, std::memory_order_relaxed);
         slot->state.store(0u, std::memory_order_release);
+        if (was_active) {
+            g_sparse_retain_active_cnt.fetch_sub(1, std::memory_order_release);
+            g_sparse_set_gen[set_idx].gen.fetch_add(1u, std::memory_order_acq_rel);
+        }
     }
 
     // Identical post-reset state to DetourResetSparseData (hoi4_sim_accel.cpp:4699-4710)
@@ -2458,45 +2560,93 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
     return true;
 }
 
+struct SparseTlsCacheEntry {
+    uintptr_t ptr      = 0u;
+    uint64_t  set_gen  = 0u; // Used ONLY for negative entries (slot_idx < 0)
+    int32_t   slot_idx = -1; // -1 = proven not retained at `set_gen`, >=0 = direct retained slot index
+};
+
 bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) noexcept {
     if (!sparse_data || sz < 0) return false;
+    // Wave E4-6: 1-cycle early-out when no sparse maps are currently retained (read-only in steady state)
+    if (g_sparse_retain_active_cnt.load(std::memory_order_acquire) <= 0) {
+        IncSparseNegHitBatched();
+        return false;
+    }
+
     auto* const self  = reinterpret_cast<uint8_t*>(sparse_data);
     uint8_t* const dense = *reinterpret_cast<uint8_t* const*>(self + 0x18);
     if (!dense) return false;
 
     const uintptr_t self_u = reinterpret_cast<uintptr_t>(self);
-    thread_local uintptr_t t_last_sp  = 0u;
-    thread_local uint32_t  t_last_idx = 0u;
+
+    thread_local SparseTlsCacheEntry t_sp_cache[2]{};
+    thread_local uint8_t t_sp_rr = 0u;
 
     const SparseRetainSlot* found = nullptr;
-    if (t_last_sp == self_u) {
-        const SparseRetainSlot& s = g_sparse_retain_tbl[t_last_idx];
-        if (s.state.load(std::memory_order_acquire) == 2u &&
-            s.sparse_ptr.load(std::memory_order_relaxed) == self_u) {
-            found = &s;
+    for (uint32_t c = 0u; c < 2u; ++c) {
+        SparseTlsCacheEntry& e = t_sp_cache[c];
+        if (e.ptr == self_u) {
+            if (e.slot_idx >= 0) {
+                // Wave E6-5: Direct slot validation on positive hits — ZERO global/set generation loads!
+                const SparseRetainSlot& s = g_sparse_retain_tbl[static_cast<uint32_t>(e.slot_idx)];
+                if (s.state.load(std::memory_order_acquire) == 2u &&
+                    s.sparse_ptr.load(std::memory_order_relaxed) == self_u) {
+                    found = &s;
+                    break;
+                }
+                e.ptr = 0u; // Slot was freed/reassigned/locked -> clear stale TLS entry and re-probe set
+            } else {
+                // Wave E6-5: Per-set generation check on negative hits (zero cross-set invalidation!)
+                const uint32_t set_idx = SparseSetIdx(self_u);
+                if (e.set_gen == g_sparse_set_gen[set_idx].gen.load(std::memory_order_acquire)) {
+                    IncSparseNegHitBatched();
+                    return false;
+                }
+                e.ptr = 0u;
+            }
         }
     }
+
     if (!found) {
-        uint32_t idx = HashPtrU32(self_u) & kSparseTableMask;
-        for (uint32_t probe = 0u; probe < 64u; ++probe) {
+        // Wave E4-6 / E6-5: 4-way set-associative lookup bracketed by per-set generation snapshot.
+        const uint32_t set_idx  = SparseSetIdx(self_u);
+        const uint32_t base_idx = set_idx << 2u;
+        const uint64_t gen_before = g_sparse_set_gen[set_idx].gen.load(std::memory_order_acquire);
+        bool saw_busy_timeout = false;
+        int32_t found_idx = -1;
+        for (uint32_t w = 0u; w < kSparseWays; ++w) {
+            const uint32_t idx = base_idx + w;
             const SparseRetainSlot& s = g_sparse_retain_tbl[idx];
+            bool resolved = false;
             for (uint32_t retry = 0u; retry < 64u; ++retry) {
                 const uint8_t st = s.state.load(std::memory_order_acquire);
                 if (st == 1u) {
                     _mm_pause();
                     continue;
                 }
+                resolved = true;
                 if (st == 2u && s.sparse_ptr.load(std::memory_order_relaxed) == self_u) {
                     found = &s;
-                    t_last_sp  = self_u;
-                    t_last_idx = idx;
+                    found_idx = static_cast<int32_t>(idx);
                 }
                 break;
             }
             if (found) break;
-            idx = (idx + 1u) & kSparseTableMask;
+            if (!resolved) saw_busy_timeout = true;
         }
-        if (!found) return false;
+
+        if (!found) {
+            if (!saw_busy_timeout &&
+                g_sparse_set_gen[set_idx].gen.load(std::memory_order_acquire) == gen_before) {
+                t_sp_rr ^= 1u;
+                t_sp_cache[t_sp_rr] = SparseTlsCacheEntry{ self_u, gen_before, -1 };
+            }
+            IncSparseNegHitBatched();
+            return false;
+        }
+        t_sp_rr ^= 1u;
+        t_sp_cache[t_sp_rr] = SparseTlsCacheEntry{ self_u, 0u, found_idx };
     }
 
     if (found->dense_ptr.load(std::memory_order_relaxed) != dense ||
@@ -2526,11 +2676,14 @@ void OnSparseMapGrowing(void* sparse_data) noexcept {
     if (!slot) return;
     // When sz == cap, retained_hwm <= cap == sz, so all retained slots are live in [0..sz)
     // and HOI4's vanilla growth moves + destroys 100% of them with zero leaks.
+    const uint32_t set_idx = SparseSetIdxOfSlot(slot);
     slot->retained_hwm.store(0, std::memory_order_relaxed);
     slot->dense_cap.store(0, std::memory_order_relaxed);
     slot->dense_ptr.store(nullptr, std::memory_order_relaxed);
     slot->sparse_ptr.store(0u, std::memory_order_relaxed);
     slot->state.store(0u, std::memory_order_release);
+    g_sparse_retain_active_cnt.fetch_sub(1, std::memory_order_release);
+    g_sparse_set_gen[set_idx].gen.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 int32_t ExpandSparseRangeDtorEnd(uint8_t** arr_slot, int32_t begin_idx, int32_t end_idx) noexcept {
@@ -2549,22 +2702,28 @@ int32_t ExpandSparseRangeDtorEnd(uint8_t** arr_slot, int32_t begin_idx, int32_t 
     const int32_t hwm     = slot->retained_hwm.load(std::memory_order_relaxed);
     const int32_t new_end = (hwm > end_idx) ? hwm : end_idx;
     if (begin_idx == 0) {
+        const uint32_t set_idx = SparseSetIdxOfSlot(slot);
         slot->retained_hwm.store(0, std::memory_order_relaxed);
         slot->dense_cap.store(0, std::memory_order_relaxed);
         slot->dense_ptr.store(nullptr, std::memory_order_relaxed);
         slot->sparse_ptr.store(0u, std::memory_order_relaxed);
         slot->state.store(0u, std::memory_order_release);
+        g_sparse_retain_active_cnt.fetch_sub(1, std::memory_order_release);
+        g_sparse_set_gen[set_idx].gen.fetch_add(1u, std::memory_order_acq_rel);
     } else {
         const int32_t rem_hwm = (hwm < begin_idx) ? hwm : begin_idx;
         if (rem_hwm > 0) {
             slot->retained_hwm.store(rem_hwm, std::memory_order_relaxed);
             slot->state.store(2u, std::memory_order_release);
         } else {
+            const uint32_t set_idx = SparseSetIdxOfSlot(slot);
             slot->retained_hwm.store(0, std::memory_order_relaxed);
             slot->dense_cap.store(0, std::memory_order_relaxed);
             slot->dense_ptr.store(nullptr, std::memory_order_relaxed);
             slot->sparse_ptr.store(0u, std::memory_order_relaxed);
             slot->state.store(0u, std::memory_order_release);
+            g_sparse_retain_active_cnt.fetch_sub(1, std::memory_order_release);
+            g_sparse_set_gen[set_idx].gen.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
     return new_end;
@@ -3169,9 +3328,6 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // Session reset MUST NOT orphan live retained tracking!
-        OnSupplyPwchSessionReset();
-
         if (!TryFastInitRetainedSparseSlot(sparse, 0, 9)) {
             restore_globals();
             return false;
@@ -3211,8 +3367,7 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // Session reset again before full teardown -> MUST STILL expand 0 -> 1 so slot 0 is freed!
-        OnSupplyPwchSessionReset();
+        // Full teardown before session reset -> MUST expand 0 -> 1 so slot 0 is freed!
         const int32_t eff_end = ExpandSparseRangeDtorEnd(
             reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0);
         if (eff_end != 1) {
@@ -3227,6 +3382,154 @@ bool RunSupplyPwchUnitTests() {
         if (ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0) != 0) {
             restore_globals();
             return false;
+        }
+
+        // P1-3: Session reset MUST drain any leftover slots (2 -> 0), reset active_cnt = 0,
+        // and bump all g_sparse_set_gen so stale pointers/TLS caches never leak across reloads!
+        {
+            *reinterpret_cast<uint16_t*>(dense + 0x00) = 5u;
+            *reinterpret_cast<void**>(dense + 0x18) = mock_alloc.DoAlloc(&mock_alloc, 64, 8);
+            *reinterpret_cast<int32_t*>(dense + 0x20) = 4;
+            *reinterpret_cast<void**>(dense + 0x28) = &mock_alloc;
+            *reinterpret_cast<void**>(dense + 0x30) = dense + 0x50;
+            *reinterpret_cast<int32_t*>(dense + 0x38) = 8;
+            *reinterpret_cast<void**>(dense + 0x40) = dense + 0x48;
+            *reinterpret_cast<const void**>(dense + 0x48) = &kMockSmallVtbl;
+            *reinterpret_cast<void**>(dense + 0xD0) = &mock_alloc;
+            *reinterpret_cast<int32_t*>(sparse + 0x24) = 1;
+            if (!TryFastRetainResetSparseData(sparse) ||
+                g_sparse_retain_active_cnt.load(std::memory_order_acquire) != 1) {
+                restore_globals();
+                return false;
+            }
+            const uint64_t gen_before = GetSparseSetGenSumForTest();
+            OnSupplyPwchSessionReset();
+            if (g_sparse_retain_active_cnt.load(std::memory_order_acquire) != 0 ||
+                GetSparseSetGenSumForTest() != gen_before + kSparseNumSets ||
+                TryFastInitRetainedSparseSlot(sparse, 0, 5) ||
+                ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0) != 0) {
+                restore_globals();
+                return false;
+            }
+            DestroySparseElemInner(dense + 0 * 0xD8);
+        }
+
+        // Wave E4-6: 4-way set-associative + 2-entry TLS negative cache + immediate invalidation on register
+        {
+            alignas(64) uint8_t unreg_sp[0x80]{};
+            alignas(64) uint8_t unreg_dense[0xD8]{};
+            *reinterpret_cast<uint8_t**>(unreg_sp + 0x18) = unreg_dense;
+            // With active_cnt == 0 -> instant early-out false
+            if (TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) {
+                restore_globals();
+                return false;
+            }
+            // Register `sparse` again with 1 element -> active_cnt == 1, mut_gen bumps
+            *reinterpret_cast<uint16_t*>(dense + 0x00) = 3u;
+            *reinterpret_cast<void**>(dense + 0x18) = mock_alloc.DoAlloc(&mock_alloc, 64, 8);
+            *reinterpret_cast<int32_t*>(dense + 0x20) = 4;
+            *reinterpret_cast<void**>(dense + 0x28) = &mock_alloc;
+            *reinterpret_cast<void**>(dense + 0x30) = dense + 0x50;
+            *reinterpret_cast<int32_t*>(dense + 0x38) = 8;
+            *reinterpret_cast<void**>(dense + 0x40) = dense + 0x48;
+            *reinterpret_cast<const void**>(dense + 0x48) = &kMockSmallVtbl;
+            *reinterpret_cast<void**>(dense + 0xD0) = &mock_alloc;
+            *reinterpret_cast<int32_t*>(sparse + 0x24) = 1;
+            if (!TryFastRetainResetSparseData(sparse)) {
+                restore_globals();
+                return false;
+            }
+            // Repeated miss on unreg_sp hits 2-entry TLS negative cache cleanly
+            if (TryFastInitRetainedSparseSlot(unreg_sp, 0, 1) ||
+                TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) {
+                restore_globals();
+                return false;
+            }
+            // While registered `sparse` still hits positive!
+            if (!TryFastInitRetainedSparseSlot(sparse, 0, 4)) {
+                restore_globals();
+                return false;
+            }
+            // Clean teardown of slot 0
+            if (ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0) != 1) {
+                restore_globals();
+                return false;
+            }
+            DestroySparseElemInner(dense);
+
+            // Wave E6-5: Per-set generation + direct slot validation (zero stale positive/negative hits across
+            // steady-state reset, remove/grow, slot reuse, and negative->positive transition!)
+            {
+                // 1) Register `sparse` with 2 elements
+                for (int32_t j = 0; j < 2; ++j) {
+                    uint8_t* el = dense + j * 0xD8;
+                    std::memset(el, 0, 0xD8u);
+                    *reinterpret_cast<uint16_t*>(el + 0x00) = static_cast<uint16_t>(j + 1);
+                    *reinterpret_cast<void**>(el + 0x18) = mock_alloc.DoAlloc(&mock_alloc, 64, 8);
+                    *reinterpret_cast<int32_t*>(el + 0x20) = 4;
+                    *reinterpret_cast<void**>(el + 0x28) = &mock_alloc;
+                    *reinterpret_cast<void**>(el + 0x30) = el + 0x50;
+                    *reinterpret_cast<int32_t*>(el + 0x38) = 8;
+                    *reinterpret_cast<void**>(el + 0x40) = el + 0x48;
+                    *reinterpret_cast<const void**>(el + 0x48) = &kMockSmallVtbl;
+                    *reinterpret_cast<void**>(el + 0xD0) = &mock_alloc;
+                }
+                *reinterpret_cast<int32_t*>(sparse + 0x24) = 2;
+                if (!TryFastRetainResetSparseData(sparse)) { restore_globals(); return false; }
+
+                // Warm positive TLS cache for `sparse` AND negative TLS cache for `unreg_sp`
+                if (!TryFastInitRetainedSparseSlot(sparse, 0, 1)) { restore_globals(); return false; }
+                if (TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) { restore_globals(); return false; }
+
+                // 2) Steady-state reset (was_active==true && new_hwm>0) MUST NOT bump set_gen!
+                const uint32_t sp_set = SparseSetIdx(reinterpret_cast<uintptr_t>(sparse));
+                const uint64_t gen_before_steady = g_sparse_set_gen[sp_set].gen.load(std::memory_order_acquire);
+                *reinterpret_cast<int32_t*>(sparse + 0x24) = 2;
+                if (!TryFastRetainResetSparseData(sparse)) { restore_globals(); return false; }
+                if (g_sparse_set_gen[sp_set].gen.load(std::memory_order_acquire) != gen_before_steady) {
+                    restore_globals();
+                    return false;
+                }
+                // Positive TLS cache still hits cleanly after steady-state reset
+                if (!TryFastInitRetainedSparseSlot(sparse, 1, 2)) { restore_globals(); return false; }
+
+                // 3) OnSparseMapGrowing removes `sparse` -> positive TLS cache MUST immediately reject (never stale!)
+                OnSparseMapGrowing(sparse);
+                if (TryFastInitRetainedSparseSlot(sparse, 0, 1)) { restore_globals(); return false; }
+                DestroySparseElemInner(dense + 0 * 0xD8);
+                DestroySparseElemInner(dense + 1 * 0xD8);
+
+                // 4) Register `unreg_sp` (previously in negative TLS cache!) -> set_gen bumps -> MUST hit positive!
+                alignas(64) int32_t unreg_imap[16];
+                for (int i = 0; i < 16; ++i) unreg_imap[i] = -1;
+                unreg_imap[1] = 0;
+                *reinterpret_cast<int32_t**>(unreg_sp + 0x00) = unreg_imap;
+                *reinterpret_cast<int32_t*>(unreg_sp + 0x0C)  = 16;
+                *reinterpret_cast<uint8_t**>(unreg_sp + 0x18) = unreg_dense;
+                *reinterpret_cast<int32_t*>(unreg_sp + 0x20)  = 1;
+                *reinterpret_cast<int32_t*>(unreg_sp + 0x24)  = 1;
+                std::memset(unreg_dense, 0, 0xD8u);
+                *reinterpret_cast<uint16_t*>(unreg_dense + 0x00) = 1u;
+                *reinterpret_cast<void**>(unreg_dense + 0x18) = mock_alloc.DoAlloc(&mock_alloc, 64, 8);
+                *reinterpret_cast<int32_t*>(unreg_dense + 0x20) = 4;
+                *reinterpret_cast<void**>(unreg_dense + 0x28) = &mock_alloc;
+                *reinterpret_cast<void**>(unreg_dense + 0x30) = unreg_dense + 0x50;
+                *reinterpret_cast<int32_t*>(unreg_dense + 0x38) = 8;
+                *reinterpret_cast<void**>(unreg_dense + 0x40) = unreg_dense + 0x48;
+                *reinterpret_cast<const void**>(unreg_dense + 0x48) = &kMockSmallVtbl;
+                *reinterpret_cast<void**>(unreg_dense + 0xD0) = &mock_alloc;
+
+                if (!TryFastRetainResetSparseData(unreg_sp)) { restore_globals(); return false; }
+                if (!TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) { restore_globals(); return false; }
+
+                // Clean teardown of unreg_sp
+                if (ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(unreg_sp + 0x18), 0, 0) != 1) {
+                    restore_globals();
+                    return false;
+                }
+                DestroySparseElemInner(unreg_dense);
+                if (TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) { restore_globals(); return false; }
+            }
         }
     }
 

@@ -18,6 +18,9 @@ struct RenderAccelStats {
     uint64_t dec_cat_bucket_hits = 0;
     uint64_t overlay_gather_hits = 0;
     uint64_t loc_hash_hits       = 0;
+    uint64_t att_node_hit        = 0;
+    uint64_t bdr_arg3_skip       = 0;
+    uint64_t bdr_hl_fast         = 0;
 };
 
 void InstallRenderAccelHooks(uintptr_t base,

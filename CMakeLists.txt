@@ -22,9 +22,16 @@ target_compile_options(perf_baseline_opts INTERFACE
 # ==============================================================================
 if(EXISTS "${CMAKE_SOURCE_DIR}/sdk/algo_core/CMakeLists.txt")
     set(_DEFAULT_SDK_ROOT "${CMAKE_SOURCE_DIR}/sdk")
-    set(_DEFAULT_TP_ROOT  "${CMAKE_SOURCE_DIR}/src/third_party")
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/../../sdk/algo_core/CMakeLists.txt")
+    set(_DEFAULT_SDK_ROOT "${CMAKE_SOURCE_DIR}/../../sdk")
 else()
     set(_DEFAULT_SDK_ROOT "${CMAKE_SOURCE_DIR}/../EU4-Perf-Accelerator/sdk")
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/src/third_party/mimalloc/CMakeLists.txt")
+    set(_DEFAULT_TP_ROOT  "${CMAKE_SOURCE_DIR}/src/third_party")
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/../../third_party/mimalloc/CMakeLists.txt")
+    set(_DEFAULT_TP_ROOT  "${CMAKE_SOURCE_DIR}/../../third_party")
+else()
     set(_DEFAULT_TP_ROOT  "${CMAKE_SOURCE_DIR}/../EU4-Perf-Accelerator/src/third_party")
 endif()
 
@@ -84,6 +91,7 @@ add_executable(test_hoi4_offline
     src/games/hoi4/hoi4_startup.cpp
     src/games/hoi4/hoi4_save_accel.cpp
     src/games/hoi4/hoi4_mp_accel.cpp
+    src/games/hoi4/hoi4_threadpool.cpp
     src/games/hoi4/hoi4_sim_accel.cpp
     src/games/hoi4/hoi4_supply_pwch.cpp
     src/games/hoi4/hoi4_kswi_jit.cpp

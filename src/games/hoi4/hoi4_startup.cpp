@@ -33,12 +33,16 @@ using FnGetOrLoadShader  = int32_t(__fastcall*)(void* self,
                                                 const void* defines_arr);
 using FnOpenTextureFile  = void**(__fastcall*)(void** out_file, void* path_str_byval, uint8_t log_err);
 using FnMsvcStrDtor      = void(__fastcall*)(void* str_obj);
+using FnFileLoggerFlush  = void(__fastcall*)(void* logger);
 
 FnPhysfsSetBuffer  g_orig_physfs_set_buffer  = nullptr;
+FnPhysfsSetBuffer  g_raw_physfs_set_buffer   = nullptr;
 FnPhysfsFileLength g_physfs_file_length      = nullptr;
 FnGetOrLoadShader  g_orig_get_or_load_shader = nullptr;
 FnOpenTextureFile  g_orig_open_texture_file  = nullptr;
 FnMsvcStrDtor      g_msvc_str_dtor           = nullptr;
+FnFileLoggerFlush  g_orig_file_logger_flush  = nullptr;
+uintptr_t          g_vfile_physfs_vtbl       = 0u;
 
 std::atomic<bool>     g_shader_active{false};
 std::atomic<bool>     g_shader_lk_hooked{false};
@@ -50,6 +54,9 @@ std::atomic<uint64_t> g_tex_neg_hits{0};
 std::atomic<bool>     g_physfs_hooked{false};
 std::atomic<uint64_t> g_physfs_clamped_calls{0};
 std::atomic<uint64_t> g_physfs_bytes_saved{0};
+std::atomic<bool>     g_file_logger_hooked{false};
+std::atomic<uint64_t> g_log_flush_skipped{0};
+std::atomic<uint64_t> g_log_buf_applied{0};
 const ckit::vfs::PhysfsVfsCache* g_vfs_cache_ref = nullptr;
 std::atomic<uint32_t> g_vfs_peak_dirs{0};
 
@@ -339,6 +346,112 @@ int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
     return g_orig_physfs_set_buffer(file, bufsize);
 }
 
+// Wave E3-2: Buffered CFileLogger (0x02293500) — 64KB PHYSFS_setBuffer + 300ms flush coalesce.
+// Tracks (logger_ptr, physfs_file_ptr) pairs passively (NEVER dereferences stale cached pointers;
+// PHYSFS_close flushes buffered diagnostic log files automatically on close/exit -> zero UAF!).
+constexpr size_t kLogBufSlots = 32u;
+struct LogBufSlot {
+    const void* logger         = nullptr;
+    void*       physfs_file    = nullptr;
+    int64_t     last_flush_qpc = 0;
+};
+SRWLOCK    g_log_buf_lock = SRWLOCK_INIT;
+LogBufSlot g_log_buf_slots[kLogBufSlots]{};
+int64_t    g_log_flush_interval_qpc = 0;
+
+void __fastcall DetourFileLoggerFlush(void* logger) {
+    if (!logger) {
+        g_orig_file_logger_flush(logger);
+        return;
+    }
+    const auto* const lg = reinterpret_cast<const uint8_t*>(logger);
+    // Exact vanilla fast-exit at 0x02293512: test byte ptr [rcx + 0x50], 1; jne ret
+    if ((lg[0x50] & 1u) != 0u) {
+        return;
+    }
+
+    // Defensively extract PHYSFS_File* via CFileLogger+0x48 -> CArchiveFile+0x08 -> SVirtualFile_PHYSFS+0x10
+    void* physfs_file = nullptr;
+    const uint8_t* const archive_file = *reinterpret_cast<const uint8_t* const*>(lg + 0x48);
+    if (archive_file != nullptr && g_vfile_physfs_vtbl != 0u) {
+        const uint8_t* const vfile = *reinterpret_cast<const uint8_t* const*>(archive_file + 0x08);
+        if (vfile != nullptr && *reinterpret_cast<const uintptr_t*>(vfile) == g_vfile_physfs_vtbl) {
+            void* const pf = *reinterpret_cast<void* const*>(vfile + 0x10);
+            if (pf != nullptr && !hoi4_save::IsSpoolHandle(pf)) {
+                const uint8_t for_reading = *reinterpret_cast<const uint8_t*>(
+                    reinterpret_cast<const uint8_t*>(pf) + 8u);
+                if (for_reading == 0u) {
+                    physfs_file = pf;
+                }
+            }
+        }
+    }
+
+    if (physfs_file == nullptr) {
+        g_orig_file_logger_flush(logger);
+        return;
+    }
+
+    LARGE_INTEGER now_li{};
+    QueryPerformanceCounter(&now_li);
+    const int64_t now_qpc = now_li.QuadPart;
+
+    bool need_set_buf = false;
+    bool skip_flush   = false;
+
+    AcquireSRWLockExclusive(&g_log_buf_lock);
+    size_t found_idx  = kLogBufSlots;
+    size_t empty_idx  = kLogBufSlots;
+    size_t oldest_idx = 0u;
+    int64_t oldest_ts = g_log_buf_slots[0].last_flush_qpc;
+    for (size_t i = 0u; i < kLogBufSlots; ++i) {
+        if (g_log_buf_slots[i].logger == logger) {
+            found_idx = i;
+            break;
+        }
+        if (empty_idx == kLogBufSlots && g_log_buf_slots[i].logger == nullptr) {
+            empty_idx = i;
+        }
+        if (g_log_buf_slots[i].last_flush_qpc < oldest_ts) {
+            oldest_ts = g_log_buf_slots[i].last_flush_qpc;
+            oldest_idx = i;
+        }
+    }
+    const size_t slot_idx = (found_idx < kLogBufSlots) ? found_idx
+                          : ((empty_idx < kLogBufSlots) ? empty_idx : oldest_idx);
+    LogBufSlot& slot = g_log_buf_slots[slot_idx];
+    if (slot.logger != logger || slot.physfs_file != physfs_file) {
+        slot.logger         = logger;
+        slot.physfs_file    = physfs_file;
+        slot.last_flush_qpc = now_qpc;
+        need_set_buf        = true;
+    } else if (g_log_flush_interval_qpc > 0 &&
+               now_qpc >= slot.last_flush_qpc &&
+               (now_qpc - slot.last_flush_qpc) < g_log_flush_interval_qpc) {
+        skip_flush = true;
+    } else {
+        slot.last_flush_qpc = now_qpc;
+    }
+    ReleaseSRWLockExclusive(&g_log_buf_lock);
+
+    if (need_set_buf) {
+        const FnPhysfsSetBuffer setbuf_fn = g_orig_physfs_set_buffer ? g_orig_physfs_set_buffer : g_raw_physfs_set_buffer;
+        if (setbuf_fn) {
+            setbuf_fn(physfs_file, 65536ULL);
+            g_log_buf_applied.fetch_add(1u, std::memory_order_relaxed);
+        }
+        g_orig_file_logger_flush(logger);
+        return;
+    }
+
+    if (skip_flush) {
+        g_log_flush_skipped.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+
+    g_orig_file_logger_flush(logger);
+}
+
 } // namespace
 
 uint64_t ComputeAdaptivePhysfsReadBufferSize(uint64_t requested, int64_t file_length) noexcept {
@@ -419,29 +532,58 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         }
     }
 
-    if (cfg.physfs_adaptive_buffer) {
-        ckit::vfs::PhysfsExports pex{};
-        if (ckit::vfs::ResolvePhysfsExports(host_base, pex) &&
-            pex.set_buffer && pex.file_length) {
-            const uintptr_t setbuf_addr = reinterpret_cast<uintptr_t>(pex.set_buffer);
-            const auto* code = reinterpret_cast<const uint8_t*>(setbuf_addr);
-            const size_t hook_len = sig_x64::AutoComputeNearLen(code, 32u);
-            const size_t abs_len  = sig_x64::AutoComputeNearLen(code, 32u, 14u);
-            if (hook_len >= 5u) {
-                g_physfs_file_length = reinterpret_cast<FnPhysfsFileLength>(pex.file_length);
-                void* orig = nullptr;
-                if (eng::patch::InstallInlineAuto(
-                        "PHYSFS_setBuffer(AdaptiveClamp)",
-                        setbuf_addr,
-                        hook_len,
-                        abs_len ? abs_len : 14u,
-                        reinterpret_cast<void*>(&DetourPhysfsSetBuffer),
-                        &orig) && orig) {
-                    g_orig_physfs_set_buffer = reinterpret_cast<FnPhysfsSetBuffer>(orig);
-                    g_physfs_hooked.store(true, std::memory_order_release);
-                    any_ok = true;
-                }
+    ckit::vfs::PhysfsExports pex{};
+    const bool have_pex = ckit::vfs::ResolvePhysfsExports(host_base, pex);
+    if (have_pex && pex.set_buffer) {
+        g_raw_physfs_set_buffer = reinterpret_cast<FnPhysfsSetBuffer>(pex.set_buffer);
+    }
+
+    if (cfg.physfs_adaptive_buffer && have_pex && pex.set_buffer && pex.file_length) {
+        const uintptr_t setbuf_addr = reinterpret_cast<uintptr_t>(pex.set_buffer);
+        const auto* code = reinterpret_cast<const uint8_t*>(setbuf_addr);
+        const size_t hook_len = sig_x64::AutoComputeNearLen(code, 32u);
+        const size_t abs_len  = sig_x64::AutoComputeNearLen(code, 32u, 14u);
+        if (hook_len >= 5u) {
+            g_physfs_file_length = reinterpret_cast<FnPhysfsFileLength>(pex.file_length);
+            void* orig = nullptr;
+            if (eng::patch::InstallInlineAuto(
+                    "PHYSFS_setBuffer(AdaptiveClamp)",
+                    setbuf_addr,
+                    hook_len,
+                    abs_len ? abs_len : 14u,
+                    reinterpret_cast<void*>(&DetourPhysfsSetBuffer),
+                    &orig) && orig) {
+                g_orig_physfs_set_buffer = reinterpret_cast<FnPhysfsSetBuffer>(orig);
+                g_physfs_hooked.store(true, std::memory_order_release);
+                any_ok = true;
             }
+        }
+    }
+
+    if (cfg.buffered_file_logger &&
+        hoi4_sigs::g_sigs.rva_file_logger_flush &&
+        hoi4_sigs::g_sigs.near_file_logger_flush >= 5u &&
+        hoi4_sigs::g_sigs.rva_vfile_physfs_vtbl &&
+        (g_orig_physfs_set_buffer != nullptr || g_raw_physfs_set_buffer != nullptr)) {
+        LARGE_INTEGER qpc_freq{};
+        if (QueryPerformanceFrequency(&qpc_freq) && qpc_freq.QuadPart > 0) {
+            g_log_flush_interval_qpc = (qpc_freq.QuadPart * 300LL) / 1000LL; // 300ms coalesce window
+        }
+        g_vfile_physfs_vtbl = host_base + hoi4_sigs::g_sigs.rva_vfile_physfs_vtbl;
+        const uintptr_t flush_addr = host_base + hoi4_sigs::g_sigs.rva_file_logger_flush;
+        const size_t abs_len = sig_x64::AutoComputeNearLen(
+            reinterpret_cast<const uint8_t*>(flush_addr), 32u, 14u);
+        void* orig = nullptr;
+        if (eng::patch::InstallInlineAuto(
+                "HOI4_CFileLogger_Flush(Buffered64K)",
+                flush_addr,
+                hoi4_sigs::g_sigs.near_file_logger_flush,
+                abs_len ? abs_len : 14u,
+                reinterpret_cast<void*>(&DetourFileLoggerFlush),
+                &orig) && orig) {
+            g_orig_file_logger_flush = reinterpret_cast<FnFileLoggerFlush>(orig);
+            g_file_logger_hooked.store(true, std::memory_order_release);
+            any_ok = true;
         }
     }
 
@@ -529,10 +671,13 @@ StartupAccelStats GetStartupAccelStats() noexcept {
     st.shader_lookup_hooked  = g_shader_lk_hooked.load(std::memory_order_acquire);
     st.tex_neg_hooked        = g_tex_neg_hooked.load(std::memory_order_acquire);
     st.physfs_buf_hooked     = g_physfs_hooked.load(std::memory_order_acquire);
+    st.file_logger_hooked    = g_file_logger_hooked.load(std::memory_order_acquire);
     st.prefetch_armed        = g_prefetch_armed.load(std::memory_order_acquire);
     st.prefetch_learning     = g_prefetch_learning.load(std::memory_order_acquire);
     st.physfs_clamped_calls  = g_physfs_clamped_calls.load(std::memory_order_relaxed);
     st.physfs_bytes_saved    = g_physfs_bytes_saved.load(std::memory_order_relaxed);
+    st.log_flush_skipped     = g_log_flush_skipped.load(std::memory_order_relaxed);
+    st.log_buf_applied       = g_log_buf_applied.load(std::memory_order_relaxed);
     st.shader_lookup_hits    = g_shader_lk_hits.load(std::memory_order_relaxed);
     st.tex_neg_hits          = g_tex_neg_hits.load(std::memory_order_relaxed);
     if (g_vfs_cache_ref) {

@@ -47,8 +47,27 @@ struct SimAccelConfig {
     bool wave18_19_all_tiers      = true; // Script/VarMap zero-malloc freeze killers + Zero-IDIV Weather + Leaves + Startup Pair Pre-Filter + Worker3 SSE2 Frustum + RH160
     bool wave20_self_and_workers  = true; // TradeEligibleScan per-country cache + BuildingHealthRatio 0-div + SupplyScore Hub-Memo + Naval Static CSR + Dijkstra Active-Port Shrink
     bool wave27_stutter_and_workers = true; // SSE2 Delete2DObject/RemovePtrArr + Inlined IsAnyCountryWithRelState2 + GetProvEdgeTarget + 64-bit FindSortedEntry12
+    bool lpt_static_shadow_steal    = true; // MULTIFIT StaticShadowSteal P/E heterogeneous ParallelFor scheduler
+    bool rvm_fast_opt               = true; // InlineResolveVarMapFast + zero-frame ScriptVal static path
+    bool state_path_opt             = true; // FindStatePath land-component O(1) reject + CanPassStateOwner memo
+    bool naval_path_opt             = true; // FindNavalPath sea-component + goal & 1-hop pre-check
+    bool state_trade_opt            = true; // StateTradeSync TLS gen-stamped state_id set + exists-before-eligible
+    bool prod_arena_opt             = true; // CProduction::HourlyUpdate + SupplyFlowCollect + ArenaAlloc40Zero
+    bool trade_bitmatrix_opt        = true; // Transposed ti_pos bitmatrix + flat loop in TradeEligibleScan
+    bool tree48_empty_fast          = true; // DetourTree48Clear tree->size == 0 instant return
+    bool supply_lambdas_opt         = true; // 4x UpdateSupply lock-xadd batched lambdas
+    bool score_accum_opt            = true; // 4096-slot hub memo + factor==100k/0 fastpath + lock-xadd batch
+    bool naval_memo_bfs_opt         = true; // Naval exact memo + sea-region BFS + port_bits + 8B A* nodes
+    bool map_dist_d2_lut            = true; // Shared lock-free lazy d2 LUT in DetourMapGetDistance
+    bool scriptval_micro_opt        = true; // VarMap hash-first + DynMap TLS + FNV1a-continue + 96B SvPrehash
+    bool can_produce_opt            = true; // CProductionLine::CanProduce zero-frame inline chain walk
+    bool mod_add_batch_opt          = true; // CModifier::AddModifier sorted two-pointer batch merge + AddSingle fastpath
+    bool crt_memcmp_sse2            = true; // Static CRT memcmp unaligned baseline-SSE2 replacement
+    bool sim_leaf_inlines           = true; // SupRouteMinVals + UnitStrCap + AirBaseMetricVfunc leaves
+    bool air_hotspot_opt            = true; // CCountry::CalcAirScore + CAirTheater::CollectMissionWings
     void (*mp_activity_cb)()     = nullptr;
     bool (*is_ecore_fn)() noexcept = nullptr;
+    void (*get_pool_split_fn)(uint32_t& out_p_slots, uint32_t& out_e_slots) noexcept = nullptr;
 };
 
 struct SimAccelStats {
@@ -100,6 +119,16 @@ struct SimAccelStats {
     uint32_t render_accel_hooked = 0;
     uint64_t cgui_null_rescued   = 0;
     uint64_t lifecycle_world_resets = 0;
+    uint64_t e3_sp_comp_rejects  = 0;
+    uint64_t e3_sp_tgt_rejects   = 0;
+    uint64_t e3_sp_memo_hits     = 0;
+    uint64_t e3_np_pre_rejects   = 0;
+    uint64_t e3_sts_fast_hits    = 0;
+    uint64_t e4_t48_empty_hits   = 0;
+    uint64_t e4_score_fast_hits  = 0;
+    uint64_t e4_nav_memo_hits    = 0;
+    uint64_t e4_nav_reg_rejects  = 0;
+    uint64_t e4_d2_lut_hits      = 0;
 };
 
 bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg);
@@ -108,8 +137,13 @@ void RefreshModifierShadowIfNeeded() noexcept;
 
 void PollGameWorldLifecycle(void* game_state) noexcept;
 
+void NotifyHourlyTickSimCaches() noexcept;
+
 SimAccelStats GetSimAccelStats();
 
 bool RunSimAccelUnitTests();
+
+bool RunIntraHourNavalPortParityTest();
+bool RunSameAddressReloadLifecycleTest();
 
 } // namespace hoi4_sim

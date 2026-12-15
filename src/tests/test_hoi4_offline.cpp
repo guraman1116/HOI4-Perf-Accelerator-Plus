@@ -7,6 +7,9 @@
 #include "hoi4_save_accel.h"
 #include "hoi4_mp_accel.h"
 #include "hoi4_sim_accel.h"
+#include "hoi4_late_accel.h"
+#include "hoi4_lpt_sched.h"
+#include "hoi4_threadpool.h"
 #include "hoi4_supply_pwch.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_jzmc_accel.h"
@@ -17,9 +20,14 @@
 #include "os_tune.h"
 #include "frame_governor_core.h"
 #include "physfs_vfs_cache.h"
+#include "waitpkg_wait.h"
+#include "shadow_soa.h"
+#include "vfs_dir_index.h"
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -152,6 +160,66 @@ bool RunStartupAccelUnitTest() {
     return true;
 }
 
+bool RunBatch1LockContentionUnitTest() {
+    // 1. ThreadPoolConfig default spin-hold is disabled (0)
+    hoi4_tp::ThreadPoolConfig tp_def{};
+    if (tp_def.worker_spin_hold_us != 0u) {
+        printf("[FAIL] ThreadPoolConfig::worker_spin_hold_us default must be 0\n");
+        return false;
+    }
+
+    // 2. LptSchedContext & SimAccelConfig default StaticShadowSteal enabled
+    hoi4_sim::LptSchedContext lpt_def{};
+    hoi4_sim::SimAccelConfig sim_def{};
+    if (!lpt_def.static_shadow_steal || !sim_def.lpt_static_shadow_steal) {
+        printf("[FAIL] StaticShadowSteal must be enabled by default in LptSchedContext/SimAccelConfig\n");
+        return false;
+    }
+
+    // 3. OnlineTierSpeedModel 64B cache-line isolation & EWMA convergence
+    algo_core::OnlineTierSpeedModel model;
+    if (model.SpeedQ8(algo_core::CoreTier::PPhysPrimary) != 256u) {
+        printf("[FAIL] OnlineTierSpeedModel PPhysPrimary baseline must be 256\n");
+        return false;
+    }
+    for (int i = 0; i < 64; ++i) {
+        model.Observe(algo_core::CoreTier::ECoreL3, 10000ULL, 20000ULL); // 0.5x => Q8 = 128
+    }
+    const uint32_t e_q8 = model.SpeedQ8(algo_core::CoreTier::ECoreL3);
+    if (e_q8 < 120u || e_q8 > 140u || model.ObservationCount(algo_core::CoreTier::ECoreL3) != 64u) {
+        printf("[FAIL] OnlineTierSpeedModel ECoreL3 convergence failed (q8=%u cnt=%u)\n",
+               e_q8, model.ObservationCount(algo_core::CoreTier::ECoreL3));
+        return false;
+    }
+
+    // 4. WaitByteRangeV2 bounded escalation (Sleep(0)->Sleep(1)) + batched yield counter
+    volatile uint8_t state = 0u;
+    std::atomic<uint64_t> fast_hits{0u};
+    std::atomic<uint64_t> spin_hits{0u};
+    std::atomic<uint64_t> yield_loops{0u};
+    std::thread releaser([&]() {
+        Sleep(10);
+        state = 2u;
+    });
+    eng::waitpkg::WaitByteRangeV2(&state, 2u, 1u, 3500ULL, false, false, &fast_hits, &spin_hits, &yield_loops);
+    releaser.join();
+    if (yield_loops.load(std::memory_order_relaxed) == 0u) {
+        printf("[FAIL] WaitByteRangeV2 did not record batched yields on 10ms wait\n");
+        return false;
+    }
+
+    // 5. VfsDirectoryIndex cache-line separated state/stats sanity
+    ckit::vfs::VfsDirectoryIndex vfs_idx;
+    vfs_idx.freeze();
+    if (!vfs_idx.is_frozen()) {
+        printf("[FAIL] VfsDirectoryIndex freeze invariant failed\n");
+        return false;
+    }
+
+    printf("[PASS] Batch 1 lock/contention unit tests (spin_hold=0, WaitByteRangeV2 Sleep escalation, StaticShadowSteal default, OnlineTierSpeedModel 64B, VFS index)\n");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -164,6 +232,11 @@ int main(int argc, char** argv) {
     if (!RunMimallocUnitTest()) return 1;
     if (!RunFrameGovernorPureTest()) return 1;
     if (!RunStartupAccelUnitTest()) return 1;
+    if (!RunBatch1LockContentionUnitTest()) return 1;
+    if (!hoi4_tp::RunThreadPoolUnitTests()) {
+        printf("[FAIL] ThreadPool unit tests failed!\n");
+        return 1;
+    }
     if (!hoi4_sim::RunSimAccelUnitTests()) {
         printf("[FAIL] SimAccel unit tests failed!\n");
         return 1;
@@ -193,6 +266,74 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Module F Render2dTree / EntityQuadTree / Decision Bucket / Overlay unit tests\n");
+
+    // Red-Team Regression Suite (P0-1, P1-1, P1-2, P1-3)
+    {
+        // P0-1: WakeWorkerSlotsBounded Pass 2 MUST wake a slot whose state flipped 0 -> 1
+        // between Pass 1 and Pass 2 (prevents missed-wakeup deadlock), while still skipping state == 2.
+        constexpr int32_t kSlots = 4;
+        alignas(64) static uint8_t s_rt_slots[kSlots * 0xA0]{};
+        static int32_t s_rt_woke[8]{};
+        static int32_t s_rt_woke_cnt = 0;
+        std::memset(s_rt_slots, 0, sizeof(s_rt_slots));
+        s_rt_woke_cnt = 0;
+        // Initial states: slot0=0 (ACTIVE), slot1=1 (SLEEPING), slot2=2 (NOTIFIED), slot3=2 (NOTIFIED).
+        // Pass 1 skips slot0 (state==0), then wakes slot1 (state==1). Inside wake(slot1), slot0 races 0 -> 1.
+        // Pass 2 must catch slot0 (state==1 != 2) and wake it!
+        s_rt_slots[0 * 0xA0 + 0x98] = 0u;
+        s_rt_slots[1 * 0xA0 + 0x98] = 1u;
+        s_rt_slots[2 * 0xA0 + 0x98] = 2u;
+        s_rt_slots[3 * 0xA0 + 0x98] = 2u;
+        auto toctou_wake = +[](void* slot_raw) {
+            auto* slot = reinterpret_cast<uint8_t*>(slot_raw);
+            const int32_t idx = static_cast<int32_t>((slot - s_rt_slots) / 0xA0);
+            slot[0x98] = 2u; // Vanilla WorkerSlot::Wake sets NOTIFIED (2)
+            if (s_rt_woke_cnt < 8) s_rt_woke[s_rt_woke_cnt++] = idx;
+            if (idx == 1) {
+                // Simulate TOCTOU race: slot 0 transitioned ACTIVE(0) -> SLEEPING(1) after Pass 1 inspected it!
+                s_rt_slots[0 * 0xA0 + 0x98] = 1u;
+            }
+        };
+        const int32_t woken = hoi4_tp::WakeWorkerSlotsBoundedForTest(s_rt_slots, kSlots, 2, toctou_wake);
+        if (woken != 2 || s_rt_woke_cnt != 2 || s_rt_woke[0] != 1 || s_rt_woke[1] != 0) {
+            printf("[FAIL] P0-1 TOCTOU regression: woken=%d cnt=%d order=[%d,%d]\n",
+                   woken, s_rt_woke_cnt, s_rt_woke[0], s_rt_woke[1]);
+            return 1;
+        }
+
+        // P1-1: Intra-hour / Day-0 paused naval port build & destroy parity in DetourFindNavalPath
+        if (!hoi4_sim::RunIntraHourNavalPortParityTest()) {
+            printf("[FAIL] P1-1 intra-hour naval port reachability parity test failed!\n");
+            return 1;
+        }
+
+        // P1-2: CalcAirScore wing term overflow guard — stat=100000000, cnt=1000000 MUST take exact wrapped path
+        {
+            const int64_t stat = 100000000LL;
+            const int64_t cnt  = 1000000LL;
+            const int64_t want_wrap = static_cast<int64_t>(
+                static_cast<uint64_t>(static_cast<int64_t>(static_cast<uint64_t>(cnt) * 100000ULL)) *
+                static_cast<uint64_t>(stat)) / 100000LL;
+            const int64_t got_wrap = hoi4_sim::CalcAirScoreWingTermForTest(stat, cnt);
+            const int64_t got_safe_pos = hoi4_sim::CalcAirScoreWingTermForTest(90000000LL, 1000000LL);
+            const int64_t got_safe_neg = hoi4_sim::CalcAirScoreWingTermForTest(-90000000LL, 1000000LL);
+            if (got_wrap != want_wrap || got_wrap == cnt * stat ||
+                got_safe_pos != 90000000000000LL || got_safe_neg != -90000000000000LL) {
+                printf("[FAIL] P1-2 CalcAirScore overflow guard: got=%lld want=%lld pos=%lld neg=%lld\n",
+                       static_cast<long long>(got_wrap), static_cast<long long>(want_wrap),
+                       static_cast<long long>(got_safe_pos), static_cast<long long>(got_safe_neg));
+                return 1;
+            }
+        }
+
+        // P1-3: Same-address CGameState save-reload lifecycle reset + sparse-retain drain & set_gen invalidation
+        if (!hoi4_sim::RunSameAddressReloadLifecycleTest()) {
+            printf("[FAIL] P1-3 same-address reload / sparse-retain session reset test failed!\n");
+            return 1;
+        }
+
+        printf("[PASS] Red-Team regression tests (P0-1 TOCTOU Pass-2 wake, P1-1 intra-hour naval port, P1-2 CalcAirScore overflow guard, P1-3 same-address reload & sparse-retain drain)\n");
+    }
 
     // Verify sig_engine Normalized Body & Struct-Displacement Contract auto-sleep invariants
     {
@@ -1276,6 +1417,70 @@ int main(int argc, char** argv) {
     check_nz("rva_meta_trig_tt2", cold.rva_meta_trig_tt2);
     check_nz("rva_meta_eff_exec", cold.rva_meta_eff_exec);
     check_nz("rva_meta_eff_tt", cold.rva_meta_eff_tt);
+    check_nz("rva_sup_lambda6", cold.rva_sup_lambda6);
+    check_nz("rva_sup_lambda6_callee", cold.rva_sup_lambda6_callee);
+    check_nz("rva_sup_lambda4", cold.rva_sup_lambda4);
+    check_nz("rva_sup_lambda4_callee", cold.rva_sup_lambda4_callee);
+    check_nz("rva_sup_lambda_rst", cold.rva_sup_lambda_rst);
+    check_nz("rva_sup_lambda_rst_callee", cold.rva_sup_lambda_rst_callee);
+    check_nz("rva_clear_scope_tree", cold.rva_clear_scope_tree);
+    check_nz("rva_clear_scope_tree_append", cold.rva_clear_scope_tree_append);
+    check_nz("rva_matches_ctry_tag", cold.rva_matches_ctry_tag);
+    check_nz("rva_mct_scope_ctor", cold.rva_mct_scope_ctor);
+    check_nz("rva_mct_scope_dtor", cold.rva_mct_scope_dtor);
+    check_nz("rva_mct_eval_dyn_tag", cold.rva_mct_eval_dyn_tag);
+    check_nz("rva_mct_resolve_tag", cold.rva_mct_resolve_tag);
+    check_nz("rva_mct_tag_idx", cold.rva_mct_tag_idx);
+    check_nz("rva_ci_rh_lookup", cold.rva_ci_rh_lookup);
+    check_nz("rva_crt_locale_changed", cold.rva_crt_locale_changed);
+    check_nz("rva_grad_border_fill", cold.rva_grad_border_fill);
+    check_nz("rva_sup_dist_fn", cold.rva_sup_dist_fn);
+    check_nz("rva_sup_dist_idiv_loop", cold.rva_sup_dist_idiv_loop);
+    check_nz("rva_sup_dist_nonlast", cold.rva_sup_dist_nonlast);
+    check_nz("rva_sup_dist_last", cold.rva_sup_dist_last);
+    check_nz("rva_sup_node_stable_sort", cold.rva_sup_node_stable_sort);
+    check_nz("rva_army_member_lambda", cold.rva_army_member_lambda);
+    check_nz("rva_strat_air_lambda", cold.rva_strat_air_lambda);
+    check_nz("rva_strat_air_lambda_callee", cold.rva_strat_air_lambda_callee);
+    check_nz("rva_parfor_trade_p1", cold.rva_parfor_trade_p1);
+    check_nz("rva_lambda_trade_p1", cold.rva_lambda_trade_p1);
+    check_nz("rva_find_locator_or_bone", cold.rva_find_locator_or_bone);
+    check_nz("rva_find_bone_by_name", cold.rva_find_bone_by_name);
+    check_nz("rva_land_astar", cold.rva_land_astar);
+    check_nz("rva_army_calc_org_regain", cold.rva_army_calc_org_regain);
+    check_nz("rva_org_scope_patch_site", cold.rva_org_scope_patch_site);
+    check_nz("rva_org_scope_skip_dst", cold.rva_org_scope_skip_dst);
+    check_nz("org_dyn_mod_id", cold.org_dyn_mod_id);
+    check_nz("rva_frontline_dbg_fn", cold.rva_frontline_dbg_fn);
+    check_nz("rva_frontline_dbg_start", cold.rva_frontline_dbg_start);
+    check_nz("rva_frontline_dbg_end", cold.rva_frontline_dbg_end);
+    check_nz("rva_frontline_dbg_stub", cold.rva_frontline_dbg_stub);
+    check_nz("rva_refptr_get_mut", cold.rva_refptr_get_mut);
+    check_nz("rva_refptr_get_const", cold.rva_refptr_get_const);
+    check_nz("rva_assert_enabled_flag", cold.rva_assert_enabled_flag);
+    check_nz("rva_update_borders_fn", cold.rva_update_borders_fn);
+    check_nz("rva_bdr_p3_entry", cold.rva_bdr_p3_entry);
+    check_nz("rva_bdr_arg3_entry", cold.rva_bdr_arg3_entry);
+    check_nz("rva_bdr_arg3_skip", cold.rva_bdr_arg3_skip);
+    check_nz("rva_bdr_arg3_loop", cold.rva_bdr_arg3_loop);
+    check_nz("rva_bdr_arg3_next", cold.rva_bdr_arg3_next);
+    check_nz("rva_bdr_hl_scan", cold.rva_bdr_hl_scan);
+    check_nz("rva_bdr_hl_miss", cold.rva_bdr_hl_miss);
+    check_nz("rva_bdr_hl_hit", cold.rva_bdr_hl_hit);
+    check_nz("rva_sup_ctry2_prov", cold.rva_sup_ctry2_prov);
+    check_nz("rva_sup_ctry2_helper", cold.rva_sup_ctry2_helper);
+    check_nz("rva_sup_ctry2_mul", cold.rva_sup_ctry2_mul);
+    check_nz("rva_equip_valid_chain", cold.rva_equip_valid_chain);
+    check_nz("rva_eq_scope_ctor", cold.rva_eq_scope_ctor);
+    check_nz("rva_eq_scope_set_ctry", cold.rva_eq_scope_set_ctry);
+    check_nz("rva_eq_scope_dtor", cold.rva_eq_scope_dtor);
+    check_nz("rva_calc_strength_ratio", cold.rva_calc_strength_ratio);
+    check_nz("rva_openlist_bfs_fn", cold.rva_openlist_bfs_fn);
+    check_nz("rva_openlist_idiv[0]", cold.rva_openlist_idiv[0]);
+    check_nz("rva_openlist_idiv[1]", cold.rva_openlist_idiv[1]);
+    check_nz("rva_openlist_idiv[2]", cold.rva_openlist_idiv[2]);
+    check_nz("rva_openlist_idiv[3]", cold.rva_openlist_idiv[3]);
+    check_nz("rva_openlist_idiv[4]", cold.rva_openlist_idiv[4]);
     check_near("render_2d_tree", cold.near_render_2d_tree);
     check_near("entity_quadtree_upd", cold.near_entity_quadtree_upd);
     check_near("decision_cat_list_upd", cold.near_decision_cat_list_upd);
@@ -1293,6 +1498,64 @@ int main(int argc, char** argv) {
     check_near("meta_trig_tt2", cold.near_meta_trig_tt2);
     check_near("meta_eff_exec", cold.near_meta_eff_exec);
     check_near("meta_eff_tt", cold.near_meta_eff_tt);
+    check_near("sup_lambda6", cold.near_sup_lambda6);
+    check_near("sup_lambda4", cold.near_sup_lambda4);
+    check_near("sup_lambda_rst", cold.near_sup_lambda_rst);
+    check_near("clear_scope_tree", cold.near_clear_scope_tree);
+    check_near("matches_ctry_tag", cold.near_matches_ctry_tag);
+    check_near("ci_rh_lookup", cold.near_ci_rh_lookup);
+    check_near("grad_border_fill", cold.near_grad_border_fill);
+    check_near("sup_dist_fn", cold.near_sup_dist_fn);
+    check_near("sup_node_stable_sort", cold.near_sup_node_stable_sort);
+    check_near("army_member_lambda", cold.near_army_member_lambda);
+    check_near("strat_air_lambda", cold.near_strat_air_lambda);
+    check_near("parfor_trade_p1", cold.near_parfor_trade_p1);
+    check_near("lambda_trade_p1", cold.near_lambda_trade_p1);
+    check_near("find_locator_or_bone", cold.near_find_locator_or_bone);
+    check_near("find_bone_by_name", cold.near_find_bone_by_name);
+    check_near("land_astar", cold.near_land_astar);
+    check_near("army_calc_org_regain", cold.near_army_calc_org_regain);
+    check_near("frontline_dbg_fn", cold.near_frontline_dbg_fn);
+    check_near("refptr_get_mut", cold.near_refptr_get_mut);
+    check_near("refptr_get_const", cold.near_refptr_get_const);
+    check_near("update_borders_fn", cold.near_update_borders_fn);
+    check_near("sup_ctry2_prov", cold.near_sup_ctry2_prov);
+    check_near("equip_valid_chain", cold.near_equip_valid_chain);
+    check_near("calc_strength_ratio", cold.near_calc_strength_ratio);
+    check_near("openlist_bfs_fn", cold.near_openlist_bfs_fn);
+    check_nz("rva_sup_lambda_sort", cold.rva_sup_lambda_sort);
+    check_nz("rva_sup_lambda_ctry_prov", cold.rva_sup_lambda_ctry_prov);
+    check_nz("rva_sup_lambda_deref", cold.rva_sup_lambda_deref);
+    check_nz("rva_sup_lambda_ctry_prov_c2", cold.rva_sup_lambda_ctry_prov_c2);
+    check_nz("rva_sup_lambda_ctry_upd", cold.rva_sup_lambda_ctry_upd);
+    check_nz("rva_sup_lambda_ctry_upd_c", cold.rva_sup_lambda_ctry_upd_c);
+    check_nz("rva_sup_lambda_prov_mod", cold.rva_sup_lambda_prov_mod);
+    check_nz("rva_sup_lambda_pm_c1", cold.rva_sup_lambda_pm_c1);
+    check_nz("rva_sup_lambda_pm_mod", cold.rva_sup_lambda_pm_mod);
+    check_nz("rva_sup_lambda_pm_c2", cold.rva_sup_lambda_pm_c2);
+    check_nz("rva_sup_lambda_pm_c3", cold.rva_sup_lambda_pm_c3);
+    check_nz("sup_lambda_pm_mod_id", cold.sup_lambda_pm_mod_id);
+    check_nz("rva_prod_line_can_produce", cold.rva_prod_line_can_produce);
+    check_nz("rva_crt_memcmp", cold.rva_crt_memcmp);
+    check_nz("rva_sup_route_minvals", cold.rva_sup_route_minvals);
+    check_nz("rva_unit_str_cap", cold.rva_unit_str_cap);
+    check_nz("rva_resolve_handle", cold.rva_resolve_handle);
+    check_nz("rva_airbase_metric_vfunc", cold.rva_airbase_metric_vfunc);
+    check_nz("rva_calc_air_score", cold.rva_calc_air_score);
+    check_nz("rva_collect_mission_wings", cold.rva_collect_mission_wings);
+    check_near("worker_wake", cold.near_worker_wake);
+    check_near("sup_lambda_sort", cold.near_sup_lambda_sort);
+    check_near("sup_lambda_ctry_prov", cold.near_sup_lambda_ctry_prov);
+    check_near("sup_lambda_ctry_upd", cold.near_sup_lambda_ctry_upd);
+    check_near("sup_lambda_prov_mod", cold.near_sup_lambda_prov_mod);
+    check_near("prod_line_can_produce", cold.near_prod_line_can_produce);
+    check_near("weather_mod_add", cold.near_weather_mod_add);
+    check_near("crt_memcmp", cold.near_crt_memcmp);
+    check_near("sup_route_minvals", cold.near_sup_route_minvals);
+    check_near("unit_str_cap", cold.near_unit_str_cap);
+    check_near("airbase_metric_vfunc", cold.near_airbase_metric_vfunc);
+    check_near("calc_air_score", cold.near_calc_air_score);
+    check_near("collect_mission_wings", cold.near_collect_mission_wings);
 
     if (failures > 0) {
         printf("[FAIL] %d core semantic checks failed!\n", failures);
@@ -1768,6 +2031,79 @@ int main(int argc, char** argv) {
         warm.rva_meta_trig_tt2 != cold.rva_meta_trig_tt2 ||
         warm.rva_meta_eff_exec != cold.rva_meta_eff_exec ||
         warm.rva_meta_eff_tt != cold.rva_meta_eff_tt ||
+        warm.rva_sup_lambda6 != cold.rva_sup_lambda6 ||
+        warm.rva_sup_lambda6_callee != cold.rva_sup_lambda6_callee ||
+        warm.rva_sup_lambda4 != cold.rva_sup_lambda4 ||
+        warm.rva_sup_lambda4_callee != cold.rva_sup_lambda4_callee ||
+        warm.rva_sup_lambda_rst != cold.rva_sup_lambda_rst ||
+        warm.rva_sup_lambda_rst_callee != cold.rva_sup_lambda_rst_callee ||
+        warm.rva_clear_scope_tree != cold.rva_clear_scope_tree ||
+        warm.rva_clear_scope_tree_append != cold.rva_clear_scope_tree_append ||
+        warm.rva_matches_ctry_tag != cold.rva_matches_ctry_tag ||
+        warm.rva_mct_scope_ctor != cold.rva_mct_scope_ctor ||
+        warm.rva_mct_scope_dtor != cold.rva_mct_scope_dtor ||
+        warm.rva_mct_eval_dyn_tag != cold.rva_mct_eval_dyn_tag ||
+        warm.rva_mct_resolve_tag != cold.rva_mct_resolve_tag ||
+        warm.rva_mct_tag_idx != cold.rva_mct_tag_idx ||
+        warm.rva_ci_rh_lookup != cold.rva_ci_rh_lookup ||
+        warm.rva_crt_locale_changed != cold.rva_crt_locale_changed ||
+        warm.rva_grad_border_fill != cold.rva_grad_border_fill ||
+        warm.rva_sup_dist_fn != cold.rva_sup_dist_fn ||
+        warm.rva_sup_dist_idiv_loop != cold.rva_sup_dist_idiv_loop ||
+        warm.rva_sup_dist_nonlast != cold.rva_sup_dist_nonlast ||
+        warm.rva_sup_dist_last != cold.rva_sup_dist_last ||
+        warm.rva_sup_node_stable_sort != cold.rva_sup_node_stable_sort ||
+        warm.rva_army_member_lambda != cold.rva_army_member_lambda ||
+        warm.rva_strat_air_lambda != cold.rva_strat_air_lambda ||
+        warm.rva_strat_air_lambda_callee != cold.rva_strat_air_lambda_callee ||
+        warm.rva_parfor_trade_p1 != cold.rva_parfor_trade_p1 ||
+        warm.rva_lambda_trade_p1 != cold.rva_lambda_trade_p1 ||
+        warm.rva_find_locator_or_bone != cold.rva_find_locator_or_bone ||
+        warm.rva_find_bone_by_name != cold.rva_find_bone_by_name ||
+        warm.rva_land_astar != cold.rva_land_astar ||
+        warm.rva_army_calc_org_regain != cold.rva_army_calc_org_regain ||
+        warm.rva_org_scope_patch_site != cold.rva_org_scope_patch_site ||
+        warm.rva_org_scope_skip_dst != cold.rva_org_scope_skip_dst ||
+        warm.org_dyn_mod_id != cold.org_dyn_mod_id ||
+        warm.rva_frontline_dbg_fn != cold.rva_frontline_dbg_fn ||
+        warm.rva_frontline_dbg_start != cold.rva_frontline_dbg_start ||
+        warm.rva_frontline_dbg_end != cold.rva_frontline_dbg_end ||
+        warm.rva_frontline_dbg_stub != cold.rva_frontline_dbg_stub ||
+        warm.rva_refptr_get_mut != cold.rva_refptr_get_mut ||
+        warm.rva_refptr_get_const != cold.rva_refptr_get_const ||
+        warm.rva_assert_enabled_flag != cold.rva_assert_enabled_flag ||
+        warm.rva_update_borders_fn != cold.rva_update_borders_fn ||
+        warm.rva_bdr_p3_entry != cold.rva_bdr_p3_entry ||
+        warm.rva_bdr_arg3_entry != cold.rva_bdr_arg3_entry ||
+        warm.rva_bdr_arg3_skip != cold.rva_bdr_arg3_skip ||
+        warm.rva_bdr_arg3_loop != cold.rva_bdr_arg3_loop ||
+        warm.rva_bdr_arg3_next != cold.rva_bdr_arg3_next ||
+        warm.rva_bdr_hl_scan != cold.rva_bdr_hl_scan ||
+        warm.rva_bdr_hl_miss != cold.rva_bdr_hl_miss ||
+        warm.rva_bdr_hl_hit != cold.rva_bdr_hl_hit ||
+        warm.rva_sup_ctry2_prov != cold.rva_sup_ctry2_prov ||
+        warm.rva_sup_ctry2_helper != cold.rva_sup_ctry2_helper ||
+        warm.rva_sup_ctry2_mul != cold.rva_sup_ctry2_mul ||
+        warm.rva_equip_valid_chain != cold.rva_equip_valid_chain ||
+        warm.rva_eq_scope_ctor != cold.rva_eq_scope_ctor ||
+        warm.rva_eq_scope_set_ctry != cold.rva_eq_scope_set_ctry ||
+        warm.rva_eq_scope_dtor != cold.rva_eq_scope_dtor ||
+        warm.rva_calc_strength_ratio != cold.rva_calc_strength_ratio ||
+        warm.rva_openlist_bfs_fn != cold.rva_openlist_bfs_fn ||
+        warm.rva_openlist_idiv[0] != cold.rva_openlist_idiv[0] ||
+        warm.rva_openlist_idiv[1] != cold.rva_openlist_idiv[1] ||
+        warm.rva_openlist_idiv[2] != cold.rva_openlist_idiv[2] ||
+        warm.rva_openlist_idiv[3] != cold.rva_openlist_idiv[3] ||
+        warm.rva_openlist_idiv[4] != cold.rva_openlist_idiv[4] ||
+        warm.near_army_calc_org_regain != cold.near_army_calc_org_regain ||
+        warm.near_frontline_dbg_fn != cold.near_frontline_dbg_fn ||
+        warm.near_refptr_get_mut != cold.near_refptr_get_mut ||
+        warm.near_refptr_get_const != cold.near_refptr_get_const ||
+        warm.near_update_borders_fn != cold.near_update_borders_fn ||
+        warm.near_sup_ctry2_prov != cold.near_sup_ctry2_prov ||
+        warm.near_equip_valid_chain != cold.near_equip_valid_chain ||
+        warm.near_calc_strength_ratio != cold.near_calc_strength_ratio ||
+        warm.near_openlist_bfs_fn != cold.near_openlist_bfs_fn ||
         warm.near_render_2d_tree != cold.near_render_2d_tree ||
         warm.near_entity_quadtree_upd != cold.near_entity_quadtree_upd ||
         warm.near_decision_cat_list_upd != cold.near_decision_cat_list_upd ||
@@ -1785,12 +2121,61 @@ int main(int argc, char** argv) {
         warm.near_meta_trig_tt2 != cold.near_meta_trig_tt2 ||
         warm.near_meta_eff_exec != cold.near_meta_eff_exec ||
         warm.near_meta_eff_tt != cold.near_meta_eff_tt ||
+        warm.near_sup_lambda6 != cold.near_sup_lambda6 ||
+        warm.near_sup_lambda4 != cold.near_sup_lambda4 ||
+        warm.near_sup_lambda_rst != cold.near_sup_lambda_rst ||
+        warm.near_clear_scope_tree != cold.near_clear_scope_tree ||
+        warm.near_matches_ctry_tag != cold.near_matches_ctry_tag ||
+        warm.near_ci_rh_lookup != cold.near_ci_rh_lookup ||
+        warm.near_grad_border_fill != cold.near_grad_border_fill ||
+        warm.near_sup_dist_fn != cold.near_sup_dist_fn ||
+        warm.near_sup_node_stable_sort != cold.near_sup_node_stable_sort ||
+        warm.near_army_member_lambda != cold.near_army_member_lambda ||
+        warm.near_strat_air_lambda != cold.near_strat_air_lambda ||
+        warm.near_parfor_trade_p1 != cold.near_parfor_trade_p1 ||
+        warm.near_lambda_trade_p1 != cold.near_lambda_trade_p1 ||
+        warm.near_find_locator_or_bone != cold.near_find_locator_or_bone ||
+        warm.near_find_bone_by_name != cold.near_find_bone_by_name ||
+        warm.near_land_astar != cold.near_land_astar ||
         !warm.struct_layout_ok ||
         warm.rva_gauss_a_ptr != cold.rva_gauss_a_ptr ||
         warm.rva_score_day_ptr != cold.rva_score_day_ptr ||
         warm.rva_gamestate_ptr != cold.rva_gamestate_ptr ||
         warm.off_gs_tag_to_idx != cold.off_gs_tag_to_idx ||
-        warm.off_gs_countries != cold.off_gs_countries) {
+        warm.off_gs_countries != cold.off_gs_countries ||
+        warm.rva_sup_lambda_sort != cold.rva_sup_lambda_sort ||
+        warm.rva_sup_lambda_ctry_prov != cold.rva_sup_lambda_ctry_prov ||
+        warm.rva_sup_lambda_deref != cold.rva_sup_lambda_deref ||
+        warm.rva_sup_lambda_ctry_prov_c2 != cold.rva_sup_lambda_ctry_prov_c2 ||
+        warm.rva_sup_lambda_ctry_upd != cold.rva_sup_lambda_ctry_upd ||
+        warm.rva_sup_lambda_ctry_upd_c != cold.rva_sup_lambda_ctry_upd_c ||
+        warm.rva_sup_lambda_prov_mod != cold.rva_sup_lambda_prov_mod ||
+        warm.rva_sup_lambda_pm_c1 != cold.rva_sup_lambda_pm_c1 ||
+        warm.rva_sup_lambda_pm_mod != cold.rva_sup_lambda_pm_mod ||
+        warm.rva_sup_lambda_pm_c2 != cold.rva_sup_lambda_pm_c2 ||
+        warm.rva_sup_lambda_pm_c3 != cold.rva_sup_lambda_pm_c3 ||
+        warm.sup_lambda_pm_mod_id != cold.sup_lambda_pm_mod_id ||
+        warm.rva_prod_line_can_produce != cold.rva_prod_line_can_produce ||
+        warm.rva_crt_memcmp != cold.rva_crt_memcmp ||
+        warm.rva_sup_route_minvals != cold.rva_sup_route_minvals ||
+        warm.rva_unit_str_cap != cold.rva_unit_str_cap ||
+        warm.rva_resolve_handle != cold.rva_resolve_handle ||
+        warm.rva_airbase_metric_vfunc != cold.rva_airbase_metric_vfunc ||
+        warm.rva_calc_air_score != cold.rva_calc_air_score ||
+        warm.rva_collect_mission_wings != cold.rva_collect_mission_wings ||
+        warm.near_worker_wake != cold.near_worker_wake ||
+        warm.near_sup_lambda_sort != cold.near_sup_lambda_sort ||
+        warm.near_sup_lambda_ctry_prov != cold.near_sup_lambda_ctry_prov ||
+        warm.near_sup_lambda_ctry_upd != cold.near_sup_lambda_ctry_upd ||
+        warm.near_sup_lambda_prov_mod != cold.near_sup_lambda_prov_mod ||
+        warm.near_prod_line_can_produce != cold.near_prod_line_can_produce ||
+        warm.near_weather_mod_add != cold.near_weather_mod_add ||
+        warm.near_crt_memcmp != cold.near_crt_memcmp ||
+        warm.near_sup_route_minvals != cold.near_sup_route_minvals ||
+        warm.near_unit_str_cap != cold.near_unit_str_cap ||
+        warm.near_airbase_metric_vfunc != cold.near_airbase_metric_vfunc ||
+        warm.near_calc_air_score != cold.near_calc_air_score ||
+        warm.near_collect_mission_wings != cold.near_collect_mission_wings) {
         printf("[FAIL] Warm cache mismatch! from_disk_cache=%d\n", warm.from_disk_cache ? 1 : 0);
         return 6;
     }
@@ -1928,7 +2313,36 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer completion cleanup failed\n");
             return 9;
         }
-        printf("[PASS] MpTransfer TransferWindowController verified (AIMD 32->33, backpressure 33->16, stall retx cap=2, cleanup=0)\n");
+        const uintptr_t k2 = 0x2000u;
+        ctrl.OnStart(k2, 300, 100.0);
+        const uint32_t burst0 = ctrl.AcquirePacingBudget(k2, 0, 32u, 100.0);
+        const uint32_t burst1 = ctrl.AcquirePacingBudget(k2, static_cast<int32_t>(burst0), 20u, 100.0001);
+        const uint32_t burst2 = ctrl.AcquirePacingBudget(k2, static_cast<int32_t>(burst0), 20u, 100.020);
+        const uint32_t floor_g = ctrl.AcquirePacingBudget(k2, 2, 16u, 100.020);
+        if (burst0 < 8u || burst0 >= 32u || burst1 != 0u || burst2 == 0u || floor_g < 6u) {
+            printf("[FAIL] MpTransfer BBR pacing check failed (b0=%u b1=%u b2=%u fl=%u)\n",
+                   burst0, burst1, burst2, floor_g);
+            return 9;
+        }
+        // Verify 64-slot pipelined RTT ring resists last_dispatch aliasing & 8-phase ProbeBW Drain rotates.
+        ctrl.OnChunkDispatched(k2, 0, 100.000);
+        ctrl.OnChunkDispatched(k2, 1, 100.090); // newer chunk dispatched right before chunk 0 ACK arrives
+        bool done_k2 = false;
+        ctrl.OnAckProgress(k2, 1, 300, 100.100, done_k2, 0); // true RTT of chunk 0 = 100 ms (NOT 10 ms!)
+        const double rtt_k2 = ctrl.GetSlotMinRtt(k2);
+        if (rtt_k2 < 0.080 || rtt_k2 > 0.120) {
+            printf("[FAIL] MpTransfer pipelined RTT ring aliased (got %.4fs, expected ~0.100s)\n", rtt_k2);
+            return 9;
+        }
+        (void)ctrl.AcquirePacingBudget(k2, 10, 8u, 100.110); // 1 min_rtt after 100.000 -> advances ProbeBW cycle to Drain (1)
+        const uint8_t ph = ctrl.GetSlotGainPhase(k2);
+        if (ph != 1u) {
+            printf("[FAIL] MpTransfer ProbeBW Drain rotation expected phase 1, got %u\n", ph);
+            return 9;
+        }
+        ctrl.OnDestroyed(k2);
+        printf("[PASS] MpTransfer TransferWindowController verified (AIMD 32->33, BBR pacing b0=%u/b1=%u/b2=%u/fl=%u rtt=%.3fs ph=%u, backpressure, stall retx, cleanup)\n",
+               burst0, burst1, burst2, floor_g, rtt_k2, ph);
     }
 
     printf("[PASS] Warm RvaDiskCache hit in %.2f ms (100%% bit-identical)\n", warm.solve_ms);
@@ -2002,6 +2416,68 @@ int main(int argc, char** argv) {
            cold.rva_loc_mutator1, cold.near_loc_mutator1,
            cold.rva_loc_mutator2, cold.near_loc_mutator2,
            cold.rva_loc_mutator3, cold.near_loc_mutator3);
+    printf("[INFO] WaveD 0-RVA: l6=0x%08X/%u(c=0x%08X) l4=0x%08X/%u(c=0x%08X) lrst=0x%08X/%u(c=0x%08X) cst=0x%08X/%u(app=0x%08X) mct=0x%08X/%u(ctor=0x%08X dtor=0x%08X dyn=0x%08X res=0x%08X idx=0x%08X)\n",
+           cold.rva_sup_lambda6, cold.near_sup_lambda6, cold.rva_sup_lambda6_callee,
+           cold.rva_sup_lambda4, cold.near_sup_lambda4, cold.rva_sup_lambda4_callee,
+           cold.rva_sup_lambda_rst, cold.near_sup_lambda_rst, cold.rva_sup_lambda_rst_callee,
+           cold.rva_clear_scope_tree, cold.near_clear_scope_tree, cold.rva_clear_scope_tree_append,
+           cold.rva_matches_ctry_tag, cold.near_matches_ctry_tag,
+           cold.rva_mct_scope_ctor, cold.rva_mct_scope_dtor,
+           cold.rva_mct_eval_dyn_tag, cold.rva_mct_resolve_tag, cold.rva_mct_tag_idx);
+    printf("[INFO] WaveD2 0-RVA: ci_rh=0x%08X/%u(loc=0x%08X) grad=0x%08X/%u sup_dist=0x%08X/%u(loop=0x%08X nl=0x%08X last=0x%08X) sup_sort=0x%08X/%u\n",
+           cold.rva_ci_rh_lookup, cold.near_ci_rh_lookup, cold.rva_crt_locale_changed,
+           cold.rva_grad_border_fill, cold.near_grad_border_fill,
+           cold.rva_sup_dist_fn, cold.near_sup_dist_fn,
+           cold.rva_sup_dist_idiv_loop, cold.rva_sup_dist_nonlast, cold.rva_sup_dist_last,
+           cold.rva_sup_node_stable_sort, cold.near_sup_node_stable_sort);
+    printf("[INFO] WaveE1 0-RVA: army_lxd=0x%08X/%u air_lxd=0x%08X/%u(body=0x%08X) trade_p1=0x%08X/%u(lam=0x%08X/%u) att_loc=0x%08X/%u att_bone=0x%08X/%u qt=0x%08X/%u land_astar=0x%08X/%u\n",
+           cold.rva_army_member_lambda, cold.near_army_member_lambda,
+           cold.rva_strat_air_lambda, cold.near_strat_air_lambda, cold.rva_strat_air_lambda_callee,
+           cold.rva_parfor_trade_p1, cold.near_parfor_trade_p1,
+           cold.rva_lambda_trade_p1, cold.near_lambda_trade_p1,
+           cold.rva_find_locator_or_bone, cold.near_find_locator_or_bone,
+           cold.rva_find_bone_by_name, cold.near_find_bone_by_name,
+           cold.rva_entity_quadtree_upd, cold.near_entity_quadtree_upd,
+           cold.rva_land_astar, cold.near_land_astar);
+    printf("[INFO] WaveE2 0-RVA: org=0x%08X/%u(site=0x%08X->0x%08X mod=0x%X) frt=0x%08X/%u(0x%08X..0x%08X stub=0x%08X) refptr=0x%08X/%u+0x%08X/%u(flg=0x%08X) bdr=0x%08X/%u(p3=0x%08X a3=0x%08X hl=0x%08X) ctry2=0x%08X/%u eq=0x%08X/%u str=0x%08X/%u ol=0x%08X/%u\n",
+           cold.rva_army_calc_org_regain, cold.near_army_calc_org_regain,
+           cold.rva_org_scope_patch_site, cold.rva_org_scope_skip_dst, cold.org_dyn_mod_id,
+           cold.rva_frontline_dbg_fn, cold.near_frontline_dbg_fn,
+           cold.rva_frontline_dbg_start, cold.rva_frontline_dbg_end, cold.rva_frontline_dbg_stub,
+           cold.rva_refptr_get_mut, cold.near_refptr_get_mut,
+           cold.rva_refptr_get_const, cold.near_refptr_get_const, cold.rva_assert_enabled_flag,
+           cold.rva_update_borders_fn, cold.near_update_borders_fn,
+           cold.rva_bdr_p3_entry, cold.rva_bdr_arg3_entry, cold.rva_bdr_hl_scan,
+           cold.rva_sup_ctry2_prov, cold.near_sup_ctry2_prov,
+           cold.rva_equip_valid_chain, cold.near_equip_valid_chain,
+           cold.rva_calc_strength_ratio, cold.near_calc_strength_ratio,
+           cold.rva_openlist_bfs_fn, cold.near_openlist_bfs_fn);
+    printf("[INFO] WaveE3 0-RVA: log_fl=0x%08X/%u(vfile=0x%08X) wake_n=0x%08X/%u(slot=0x%08X) prod=0x%08X/%u sfc=0x%08X/%u arena40=0x%08X/%u rvm_tok=(0x%X,0x%X,0x%X)\n",
+           cold.rva_file_logger_flush, cold.near_file_logger_flush, cold.rva_vfile_physfs_vtbl,
+           cold.rva_worker_wake_n, cold.near_worker_wake_n, cold.rva_worker_wake_slot,
+           cold.rva_prod_hourly_update, cold.near_prod_hourly_update,
+           cold.rva_supply_flow_collect, cold.near_supply_flow_collect,
+           cold.rva_arena_alloc40_zero, cold.near_arena_alloc40_zero,
+           cold.rvm_tok_20, cold.rvm_tok_18, cold.rvm_tok_28);
+    printf("[INFO] WaveE4 0-RVA: wake=0x%08X/%u sup_sort=0x%08X/%u sup_cprov=0x%08X/%u(drf=0x%08X c2=0x%08X) sup_cupd=0x%08X/%u(c=0x%08X) sup_pmod=0x%08X/%u(mod=0x%X c1=0x%08X fm=0x%08X c2=0x%08X c3=0x%08X) can_prod=0x%08X/%u\n",
+           cold.rva_worker_wake, cold.near_worker_wake,
+           cold.rva_sup_lambda_sort, cold.near_sup_lambda_sort,
+           cold.rva_sup_lambda_ctry_prov, cold.near_sup_lambda_ctry_prov,
+           cold.rva_sup_lambda_deref, cold.rva_sup_lambda_ctry_prov_c2,
+           cold.rva_sup_lambda_ctry_upd, cold.near_sup_lambda_ctry_upd, cold.rva_sup_lambda_ctry_upd_c,
+           cold.rva_sup_lambda_prov_mod, cold.near_sup_lambda_prov_mod,
+           cold.sup_lambda_pm_mod_id, cold.rva_sup_lambda_pm_c1, cold.rva_sup_lambda_pm_mod,
+           cold.rva_sup_lambda_pm_c2, cold.rva_sup_lambda_pm_c3,
+           cold.rva_prod_line_can_produce, cold.near_prod_line_can_produce);
+    if (!cold.rva_file_logger_flush || cold.near_file_logger_flush < 5u || !cold.rva_vfile_physfs_vtbl ||
+        !cold.rva_worker_wake_n || cold.near_worker_wake_n < 5u || !cold.rva_worker_wake_slot ||
+        !cold.rva_prod_hourly_update || cold.near_prod_hourly_update < 5u ||
+        !cold.rva_supply_flow_collect || cold.near_supply_flow_collect < 5u ||
+        !cold.rva_arena_alloc40_zero || cold.near_arena_alloc40_zero < 5u ||
+        !cold.rvm_tok_20 || !cold.rvm_tok_18 || !cold.rvm_tok_28) {
+        printf("[FAIL] Wave E3 0-RVA resolution incomplete!\n");
+        return 7;
+    }
     printf("[INFO] Body-Contract Auto-Sleep Guard: %u/%u verified (slept=%u)\n",
            cold.body_contracts_checked - cold.body_contracts_slept,
            cold.body_contracts_checked,
@@ -2011,8 +2487,56 @@ int main(int argc, char** argv) {
                cold.body_contract_slept_names);
         return 7;
     }
-    printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 3 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
+    if (!hoi4_sim::VerifyLandAStarBindingOffline(
+            reinterpret_cast<uintptr_t>(img.data()), cold.rva_land_astar, cold.near_land_astar)) {
+        printf("[FAIL] Wave E1-C ValidateAndBindLandAStar failed on mapped hoi4.exe!\n");
+        return 8;
+    }
+    printf("[PASS] Wave E1-C ValidateAndBindLandAStar extracted all 18 helpers/globals from hoi4.exe\n");
+    if (!hoi4_sim::VerifyWaveE3BindingsOffline(
+            reinterpret_cast<uintptr_t>(img.data()),
+            cold.rva_prod_hourly_update, cold.near_prod_hourly_update,
+            cold.rva_supply_flow_collect, cold.near_supply_flow_collect,
+            cold.rva_arena_alloc40_zero, cold.near_arena_alloc40_zero,
+            cold.rva_assert_enabled_flag)) {
+        printf("[FAIL] Wave E3-7/E3-8 ValidateAndBind failed on mapped hoi4.exe!\n");
+        return 8;
+    }
+    printf("[PASS] Wave E3-7/E3-8 ValidateAndBind extracted all ProdHourly/SupplyFlowCollect/Arena40 helpers from hoi4.exe\n");
+    if (!hoi4_sim::VerifyWaveE4BindingsOffline(reinterpret_cast<uintptr_t>(img.data()), cold)) {
+        printf("[FAIL] Wave E4-4/E4-10 ValidateAndBind failed on mapped hoi4.exe!\n");
+        return 8;
+    }
+    printf("[PASS] Wave E4-4/E4-10 ValidateAndBind verified all 4 UpdateSupply lambdas + CanProduce on hoi4.exe\n");
+    printf("[INFO] Wave E5 0-RVA: mod_add=0x%X(near=%u) crt_memcmp=0x%X(near=%u) rmv=0x%X(near=%u) unit_str_cap=0x%X(near=%u,hnd=0x%X) ab_metric=0x%X(near=%u) calc_air_score=0x%X(near=%u) collect_wings=0x%X(near=%u)\n",
+           cold.rva_weather_mod_add, cold.near_weather_mod_add,
+           cold.rva_crt_memcmp, cold.near_crt_memcmp,
+           cold.rva_sup_route_minvals, cold.near_sup_route_minvals,
+           cold.rva_unit_str_cap, cold.near_unit_str_cap, cold.rva_resolve_handle,
+           cold.rva_airbase_metric_vfunc, cold.near_airbase_metric_vfunc,
+           cold.rva_calc_air_score, cold.near_calc_air_score,
+           cold.rva_collect_mission_wings, cold.near_collect_mission_wings);
+    if (!hoi4_sim::VerifyWaveE5BindingsOffline(reinterpret_cast<uintptr_t>(img.data()), cold)) {
+        printf("[FAIL] Wave E5 ValidateAndBind failed on mapped hoi4.exe!\n");
+        return 8;
+    }
+    printf("[PASS] Wave E5 ValidateAndBind verified CrtMemcmp/SupRouteMinVals/UnitStrCap/AirBaseMetric/CalcAirScore/CollectWings on hoi4.exe\n");
+    printf("[INFO] Wave E6 0-RVA: create_bd=0x%X(near=%u) str_assign=0x%X(near=%u) push_child=0x%X(near=%u) copy_scaled=0x%X(near=%u) ch_resize=0x%X\n",
+           cold.rva_mod_create_breakdown, cold.near_mod_create_breakdown,
+           cold.rva_std_str_assign, cold.near_std_str_assign,
+           cold.rva_mod_push_child, cold.near_mod_push_child,
+           cold.rva_mod_copy_scaled, cold.near_mod_copy_scaled,
+           cold.rva_mod_children_resize);
+    if (!cold.rva_mod_create_breakdown || !cold.rva_std_str_assign || !cold.rva_mod_push_child ||
+        !cold.rva_mod_copy_scaled || !cold.rva_mod_children_resize ||
+        cold.near_mod_create_breakdown < 5u || cold.near_std_str_assign < 5u ||
+        cold.near_mod_push_child < 5u || cold.near_mod_copy_scaled < 5u) {
+        printf("[FAIL] Wave E6 0-RVA modifier helper resolution or body contract failed!\n");
+        return 8;
+    }
+    printf("[PASS] Wave E6 0-RVA verified CreateBreakdown/StrAssign/PushChild/CopyScaled/ChildrenResize on hoi4.exe\n");
+    printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 4 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
-           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + 32u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
+           69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + 32u + 3u + 5u + 6u + 7u + 1u + cold.find_obj_by_id8_count + cold.find_hash_str_count);
     return 0;
 }

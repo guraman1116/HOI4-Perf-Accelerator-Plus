@@ -216,6 +216,7 @@ void InitPlugin(HMODULE hMod) {
     st_cfg.shader_lookup_cache    = GetPrivateProfileIntA("loading", "shader_lookup_cache", 1, ini) != 0;
     st_cfg.texture_neg_cache      = GetPrivateProfileIntA("loading", "texture_neg_cache", 1, ini) != 0;
     st_cfg.physfs_adaptive_buffer = GetPrivateProfileIntA("loading", "physfs_adaptive_buffer", 1, ini) != 0;
+    st_cfg.buffered_file_logger   = GetPrivateProfileIntA("loading", "buffered_file_logger", 1, ini) != 0;
     st_cfg.startup_prefetch       = GetPrivateProfileIntA("loading", "startup_prefetch", 1, ini) != 0;
     st_cfg.dll_dir_a              = g_dll_dir;
     st_cfg.dll_dir_w              = wdir;
@@ -238,6 +239,7 @@ void InitPlugin(HMODULE hMod) {
     mp_cfg.max_in_flight_chunks   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_max_in_flight_chunks", 48, ini));
     mp_cfg.init_in_flight_chunks  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_init_in_flight_chunks", 32, ini));
     mp_cfg.immediate_ack_refill   = GetPrivateProfileIntA("mp_transfer", "mp_immediate_ack_refill", 1, ini) != 0;
+    mp_cfg.bbr_pacing             = GetPrivateProfileIntA("mp_transfer", "mp_bbr_pacing", 1, ini) != 0;
     mp_cfg.retransmit_timeout_sec = static_cast<double>(GetPrivateProfileIntA("mp_transfer", "mp_retransmit_timeout_sec", 10, ini));
     mp_cfg.mp_activity_cb         = &hoi4_frame::NotifyMpTransferActive;
     const bool mp_ok = hoi4_mp::InitMpAccel(hoi4_base, mp_cfg);
@@ -249,7 +251,10 @@ void InitPlugin(HMODULE hMod) {
     tp_cfg.worker_spin_hold_us = static_cast<uint32_t>(GetPrivateProfileIntA("threadpool", "worker_spin_hold_us", 0, ini));
     tp_cfg.normal_worker_cap   = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "normal_worker_cap", 0, ini));
     tp_cfg.low_worker_cap      = static_cast<int32_t>(GetPrivateProfileIntA("threadpool", "low_worker_cap", 0, ini));
-    tp_cfg.pin_hybrid_cores    = pin_hybrid;
+    tp_cfg.pin_hybrid_cores      = pin_hybrid;
+    tp_cfg.worker_wake_n_fix     = GetPrivateProfileIntA("threadpool", "worker_wake_n_fix", 1, ini) != 0;
+    tp_cfg.worker_wake_storm_fix = GetPrivateProfileIntA("threadpool", "worker_wake_storm_fix", 1, ini) != 0;
+    tp_cfg.worker_wake_cascade   = GetPrivateProfileIntA("threadpool", "worker_wake_cascade", 1, ini) != 0;
     const bool tp_ok = hoi4_tp::InitThreadPoolAccel(hoi4_base, tp_cfg, g_log_ch);
 
     // FrameGovernor (Steady 60 FPS foreground Speed-5 cap + background 3 FPS + VSync unthrottle)
@@ -306,8 +311,27 @@ void InitPlugin(HMODULE hMod) {
     sim_cfg.wave18_19_all_tiers      = GetPrivateProfileIntA("sim_accel", "wave18_19_all_tiers", 1, ini) != 0;
     sim_cfg.wave20_self_and_workers  = GetPrivateProfileIntA("sim_accel", "wave20_self_and_workers", 1, ini) != 0;
     sim_cfg.wave27_stutter_and_workers = GetPrivateProfileIntA("sim_accel", "wave27_stutter_and_workers", 1, ini) != 0;
+    sim_cfg.rvm_fast_opt               = GetPrivateProfileIntA("sim_accel", "wave_e3_rvm_fast", 1, ini) != 0;
+    sim_cfg.state_path_opt             = GetPrivateProfileIntA("sim_accel", "wave_e3_state_path_opt", 1, ini) != 0;
+    sim_cfg.naval_path_opt             = GetPrivateProfileIntA("sim_accel", "wave_e3_naval_path_opt", 1, ini) != 0;
+    sim_cfg.state_trade_opt            = GetPrivateProfileIntA("sim_accel", "wave_e3_state_trade_opt", 1, ini) != 0;
+    sim_cfg.prod_arena_opt             = GetPrivateProfileIntA("sim_accel", "wave_e3_prod_arena_opt", 1, ini) != 0;
+    sim_cfg.trade_bitmatrix_opt        = GetPrivateProfileIntA("sim_accel", "wave_e4_trade_bitmatrix", 1, ini) != 0;
+    sim_cfg.tree48_empty_fast          = GetPrivateProfileIntA("sim_accel", "wave_e4_tree48_empty_fast", 1, ini) != 0;
+    sim_cfg.supply_lambdas_opt         = GetPrivateProfileIntA("sim_accel", "wave_e4_sup_lambdas", 1, ini) != 0;
+    sim_cfg.score_accum_opt            = GetPrivateProfileIntA("sim_accel", "wave_e4_score_accum_opt", 1, ini) != 0;
+    sim_cfg.naval_memo_bfs_opt         = GetPrivateProfileIntA("sim_accel", "wave_e4_naval_opt", 1, ini) != 0;
+    sim_cfg.map_dist_d2_lut            = GetPrivateProfileIntA("sim_accel", "wave_e4_d2_lut", 1, ini) != 0;
+    sim_cfg.scriptval_micro_opt        = GetPrivateProfileIntA("sim_accel", "wave_e4_scriptval_opt", 1, ini) != 0;
+    sim_cfg.can_produce_opt            = GetPrivateProfileIntA("sim_accel", "wave_e4_can_produce_opt", 1, ini) != 0;
+    sim_cfg.mod_add_batch_opt          = GetPrivateProfileIntA("sim_accel", "wave_e5_mod_add_batch", 1, ini) != 0;
+    sim_cfg.crt_memcmp_sse2            = GetPrivateProfileIntA("sim_accel", "wave_e5_crt_memcmp", 1, ini) != 0;
+    sim_cfg.sim_leaf_inlines           = GetPrivateProfileIntA("sim_accel", "wave_e5_sim_leaves", 1, ini) != 0;
+    sim_cfg.air_hotspot_opt            = GetPrivateProfileIntA("sim_accel", "wave_e5_air_hotspots", 1, ini) != 0;
+    sim_cfg.lpt_static_shadow_steal = GetPrivateProfileIntA("threadpool", "lpt_static_shadow_steal", 1, ini) != 0;
     sim_cfg.mp_activity_cb          = &hoi4_frame::NotifyMpTransferActive;
     sim_cfg.is_ecore_fn             = &hoi4_tp::IsCurrentThreadECoreWorker;
+    sim_cfg.get_pool_split_fn       = &hoi4_tp::GetWorkerPoolSplit;
     const bool sim_ok = hoi4_sim::InitSimAccel(hoi4_base, sim_cfg);
 
     // SIMD zlib-ng v2.2.4 drop-in bridge over HOI4 legacy scalar zlib 1.2.8 (3-6x save/load/MP!)

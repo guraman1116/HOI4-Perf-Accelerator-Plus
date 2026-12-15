@@ -14,10 +14,13 @@
 #include "hoi4_jzmc_accel.h"
 #include "hoi4_unit_ai_accel.h"
 #include "hoi4_render_accel.h"
+#include "hoi4_late_accel.h"
+#include "hoi4_lpt_sched.h"
 #include "hoi4_version.h"
 #include "hook_util.h"
 #include "slab_alloc.h"
 #include "os_tune.h"
+#include "fpu_guard.h"
 #include "async_log.h"
 #include "x64_len_dec.h"
 #include "zlib_ng_bridge.h"
@@ -57,6 +60,7 @@ std::vector<double> g_day_wall_samples;
 std::vector<double> g_day_work_samples;
 
 void __fastcall DetourHourlyTick(void* game_state) {
+    eng::fpu::EnsureDeterministicMxcsr();
     if (!g_drain_started) {
         g_drain_started = true;
         if (g_on_first_tick) {
@@ -77,6 +81,7 @@ void __fastcall DetourHourlyTick(void* game_state) {
     g_orig_hourly_tick(game_state);
     hoi4_tp::SetHourlyTickActive(false);
     hoi4_accel::BumpFlagContainerEpoch();
+    hoi4_sim::NotifyHourlyTickSimCaches();
 
     const double t1 = hoi4_frame::NowMs();
     const double work_ms = (t1 > t0) ? (t1 - t0) : 0.0;
@@ -270,7 +275,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<double>(sv.last_handoff_us) / 1000.0,
             static_cast<double>(sv.last_disk_commit_us) / 1000.0,
             static_cast<unsigned long long>(sv.barrier_flushes));
-    fprintf(fp, "MpTransfer: active=%d hooks=%u max_win=%u | xfers(start=%llu done=%llu) | chunks=%llu ack_refill=%llu retx=%llu bp=%llu steam_pkt=%llu\n",
+    fprintf(fp, "MpTransfer: active=%d hooks=%u max_win=%u | xfers(start=%llu done=%llu) | chunks=%llu ack_refill=%llu retx=%llu bp=%llu pace=%llu steam_pkt=%llu\n",
             mp.active ? 1 : 0,
             mp.hooks_installed,
             mp.configured_max_window,
@@ -280,6 +285,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(mp.ack_immediate_refills),
             static_cast<unsigned long long>(mp.timeout_retransmits),
             static_cast<unsigned long long>(mp.backpressure_pauses),
+            static_cast<unsigned long long>(mp.pacing_defers),
             static_cast<unsigned long long>(mp.steam_packets_sent));
     fprintf(fp, "SimAccel  : mod=%d arr8=%u varmap=%d/%d/%d sift=%d+%d air=%d sparse=%d leaf=%u frustum=%d script=%d trade=%d gauss=%u sup=%u w6=%u w7=%u w9=%u w10=%u w11=%u w12=%u w14=%u w15=%u w16_17=%u erms=%u w18_19=%u stubs=%u w20=%u w22=%u w23=%u w25=%u w26=%u w27=%u late=%u gui_null_rescued=%llu resets=%llu (0-atomic)\n",
             sim.mod_get_hooked ? 1 : 0,
@@ -379,13 +385,79 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(uai.comp_zero_alloc_hits),
             static_cast<unsigned long long>(uai.tf_mod_weather_skips),
             static_cast<unsigned long long>(uai.army_loop_uaf_rescues));
-    fprintf(fp, "RenderFast: hooks=%u | r2d=%llu(leaf_skip=%llu) dec_bkt=%llu loc_h=%llu ovl=%llu\n",
+    fprintf(fp, "RenderFast: hooks=%u | r2d=%llu(leaf_skip=%llu) qt_skip=%llu att_node_hit=%llu dec_bkt=%llu loc_h=%llu ovl=%llu bdr(arg3=%llu hl=%llu)\n",
             sim.render_accel_hooked,
             static_cast<unsigned long long>(rnd.render2d_calls),
             static_cast<unsigned long long>(rnd.render2d_leaf_skips),
+            static_cast<unsigned long long>(rnd.quadtree_empty_skip),
+            static_cast<unsigned long long>(rnd.att_node_hit),
             static_cast<unsigned long long>(rnd.dec_cat_bucket_hits),
             static_cast<unsigned long long>(rnd.loc_hash_hits),
-            static_cast<unsigned long long>(rnd.overlay_gather_hits));
+            static_cast<unsigned long long>(rnd.overlay_gather_hits),
+            static_cast<unsigned long long>(rnd.bdr_arg3_skip),
+            static_cast<unsigned long long>(rnd.bdr_hl_fast));
+    const auto lat = hoi4_sim::GetLateAccelStats();
+    const auto lpt = hoi4_sim::GetLptSchedStats();
+    fprintf(fp, "WaveD/E1  : hooks=%u | sup(l6=%llu l4=%llu lrst=%llu) scope_noop=%llu mct_static=%llu | lxd_army=%llu lxd_air=%llu trade_lpt=%llu land_astar_fast=%llu\n",
+            lat.hooks_installed,
+            static_cast<unsigned long long>(lat.sup_l6_batches),
+            static_cast<unsigned long long>(lat.sup_l4_batches),
+            static_cast<unsigned long long>(lat.sup_lrst_batches),
+            static_cast<unsigned long long>(lat.scope_tree_noop),
+            static_cast<unsigned long long>(lat.mct_static_fast),
+            static_cast<unsigned long long>(lat.lxd_army_batches),
+            static_cast<unsigned long long>(lat.lxd_air_batches),
+            static_cast<unsigned long long>(lpt.trade_lpt_dispatches),
+            static_cast<unsigned long long>(lat.land_astar_fast));
+    fprintf(fp, "WaveE2    : org_scope_skip=%llu frt_dbg_skip=%llu refptr=%u/2 openlist=%u/5 sup_ctry2=%llu eq_chain=%llu str_ratio=%llu\n",
+            static_cast<unsigned long long>(lat.org_scope_skip),
+            static_cast<unsigned long long>(lat.frt_dbg_skip),
+            lat.refptr_patched,
+            lat.openlist_patched,
+            static_cast<unsigned long long>(lat.sup_ctry2_fast),
+            static_cast<unsigned long long>(lat.eq_chain_fast),
+            static_cast<unsigned long long>(lat.str_ratio_fast));
+    fprintf(fp, "WaveE3    : rvm_fast=%llu log_skip=%llu(buf=%llu) sp_comp=%llu sp_tgt=%llu sp_memo=%llu wake_fix=%llu np_pre=%llu sts_fast=%llu prod_memo=%llu(vtc=%llu) sfc=%llu arena_z=%llu\n",
+            static_cast<unsigned long long>(jzm.rvm_fast_hits),
+            static_cast<unsigned long long>(st.log_flush_skipped),
+            static_cast<unsigned long long>(st.log_buf_applied),
+            static_cast<unsigned long long>(sim.e3_sp_comp_rejects),
+            static_cast<unsigned long long>(sim.e3_sp_tgt_rejects),
+            static_cast<unsigned long long>(sim.e3_sp_memo_hits),
+            static_cast<unsigned long long>(tp.worker_wake_n_fixed),
+            static_cast<unsigned long long>(sim.e3_np_pre_rejects),
+            static_cast<unsigned long long>(sim.e3_sts_fast_hits),
+            static_cast<unsigned long long>(lat.prod_memo_hits),
+            static_cast<unsigned long long>(lat.prod_vtc_hits),
+            static_cast<unsigned long long>(lat.supply_flow_fast),
+            static_cast<unsigned long long>(lat.arena_zero_fast));
+    fprintf(fp, "WaveE4    : trade_bm=%llu(n=%u) t48_empty=%llu wake0=%llu(casc=%llu) sup_lam=%llu score_fast=%llu sp_neg=%llu nav_memo=%llu nav_reg=%llu d2_lut=%llu can_prod=%llu\n",
+            static_cast<unsigned long long>(jzm.trade_bm_hits),
+            jzm.trade_bm_last_n,
+            static_cast<unsigned long long>(sim.e4_t48_empty_hits),
+            static_cast<unsigned long long>(tp.worker_wake0_fixed),
+            static_cast<unsigned long long>(tp.worker_cascade_wakes),
+            static_cast<unsigned long long>(lat.e4_sup_lambda_batches),
+            static_cast<unsigned long long>(sim.e4_score_fast_hits),
+            static_cast<unsigned long long>(spw.sparse_retain_neg_hits),
+            static_cast<unsigned long long>(sim.e4_nav_memo_hits),
+            static_cast<unsigned long long>(sim.e4_nav_reg_rejects),
+            static_cast<unsigned long long>(sim.e4_d2_lut_hits),
+            static_cast<unsigned long long>(lat.e4_can_produce_fast));
+    fprintf(fp, "WaveE5    : hooks=%u | mod_add=%d(batch=%llu keys=%llu sgl=%llu copy_sc=%d:%llu) memcmp=%d | rmv=%llu str_cap=%llu ab_met=%llu air_sc=%llu col_w=%llu\n",
+            lat.e5_hooks_installed + (jzm.e5_mod_add_hooked ? 1u : 0u) + (jzm.e6_mod_copy_scaled_hooked ? 1u : 0u),
+            jzm.e5_mod_add_hooked ? 1 : 0,
+            static_cast<unsigned long long>(jzm.e5_mod_add_batch_hits),
+            static_cast<unsigned long long>(jzm.e5_mod_add_keys_merged),
+            static_cast<unsigned long long>(jzm.e5_mod_add_single_fast),
+            jzm.e6_mod_copy_scaled_hooked ? 1 : 0,
+            static_cast<unsigned long long>(jzm.e6_mod_copy_scaled_fast),
+            lat.e5_crt_memcmp_hooked ? 1 : 0,
+            static_cast<unsigned long long>(lat.e5_route_minvals_fast),
+            static_cast<unsigned long long>(lat.e5_unit_str_cap_fast),
+            static_cast<unsigned long long>(lat.e5_airbase_metric_fast),
+            static_cast<unsigned long long>(lat.e5_calc_air_score_fast),
+            static_cast<unsigned long long>(lat.e5_collect_wings_fast));
     fprintf(fp, "zlib-ng   : hooks=%u (def=%d inf=%d crc32=%d adler32=%d) | def_inits=%llu inf_inits=%llu\n",
             zng.hooks_installed,
             zng.deflate_active ? 1 : 0,

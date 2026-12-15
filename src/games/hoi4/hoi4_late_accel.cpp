@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <intrin.h>
+#include <emmintrin.h>
 
 #include "hoi4_late_accel.h"
 #include "hoi4_kswi_jit.h"
@@ -14,10 +15,13 @@
 #include "gui_null_shield.h"
 #include "rwlock_cached_ptr.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace hoi4_sim {
 namespace {
@@ -38,6 +42,73 @@ using FnRailwayAStar     = uint8_t(__fastcall*)(
     int32_t max_prov_id, int32_t max_depth, void* ctx,
     FnRailEdgePred edge_pred, FnRailEdgeCost edge_cost, FnRailOnSuccess on_success);
 
+// Wave D live-XRay hotspot signatures
+using FnSupParLambda       = void(__fastcall*)(void* task_wrap);
+using FnSupLambda6Callee   = uint8_t(__fastcall*)(uint8_t* node);
+using FnSupLambda4Callee   = void(__fastcall*)(uint8_t* data_elem, const uint8_t* sup_obj, uint8_t* node);
+using FnSupLambdaRstCallee = void(__fastcall*)(uint8_t* data_elem);
+using FnClearScopeTree     = void(__fastcall*)(uint8_t* self, uint8_t hard_delete);
+using FnClearScopeAppend   = void(__fastcall*)(uint8_t* pool_arr, int32_t insert_pos, uint8_t* const* src, int32_t count);
+using FnMatchesCtryTag     = uint8_t*(__fastcall*)(uint8_t* self, const uint32_t* query);
+using FnMctScopeCtor       = void*(__fastcall*)(void* scope_buf);
+using FnMctScopeDtor       = void(__fastcall*)(void* scope_buf);
+using FnMctEvalDynTag      = void*(__fastcall*)(uint8_t* dyn_obj, void* out_tag, void* scope, uint8_t flag);
+using FnMctResolveTag      = void*(__fastcall*)(uint8_t* tag_obj, void* out_tag, void* scope, uint8_t flag);
+using FnMctTagIdx          = uint32_t(__fastcall*)(const uint32_t* tag_ptr);
+
+// Wave D2 live-XRay hotspot signatures
+using FnCaseInsensRHLookup = uint8_t**(__fastcall*)(const uint8_t* table, uint8_t** out_iter, const uint8_t* key_view);
+using FnGradBorderFill     = void(__fastcall*)(const uint8_t* self, const int32_t* range);
+using FnGradGetProvVCall   = const uint8_t*(__fastcall*)(void* map_sub, int32_t prov_id);
+using FnSupNodeStableSort  = void(__fastcall*)(const uint8_t* const* const* ctx_ptr, const int32_t* range);
+
+// Wave E1 signatures
+using FnVoidThis           = void(__fastcall*)(uint8_t* obj);
+using FnStratAirRangeBody  = void(__fastcall*)(void* cap_ptr, const int32_t* range);
+using FnLandAStar          = uint8_t(__fastcall*)(void* pathfinder, void* out_path, const uint8_t* query);
+using FnLandPrecheck       = uint8_t(__fastcall*)(void* pathfinder, const uint8_t* query);
+using FnLandBuildMode5     = void(__fastcall*)(const uint32_t* tag_pair, const uint8_t* goal_prov, void* out_arr);
+using FnLandProvGetCtrl    = uint32_t*(__fastcall*)(const uint8_t* prov, uint32_t* out_tag);
+using FnLandTagIsSame      = uint8_t(__fastcall*)(const uint32_t* tag_ptr, int32_t other_raw);
+using FnLandCanPassEdge    = uint8_t(__fastcall*)(void* pathfinder, const uint8_t* cur_prov, const uint8_t* next_prov,
+                                                  const uint8_t* edge, const uint8_t* query);
+using FnLandCanPassCase2   = uint8_t(__fastcall*)(void* pathfinder, const uint8_t* next_prov, const uint8_t* query);
+using FnLandCalcCase3      = int64_t*(__fastcall*)(void* pathfinder, int64_t* out_val, const uint32_t* tag_ptr, const uint8_t* next_prov);
+using FnLandGetCtryRaw     = uint8_t*(__fastcall*)(const uint32_t* raw_tag_ptr);
+using FnLandGetTagIdx      = uint32_t(__fastcall*)(const uint32_t* raw_tag_ptr);
+using FnLandIsAtWar        = uint8_t(__fastcall*)(const uint8_t* country, const uint32_t* tag_pair);
+using FnLandProvCase3      = uint8_t(__fastcall*)(const uint8_t* next_prov, int32_t flag);
+using FnLandStratSpeed     = int64_t*(__fastcall*)(int64_t* out_spd, const uint8_t* cur_prov, const uint8_t* next_prov, int32_t flag);
+using FnLandRelCanUse      = uint8_t(__fastcall*)(const uint8_t* rel);
+using FnLandReconstruct    = void(__fastcall*)(const void* goal_node, const void* nodes_base, void* out_path);
+
+// Wave E2 signatures
+using FnSupCtry2Prov       = void(__fastcall*)(uint8_t* self);
+using FnSupCtry2Helper     = void(__fastcall*)(void* ctx, uint8_t* slot);
+using FnEquipValidChain    = uint8_t(__fastcall*)(const uint8_t* equip, void* country);
+using FnEqScopeCtor        = void*(__fastcall*)(void* scope);
+using FnEqScopeSetCtry     = void(__fastcall*)(void* scope, void* country, uint8_t flag);
+using FnEqScopeDtor        = void(__fastcall*)(void* scope);
+using FnCalcStrengthRatio  = int64_t*(__fastcall*)(const uint8_t* obj, int64_t* out);
+
+// Wave E3-7 & E3-8 signatures
+using FnProdHourlyUpdate   = void(__fastcall*)(uint8_t* prod);
+using FnProdEqValid        = uint8_t(__fastcall*)(const void* eq, const void* ctry_tag);
+using FnProdRemoveLines    = void(__fastcall*)(uint8_t* prod, const void* span, uint8_t flag);
+using FnProdVoid           = void(__fastcall*)(uint8_t* prod);
+using FnProdFlag           = void(__fastcall*)(uint8_t* prod, uint8_t flag);
+using FnRTDynamicCast      = void*(__fastcall*)(void* ptr, int32_t vfdelta, void* src_td, void* dst_td, int32_t is_ref);
+using FnProdGetTag         = void*(__fastcall*)(void* rsi_obj);
+using FnProdCanBuild       = uint8_t(__fastcall*)(void* ctry, void* tag, void* r8_obj);
+using FnProdRemoveBld      = void(__fastcall*)(uint8_t* prod, void* bld_line);
+using FnProdGetCtry        = uint8_t*(__fastcall*)(void* tag);
+using FnProdMakeKey        = void*(__fastcall*)(void* rsi_obj, void* out_buf);
+using FnProdAddBld         = void(__fastcall*)(void* prod2, uint8_t a2, void* r8_key, int32_t r9d, uint8_t a5, uint8_t a6);
+using FnSupplyFlowCollect  = int64_t*(__fastcall*)(int64_t* out_sum, void* unused_rdx, void* country, uint8_t* out_arr);
+using FnSfcGetLists        = uint8_t*(__fastcall*)(void* country);
+using FnSfcTagIdx          = int32_t(__fastcall*)(const void* tag_ptr);
+using FnArenaAlloc40Zero   = void*(__fastcall*)(uint8_t** arena_slot, void** out_span, int32_t count);
+
 LateAccelContext        g_ctx{};
 const uint8_t* const*   g_country_tag_mgr_slot  = nullptr;
 
@@ -52,8 +123,180 @@ FnCGuiPostCleanup       g_fn_cgui_post_cleanup  = nullptr;
 FnRWLockOp              g_fn_rwlock_wlock       = nullptr;
 FnRWLockOp              g_fn_rwlock_wunlock     = nullptr;
 FnOrderUpdateCache      g_fn_order_update_cache = nullptr;
-FnTechSharingV16        g_orig_tshare_v16       = nullptr;
-FnRailwayAStar          g_orig_railway_astar    = nullptr;
+FnTechSharingV16        g_orig_tshare_v16            = nullptr;
+FnRailwayAStar          g_orig_railway_astar         = nullptr;
+
+FnSupParLambda          g_orig_sup_lambda6           = nullptr;
+FnSupLambda6Callee      g_fn_sup_lambda6_callee      = nullptr;
+bool                    g_sup_l6_inline_ok           = false;
+FnSupParLambda          g_orig_sup_lambda4           = nullptr;
+FnSupLambda4Callee      g_fn_sup_lambda4_callee      = nullptr;
+FnSupParLambda          g_orig_sup_lambda_rst        = nullptr;
+FnSupLambdaRstCallee    g_fn_sup_lambda_rst_callee   = nullptr;
+FnClearScopeTree        g_orig_clear_scope_tree      = nullptr;
+FnClearScopeAppend      g_fn_clear_scope_tree_append = nullptr;
+FnMatchesCtryTag        g_orig_matches_ctry_tag      = nullptr;
+FnMctScopeCtor          g_fn_mct_scope_ctor          = nullptr;
+FnMctScopeDtor          g_fn_mct_scope_dtor          = nullptr;
+FnMctEvalDynTag         g_fn_mct_eval_dyn_tag        = nullptr;
+FnMctResolveTag         g_fn_mct_resolve_tag         = nullptr;
+FnMctTagIdx             g_fn_mct_tag_idx             = nullptr;
+
+FnCaseInsensRHLookup    g_orig_ci_rh_lookup          = nullptr;
+const int32_t*          g_crt_locale_changed_slot    = nullptr;
+FnGradBorderFill        g_orig_grad_border_fill      = nullptr;
+FnSupNodeStableSort     g_orig_sup_node_stable_sort  = nullptr;
+
+// Wave E1 hooks & helpers
+FnSupParLambda          g_orig_army_member_lambda    = nullptr;
+FnSupParLambda          g_orig_strat_air_lambda      = nullptr;
+FnStratAirRangeBody     g_fn_strat_air_callee        = nullptr;
+
+FnLandAStar             g_orig_land_astar            = nullptr;
+FnLandPrecheck          g_fn_land_precheck           = nullptr;
+FnLandBuildMode5        g_fn_land_build_mode5        = nullptr;
+FnLandProvGetCtrl       g_fn_land_prov_get_ctrl      = nullptr;
+FnLandTagIsSame         g_fn_land_tag_is_same        = nullptr;
+FnLandCanPassEdge       g_fn_land_can_pass0          = nullptr;
+FnLandCanPassEdge       g_fn_land_can_pass1          = nullptr;
+FnLandCanPassCase2      g_fn_land_can_pass2_extra    = nullptr;
+FnLandCalcCase3         g_fn_land_calc_case3         = nullptr;
+FnLandGetCtryRaw        g_fn_land_get_ctry_raw       = nullptr;
+FnLandGetTagIdx         g_fn_land_get_tag_idx        = nullptr;
+FnLandIsAtWar           g_fn_land_is_at_war          = nullptr;
+FnLandProvCase3         g_fn_land_prov_case3         = nullptr;
+FnLandStratSpeed        g_fn_land_strat_speed        = nullptr;
+FnLandRelCanUse         g_fn_land_rel_can_use        = nullptr;
+FnLandReconstruct       g_fn_land_reconstruct        = nullptr;
+void*                   g_land_default_alloc         = nullptr;
+const int64_t*          g_land_strat_speed_mul       = nullptr;
+const int32_t*          g_land_mode5_war_mul         = nullptr;
+
+// Wave E2 hooks & helpers
+FnSupCtry2Prov          g_orig_sup_ctry2_prov        = nullptr;
+FnSupCtry2Helper        g_fn_sup_ctry2_helper        = nullptr;
+const int64_t*          g_sup_ctry2_mul_slot         = nullptr;
+FnEquipValidChain       g_orig_equip_valid_chain     = nullptr;
+FnEqScopeCtor           g_fn_eq_scope_ctor           = nullptr;
+FnEqScopeSetCtry        g_fn_eq_scope_set_ctry       = nullptr;
+FnEqScopeDtor           g_fn_eq_scope_dtor           = nullptr;
+FnCalcStrengthRatio     g_orig_calc_strength_ratio   = nullptr;
+
+uint32_t                g_e2_refptr_patched          = 0u;
+uint32_t                g_e2_openlist_patched        = 0u;
+struct alignas(64) E2SkipShard {
+    uint64_t count;
+    uint64_t pad[7];
+};
+static_assert(sizeof(E2SkipShard) == 64u, "E2SkipShard must be 64B");
+E2SkipShard             g_e2_org_skip_shards[16]{};
+alignas(64) uint64_t    g_e2_frt_dbg_skip            = 0u;
+alignas(64) std::atomic<uint64_t> g_e2_sup_ctry2_fast{0u};
+alignas(64) std::atomic<uint64_t> g_e2_eq_chain_fast{0u};
+alignas(64) std::atomic<uint64_t> g_e2_str_ratio_fast{0u};
+
+// Wave E3-7 & E3-8 hooks & helpers
+FnProdHourlyUpdate      g_orig_prod_hourly_update    = nullptr;
+const int64_t*          g_prod_scale_global          = nullptr;
+FnProdEqValid           g_fn_prod_eq_valid           = nullptr;
+FnProdRemoveLines       g_fn_prod_remove_lines       = nullptr;
+FnProdVoid              g_fn_prod_ee2d10             = nullptr;
+FnProdVoid              g_fn_prod_ee7e60             = nullptr;
+FnProdFlag              g_fn_prod_ee3510             = nullptr;
+FnRTDynamicCast         g_fn_prod_rtdyncast          = nullptr;
+void*                   g_prod_td_src                = nullptr;
+void*                   g_prod_td_dst                = nullptr;
+FnProdGetTag            g_fn_prod_get_tag            = nullptr;
+FnProdCanBuild          g_fn_prod_can_build          = nullptr;
+FnProdRemoveBld         g_fn_prod_remove_bld         = nullptr;
+FnProdGetCtry           g_fn_prod_get_ctry           = nullptr;
+FnProdMakeKey           g_fn_prod_make_key           = nullptr;
+FnProdAddBld            g_fn_prod_add_bld            = nullptr;
+
+FnSupplyFlowCollect     g_orig_supply_flow_collect   = nullptr;
+FnSfcGetLists           g_fn_sfc_get_lists           = nullptr;
+FnSfcTagIdx             g_fn_sfc_tag_idx             = nullptr;
+const int64_t*          g_sfc_mul_slot               = nullptr;
+const float*            g_sfc_grow_factor            = nullptr;
+
+FnArenaAlloc40Zero      g_orig_arena_alloc40_zero    = nullptr;
+const uint8_t*          g_arena_assert_enabled       = nullptr;
+
+template <typename T>
+struct alignas(64) PaddedAtomicLate {
+    std::atomic<T> val;
+    constexpr explicit PaddedAtomicLate(T init = T{}) noexcept : val(init) {}
+    T load(std::memory_order mo = std::memory_order_seq_cst) const noexcept { return val.load(mo); }
+    T fetch_add(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_add(x, mo); }
+};
+static_assert(sizeof(PaddedAtomicLate<uint64_t>) == 64u, "PaddedAtomicLate must be 64B");
+
+PaddedAtomicLate<uint64_t> g_e3_prod_memo_hits{0u};
+PaddedAtomicLate<uint64_t> g_e3_prod_vtc_hits{0u};
+PaddedAtomicLate<uint64_t> g_e3_supply_flow_fast{0u};
+PaddedAtomicLate<uint64_t> g_e3_arena_zero_fast{0u};
+
+__forceinline void IncE3SupplyFlowFast() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_e3_supply_flow_fast.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_e3_supply_flow_fast.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncE3ArenaZeroFast() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_e3_arena_zero_fast.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_e3_arena_zero_fast.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+// Wave E4-4 & E4-10 hooks & helpers
+using FnSupLambdaDeref       = uint8_t*(__fastcall*)(uint8_t* const* slot);
+using FnSupLambdaCtry1       = void(__fastcall*)(uint8_t* obj);
+using FnSupLambdaCtryUpd     = void(__fastcall*)(uint8_t* sub, uint8_t* elem);
+using FnSupLambdaPmC1        = uint8_t*(__fastcall*)(void* mgr, int64_t prov_id);
+using FnSupLambdaPmMod       = int64_t*(__fastcall*)(const void* mod, int64_t* out, uint32_t mod_id);
+using FnSupLambdaPmC2        = int64_t*(__fastcall*)(const void* state, int64_t* out, const void* arg3,
+                                                     uint32_t mod_id, uint64_t a5, uint32_t a6, uint64_t a7);
+using FnSupLambdaPmC3        = uint8_t*(__fastcall*)(void* mgr, int32_t reg_id);
+using FnProdLineCanProduce   = uint8_t(__fastcall*)(const uint8_t* prod_line, void* tag);
+
+FnSupParLambda        g_orig_sup_lambda_sort       = nullptr;
+FnSupNodeStableSort   g_fn_e4_sup_sort_callee      = nullptr;
+FnSupParLambda        g_orig_sup_lambda_ctry_prov  = nullptr;
+FnSupLambdaDeref      g_fn_e4_sup_deref            = nullptr;
+FnSupLambdaCtry1      g_fn_e4_sup_d10_c1           = nullptr;
+FnSupLambdaCtry1      g_fn_e4_sup_d10_c2           = nullptr;
+FnSupParLambda        g_orig_sup_lambda_ctry_upd   = nullptr;
+FnSupLambdaCtryUpd    g_fn_e4_sup_2c0_c            = nullptr;
+FnSupParLambda        g_orig_sup_lambda_prov_mod   = nullptr;
+FnSupLambdaPmC1       g_fn_e4_sup_pm_c1            = nullptr;
+FnSupLambdaPmMod      g_fn_e4_sup_pm_mod           = nullptr;
+FnSupLambdaPmC2       g_fn_e4_sup_pm_c2            = nullptr;
+FnSupLambdaPmC3       g_fn_e4_sup_pm_c3            = nullptr;
+uint32_t              g_e4_sup_pm_mod_id           = 0x236u;
+const uint8_t*        g_e4_assert_enabled_slot     = nullptr;
+
+FnProdLineCanProduce  g_orig_prod_line_can_produce = nullptr;
+FnEquipValidChain     g_fn_e4_equip_valid_chain    = nullptr;
+
+alignas(64) std::atomic<uint64_t> g_e4_sup_lambda_batches{0u};
+alignas(64) std::atomic<uint64_t> g_e4_can_produce_fast{0u};
+uint32_t                          g_e5_hooks_installed = 0u;
+bool                              g_e5_crt_memcmp_hooked = false;
+alignas(64) std::atomic<uint64_t> g_e5_route_minvals_fast{0u};
+alignas(64) std::atomic<uint64_t> g_e5_unit_str_cap_fast{0u};
+alignas(64) std::atomic<uint64_t> g_e5_airbase_metric_fast{0u};
+alignas(64) std::atomic<uint64_t> g_e5_calc_air_score_fast{0u};
+alignas(64) std::atomic<uint64_t> g_e5_collect_wings_fast{0u};
 
 struct TechSharingOffsets {
     uint32_t members_ptr = 0u;
@@ -75,7 +318,17 @@ uint32_t                g_off_equip_arch        = 0x538u;
 int32_t                 g_accum_stat_count      = 0x4E;
 uint32_t                g_hooks_installed       = 0u;
 uint32_t                g_erms_patches          = 0u;
-std::atomic<uint64_t>   g_cgui_null_rescued{0u};
+uint32_t                g_wx_micro_stubs        = 0u;
+
+alignas(64) std::atomic<uint64_t> g_cgui_null_rescued{0u};
+alignas(64) std::atomic<uint64_t> g_sup_l6_batches{0u};
+alignas(64) std::atomic<uint64_t> g_sup_l4_batches{0u};
+alignas(64) std::atomic<uint64_t> g_sup_lrst_batches{0u};
+alignas(64) std::atomic<uint64_t> g_scope_tree_noop{0u};
+alignas(64) std::atomic<uint64_t> g_mct_static_fast{0u};
+alignas(64) std::atomic<uint64_t> g_lxd_army_batches{0u};
+alignas(64) std::atomic<uint64_t> g_lxd_air_batches{0u};
+alignas(64) std::atomic<uint64_t> g_land_astar_fast{0u};
 
 struct RobinHoodVarMap {
     uint64_t pad0;
@@ -871,6 +1124,2465 @@ uint8_t __fastcall DetourRailwayAStar(
     return 0u;
 }
 
+// ============================================================================
+// Wave D Live-XRay Hotspots (270s HOI4 profile-driven, 100% bit-exact, 0-RVA)
+// ============================================================================
+
+// D2a: UpdateSupply lambda_6 (0x0F52610, 4.66s total / 4.40s = 94.4% pure lock-xadd self!)
+// Coarsens atomic fetch_add batch size (exact disjoint partition of [0, total)), removes
+// debug-assert wrapper 0x0F45850, and inlines the 5ns hot path of 0x12B4760.
+void __fastcall DetourSupplyLambda6(void* task_wrap) {
+    auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step = (stride > 0) ? stride : 1;
+    if (total >= 256) {
+        int32_t want = total >> 6;
+        if (want > 64) want = 64;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    const int32_t* const idx_arr = *reinterpret_cast<const int32_t* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x28));
+    const uint8_t* const sup_obj = *reinterpret_cast<const uint8_t* const*>(ctx + 0x30);
+    uint8_t* const* const nodes  = *reinterpret_cast<uint8_t* const* const*>(sup_obj + 0x108);
+    uint8_t* const out_flags     = *reinterpret_cast<uint8_t* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x38));
+    const bool inline_ok         = g_sup_l6_inline_ok;
+    uint64_t batches = 0u;
+
+    do {
+        ++batches;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
+        for (int32_t i = idx; i < end; ++i) {
+            if (i + 4 < end) {
+                const int32_t pf_id = idx_arr[i + 4];
+                _mm_prefetch(reinterpret_cast<const char*>(nodes[pf_id]), _MM_HINT_T0);
+            }
+            const int32_t prov_id = idx_arr[i];
+            uint8_t* const node = nodes[prov_id];
+            uint8_t flag_val = 0u;
+            if (inline_ok && node) {
+                const uint8_t* const prov = *reinterpret_cast<const uint8_t* const*>(node + 0x78u);
+                if (*reinterpret_cast<const int32_t*>(prov + 0x484u) > 0) {
+                    flag_val = 0u; // callee returns 1 -> 1 ^ 1 == 0
+                } else if (*reinterpret_cast<const int32_t*>(node + 0xB8u) <= 0) {
+                    flag_val = 1u; // callee returns 0 -> 0 ^ 1 == 1
+                } else {
+                    flag_val = static_cast<uint8_t>(g_fn_sup_lambda6_callee(node) ^ 1u);
+                }
+            } else {
+                flag_val = static_cast<uint8_t>(g_fn_sup_lambda6_callee(node) ^ 1u);
+            }
+            out_flags[prov_id] = flag_val;
+        }
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_sup_l6_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+// D2b: UpdateSupply lambda_4 (0x0F52570, 3.82s total / 1.43s lock-xadd self)
+void __fastcall DetourSupplyLambda4(void* task_wrap) {
+    auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step = (stride > 0) ? stride : 1;
+    if (total >= 256) {
+        int32_t want = total >> 7;
+        if (want > 16) want = 16;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    const int32_t* const idx_arr = *reinterpret_cast<const int32_t* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x28));
+    const uint8_t* const sup_obj = *reinterpret_cast<const uint8_t* const*>(ctx + 0x30);
+    uint8_t* const* const nodes  = *reinterpret_cast<uint8_t* const* const*>(sup_obj + 0x108);
+    uint8_t* const data_arr      = *reinterpret_cast<uint8_t* const*>(sup_obj + 0x120);
+    uint64_t batches = 0u;
+
+    do {
+        ++batches;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
+        for (int32_t i = idx; i < end; ++i) {
+            if (i + 1 < end) {
+                const int64_t pf_id = idx_arr[i + 1];
+                _mm_prefetch(reinterpret_cast<const char*>(data_arr + static_cast<size_t>(pf_id) * 0x320u), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(nodes[pf_id]), _MM_HINT_T0);
+            }
+            const int64_t prov_id = idx_arr[i];
+            g_fn_sup_lambda4_callee(data_arr + static_cast<size_t>(prov_id) * 0x320u, sup_obj, nodes[prov_id]);
+        }
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_sup_l4_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+// D2c: UpdateSupply lambda_AD0 (0x0F52AD0, 17.93s total / Critical-Path Blame #6)
+void __fastcall DetourSupplyLambdaResetNodes(void* task_wrap) {
+    auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step = (stride > 0) ? stride : 1;
+    if (total >= 256) {
+        int32_t want = total >> 7;
+        if (want > 16) want = 16;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    uint8_t* const data_arr = *reinterpret_cast<uint8_t* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x28));
+    uint64_t batches = 0u;
+
+    do {
+        ++batches;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
+        for (int32_t i = idx; i < end; ++i) {
+            if (i + 1 < end) {
+                _mm_prefetch(reinterpret_cast<const char*>(data_arr + static_cast<size_t>(i + 1) * 0x320u), _MM_HINT_T0);
+            }
+            g_fn_sup_lambda_rst_callee(data_arr + static_cast<size_t>(i) * 0x320u);
+        }
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_sup_lrst_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+// D3: ClearScopeTreeNode (0x0655000, 2.53s total / 2.37s pure self)
+// Eliminates leaf ArrayAppend(..., 0) + memcpy(..., 0) calls and leaf recursive dispatches.
+void __fastcall DetourClearScopeTreeNode(uint8_t* self, uint8_t hard_delete) {
+    if (hard_delete != 0u) {
+        g_orig_clear_scope_tree(self, hard_delete);
+        return;
+    }
+    const int32_t cnt = *reinterpret_cast<const int32_t*>(self + 0x24u);
+    if (cnt <= 0) {
+        static thread_local uint32_t tl_noop = 0u;
+        if ((++tl_noop & 4095u) == 0u) {
+            g_scope_tree_noop.fetch_add(4096u, std::memory_order_relaxed);
+        }
+        return;
+    }
+
+    uint8_t* const* const children = *reinterpret_cast<uint8_t* const* const*>(self + 0x18u);
+    for (int32_t i = 0; i < cnt; ++i) {
+        uint8_t* const child = children[i];
+        // Child's embedded sub-tree sits at child + 0x10; its children_count is at (child + 0x10) + 0x24 == child + 0x34.
+        if (*reinterpret_cast<const int32_t*>(child + 0x34u) > 0) {
+            DetourClearScopeTreeNode(child + 0x10u, 0u);
+        } else {
+            static thread_local uint32_t tl_leaf = 0u;
+            if ((++tl_leaf & 4095u) == 0u) {
+                g_scope_tree_noop.fetch_add(4096u, std::memory_order_relaxed);
+            }
+        }
+        *reinterpret_cast<int32_t*>(child + 0x1Cu) = 0;
+    }
+
+    // Fast non-realloc pool append (exact parity with 0x018E830 when insert_pos == pool_sz).
+    uint8_t** const pool_data = *reinterpret_cast<uint8_t***>(self + 0x30u);
+    const int32_t pool_cap    = *reinterpret_cast<const int32_t*>(self + 0x38u);
+    const int32_t pool_sz     = *reinterpret_cast<const int32_t*>(self + 0x3Cu);
+    if (pool_data != nullptr && pool_sz >= 0 && pool_cap >= pool_sz && (pool_cap - pool_sz) >= cnt) {
+        std::memcpy(pool_data + static_cast<size_t>(pool_sz),
+                    children,
+                    static_cast<size_t>(cnt) * sizeof(void*));
+        *reinterpret_cast<int32_t*>(self + 0x3Cu) = pool_sz + cnt;
+    } else {
+        g_fn_clear_scope_tree_append(self + 0x30u, pool_sz, children, cnt);
+    }
+    *reinterpret_cast<int32_t*>(self + 0x24u) = 0;
+}
+
+// D4: FindTargetEntryByCountryTag (0x105D020, 1.79s total / 1.49s self inside 0x0D86AA0 7.12s)
+// Avoids constructing/destroying a 176B CScope on every 544B entry when the tag is static
+// (proven: 0x0C0C000 never touches scope r8 when [entry+0x1A0] == nullptr), plus stride prefetch.
+uint8_t* __fastcall DetourFindTargetEntryByCountryTag(uint8_t* self, const uint32_t* query) {
+    const int32_t count = *reinterpret_cast<const int32_t*>(self + 0x4B4u);
+    if (count <= 0) return nullptr;
+
+    const uint32_t q_tag = query[0];
+    const uint32_t q_idx = query[1];
+    alignas(8) uint8_t scope_buf[0xC0]; // >= 0xB0 bytes matching vanilla [rsp+0x20..0xD0]
+    uint32_t fast_hits = 0u;
+
+    for (int32_t i = 0; i < count; ++i) {
+        uint8_t* const arr   = *reinterpret_cast<uint8_t* const*>(self + 0x4A8u);
+        uint8_t* const entry = arr + static_cast<size_t>(i) * 0x220u;
+        if (i + 1 < count) {
+            _mm_prefetch(reinterpret_cast<const char*>(entry + 0x220u + 0x198u), _MM_HINT_T0);
+        }
+
+        const int32_t tag_id  = *reinterpret_cast<const int32_t*>(entry + 0x198u);
+        const void*   var_ptr = *reinterpret_cast<const void* const*>(entry + 0x1A0u);
+        const bool    has_tag = (tag_id > 0) || (var_ptr != nullptr);
+        uint64_t      tmp_buf = 0ULL;
+
+        if (!has_tag && *reinterpret_cast<const uint8_t*>(entry + 0xD0u) != 0u) {
+            void* const sc = g_fn_mct_scope_ctor(scope_buf);
+            g_fn_mct_eval_dyn_tag(entry + 0xC8u, &tmp_buf, sc, 0u);
+            g_fn_mct_scope_dtor(scope_buf);
+        } else if (var_ptr == nullptr) {
+            // Static country tag: 0x0C0C000 never reads r8 (scope)!
+            g_fn_mct_resolve_tag(entry + 0x198u, &tmp_buf, nullptr, 0u);
+            ++fast_hits;
+        } else {
+            void* const sc = g_fn_mct_scope_ctor(scope_buf);
+            g_fn_mct_resolve_tag(entry + 0x198u, &tmp_buf, sc, 0u);
+            g_fn_mct_scope_dtor(scope_buf);
+        }
+
+        const uint32_t resolved_tag = static_cast<uint32_t>(tmp_buf);
+        bool match = (q_tag == resolved_tag);
+        if (!match && q_tag != 0u && resolved_tag != 0u) {
+            const uint32_t resolved_idx = g_fn_mct_tag_idx(reinterpret_cast<const uint32_t*>(&tmp_buf));
+            match = (q_idx == resolved_idx);
+        }
+        if (match) {
+            if (fast_hits) {
+                static thread_local uint32_t tl_mct = 0u;
+                tl_mct += fast_hits;
+                if (tl_mct >= 4096u) {
+                    g_mct_static_fast.fetch_add(tl_mct, std::memory_order_relaxed);
+                    tl_mct = 0u;
+                }
+            }
+            return *reinterpret_cast<uint8_t* const*>(self + 0x4A8u) + static_cast<size_t>(i) * 0x220u;
+        }
+    }
+
+    if (fast_hits) {
+        static thread_local uint32_t tl_mct = 0u;
+        tl_mct += fast_hits;
+        if (tl_mct >= 4096u) {
+            g_mct_static_fast.fetch_add(tl_mct, std::memory_order_relaxed);
+            tl_mct = 0u;
+        }
+    }
+    return nullptr;
+}
+
+// ============================================================================
+// Wave D2 — H3: Case-Insensitive FNV-1a 32-bit Robin Hood String Lookup
+// Exact parity with hoi4+0x2547D20 -> 0x25585C0 -> 0x25E68F8 (_strnicmp) -> 0x25E68AC
+// ============================================================================
+__forceinline bool AsciiCaseInsensitiveEqNulStop(const char* a, const char* b, size_t n) noexcept {
+    size_t i = 0u;
+    while (i + 8u <= n) {
+        uint64_t w1 = 0ULL;
+        uint64_t w2 = 0ULL;
+        std::memcpy(&w1, a + i, 8u);
+        std::memcpy(&w2, b + i, 8u);
+        const bool has_nul = (((w1 - 0x0101010101010101ULL) & ~w1 & 0x8080808080808080ULL) != 0ULL);
+        const uint64_t diff = w1 ^ w2;
+        if (diff == 0ULL && !has_nul) {
+            i += 8u;
+            continue;
+        }
+        if ((diff & ~0x2020202020202020ULL) != 0ULL && !has_nul) {
+            return false;
+        }
+        break;
+    }
+    for (; i < n; ++i) {
+        uint32_t c1 = static_cast<uint8_t>(a[i]);
+        uint32_t c2 = static_cast<uint8_t>(b[i]);
+        if (static_cast<uint32_t>(c1 - 0x41u) <= 0x19u) c1 += 0x20u;
+        if (static_cast<uint32_t>(c2 - 0x41u) <= 0x19u) c2 += 0x20u;
+        if (c1 != c2) return false;
+        if (c1 == 0u) return true;
+    }
+    return true;
+}
+
+uint8_t** __fastcall DetourCaseInsensitiveRHLookup(
+    const uint8_t* table, uint8_t** out_iter, const uint8_t* key_view) noexcept {
+    if (g_crt_locale_changed_slot == nullptr || *g_crt_locale_changed_slot != 0) {
+        return g_orig_ci_rh_lookup(table, out_iter, key_view);
+    }
+    const char* const key_ptr  = *reinterpret_cast<const char* const*>(key_view);
+    const uint64_t key_len64   = *reinterpret_cast<const uint64_t*>(key_view + 8);
+    if (key_ptr == nullptr || key_len64 > 0x7FFFFFFFULL) {
+        return g_orig_ci_rh_lookup(table, out_iter, key_view);
+    }
+
+    uint32_t h = 0x811C9DC5u;
+    const int32_t hash_len = static_cast<int32_t>(key_len64);
+    const uint8_t* const p = reinterpret_cast<const uint8_t*>(key_ptr);
+    int32_t i = 0;
+    for (; i + 4 <= hash_len; i += 4) {
+        uint32_t w = 0u;
+        std::memcpy(&w, p + i, 4u);
+        uint32_t c0 = w & 0xFFu;         if (static_cast<uint32_t>(c0 - 0x41u) <= 0x19u) c0 += 0x20u;
+        h = (h ^ c0) * 0x01000193u;
+        uint32_t c1 = (w >> 8) & 0xFFu;  if (static_cast<uint32_t>(c1 - 0x41u) <= 0x19u) c1 += 0x20u;
+        h = (h ^ c1) * 0x01000193u;
+        uint32_t c2 = (w >> 16) & 0xFFu; if (static_cast<uint32_t>(c2 - 0x41u) <= 0x19u) c2 += 0x20u;
+        h = (h ^ c2) * 0x01000193u;
+        uint32_t c3 = (w >> 24);         if (static_cast<uint32_t>(c3 - 0x41u) <= 0x19u) c3 += 0x20u;
+        h = (h ^ c3) * 0x01000193u;
+    }
+    for (; i < hash_len; ++i) {
+        uint32_t c = p[i];
+        if (static_cast<uint32_t>(c - 0x41u) <= 0x19u) c += 0x20u;
+        h = (h ^ c) * 0x01000193u;
+    }
+
+    uint8_t* const buckets = *reinterpret_cast<uint8_t* const*>(table + 0x08);
+    const int32_t mask     = *reinterpret_cast<const int32_t*>(table + 0x14);
+    const int64_t idx      = static_cast<int64_t>(mask) & static_cast<int64_t>(static_cast<int32_t>(h));
+    uint8_t* b             = buckets + idx * 0x30;
+    _mm_prefetch(reinterpret_cast<const char*>(b), _MM_HINT_T0);
+
+    uint8_t psl = 1u;
+    if (b[4] >= psl) {
+        do {
+            const uint64_t blen = *reinterpret_cast<const uint64_t*>(b + 0x18);
+            if (blen == key_len64) {
+                const uint64_t bcap = *reinterpret_cast<const uint64_t*>(b + 0x20);
+                const char* const bptr = (bcap > 0xFu)
+                    ? *reinterpret_cast<const char* const*>(b + 0x08)
+                    : reinterpret_cast<const char*>(b + 0x08);
+                if (bptr == nullptr) {
+                    return g_orig_ci_rh_lookup(table, out_iter, key_view);
+                }
+                if (AsciiCaseInsensitiveEqNulStop(key_ptr, bptr, static_cast<size_t>(key_len64))) {
+                    *out_iter = b;
+                    return out_iter;
+                }
+            }
+            b += 0x30;
+            ++psl;
+        } while (psl <= b[4]);
+    }
+
+    const uint32_t max_psl = static_cast<uint32_t>(table[0x18]);
+    const int32_t end_idx  = static_cast<int32_t>(static_cast<uint32_t>(mask) + max_psl + 1u);
+    *out_iter = buckets + static_cast<int64_t>(end_idx) * 0x30;
+    return out_iter;
+}
+
+// ============================================================================
+// Wave D2 — H1: CGradientBorder::CFillBufferThreaded (0x163BCC0)
+// Eliminates Pass 1 dead distance scan, all 9 IDIVs (incl. 2 per-pixel),
+// per-pixel lock/assert checks, and uses baseline SSE2 4-wide point distance
+// scan with 100% bit-exact IEEE-754 parity and zero-lock TLS scratch buffer.
+// ============================================================================
+struct GradBorderTlsScratch {
+    std::vector<uint8_t>        cell_active;
+    std::vector<const uint8_t*> cell_ptrs;
+};
+thread_local GradBorderTlsScratch t_grad_border_tls;
+
+void __fastcall DetourGradientBorderFill(const uint8_t* self, const int32_t* range) noexcept {
+    const float param_28 = *reinterpret_cast<const float*>(self + 0x28);
+    const float param_2c = *reinterpret_cast<const float*>(self + 0x2C);
+    const float total    = param_2c + param_28;
+    if (!(total > 0.0f)) {
+        return;
+    }
+
+    const int32_t start_idx = range[0];
+    const int32_t end_idx   = range[1];
+    if (start_idx == end_idx) {
+        return;
+    }
+
+    const uint8_t* const grid          = *reinterpret_cast<const uint8_t* const*>(self + 0x10);
+    const uint8_t* const cells_arr_obj = *reinterpret_cast<const uint8_t* const*>(self + 0x18);
+    const uint8_t* const tex           = *reinterpret_cast<const uint8_t* const*>(self + 0x20);
+    if (!grid || !cells_arr_obj || !tex) {
+        g_orig_grad_border_fill(self, range);
+        return;
+    }
+    uint8_t* const tex_pixels = *reinterpret_cast<uint8_t* const*>(tex + 0x40);
+    if (*reinterpret_cast<const uint64_t*>(tex + 0x78) != 0ULL || tex_pixels == nullptr) {
+        g_orig_grad_border_fill(self, range);
+        return;
+    }
+
+    const int32_t tile_w    = *reinterpret_cast<const int32_t*>(grid + 0x30);
+    const int32_t tile_h    = *reinterpret_cast<const int32_t*>(grid + 0x34);
+    const int32_t grid_cols = *reinterpret_cast<const int32_t*>(grid + 0x38);
+    const int32_t grid_rows = *reinterpret_cast<const int32_t*>(grid + 0x3C);
+    if (tile_w <= 0 || tile_w > 32767 || tile_h <= 0 || tile_h > 32767 ||
+        grid_cols <= 0 || grid_rows <= 0) {
+        g_orig_grad_border_fill(self, range);
+        return;
+    }
+    const int64_t total_grid_cells = static_cast<int64_t>(grid_cols) * static_cast<int64_t>(grid_rows);
+    if (total_grid_cells <= 0 || total_grid_cells > (1LL << 24)) {
+        g_orig_grad_border_fill(self, range);
+        return;
+    }
+
+    const float r_scaled = std::sqrt(total) * 3.0f;
+    const int32_t rx32   = static_cast<int32_t>(r_scaled / static_cast<float>(tile_w) + 1.0f);
+    const int32_t ry32   = static_cast<int32_t>(r_scaled / static_cast<float>(tile_h) + 1.0f);
+    const int32_t rx     = static_cast<int16_t>(rx32);
+    const int32_t ry     = static_cast<int16_t>(ry32);
+    if (rx < 0 || ry < 0 || rx > 128 || ry > 128) {
+        g_orig_grad_border_fill(self, range);
+        return;
+    }
+
+    const int32_t max_nbrs    = (2 * rx + 1) * (2 * ry + 1);
+    const float cell_diag_sq  = static_cast<float>(tile_w * tile_w) + static_cast<float>(tile_h * tile_h);
+    const float param_30      = *reinterpret_cast<const float*>(self + 0x30);
+    const int32_t tex_pitch   = *reinterpret_cast<const int32_t*>(tex + 0x34);
+    const int32_t tex_height  = *reinterpret_cast<const int32_t*>(tex + 0x38);
+    const int32_t param28_i32 = static_cast<int32_t>(param_28);
+
+    const uint8_t* const cells_base = *reinterpret_cast<const uint8_t* const*>(cells_arr_obj);
+    if (!cells_base) {
+        g_orig_grad_border_fill(self, range);
+        return;
+    }
+
+    const bool tw_pow2 = (tile_w & (tile_w - 1)) == 0;
+    const bool th_pow2 = (tile_h & (tile_h - 1)) == 0;
+    unsigned long tw_shift = 0u, th_shift = 0u;
+    if (tw_pow2) _BitScanForward(&tw_shift, static_cast<unsigned long>(tile_w));
+    if (th_pow2) _BitScanForward(&th_shift, static_cast<unsigned long>(tile_h));
+    const int32_t tw_mask = tile_w - 1;
+
+    auto div_w_nonneg = [&](int32_t v) noexcept -> int32_t {
+        return (tw_pow2 && v >= 0) ? (v >> tw_shift) : (v / tile_w);
+    };
+    auto mod_w_nonneg = [&](int32_t v) noexcept -> int32_t {
+        return (tw_pow2 && v >= 0) ? (v & tw_mask) : (v % tile_w);
+    };
+    auto div_h_nonneg = [&](int32_t v) noexcept -> int32_t {
+        return (th_pow2 && v >= 0) ? (v >> th_shift) : (v / tile_h);
+    };
+
+    auto& tls = t_grad_border_tls;
+    const size_t active_sz = static_cast<size_t>(total_grid_cells) + 2u;
+    if (tls.cell_active.size() < active_sz) {
+        tls.cell_active.resize(active_sz);
+    }
+    std::memset(tls.cell_active.data(), 0, active_sz);
+    if (tls.cell_ptrs.size() < static_cast<size_t>(max_nbrs)) {
+        tls.cell_ptrs.resize(static_cast<size_t>(max_nbrs));
+    }
+    uint8_t* const cell_active        = tls.cell_active.data();
+    const uint8_t** const cell_ptrs   = tls.cell_ptrs.data();
+
+    const uint8_t* const prov_ids_obj = *reinterpret_cast<const uint8_t* const*>(self + 0x00);
+    const int32_t* const prov_ids     = *reinterpret_cast<const int32_t* const*>(prov_ids_obj);
+    uint8_t* const map_sub            = *reinterpret_cast<uint8_t* const*>(self + 0x08) + 8;
+    const auto get_prov_fn            = (*reinterpret_cast<FnGradGetProvVCall* const*>(map_sub))[0];
+
+    int32_t ncells = 0;
+
+    for (int32_t pi = start_idx; pi != end_idx; ++pi) {
+        const uint8_t* const prov     = get_prov_fn(map_sub, prov_ids[pi]);
+        const uint8_t* const prov_def = *reinterpret_cast<const uint8_t* const*>(prov + 0xB8);
+
+        const int32_t min_x = *reinterpret_cast<const int32_t*>(prov_def + 0x88);
+        const int32_t min_y = *reinterpret_cast<const int32_t*>(prov_def + 0x8C);
+        const int32_t box_w = *reinterpret_cast<const int32_t*>(prov_def + 0x90);
+        const int32_t box_h = *reinterpret_cast<const int32_t*>(prov_def + 0x94);
+
+        const int32_t y0 = div_h_nonneg(min_y);
+        const int32_t x0 = div_w_nonneg(min_x);
+        const int32_t y1 = div_h_nonneg(min_y + box_h);
+        const int32_t x1 = div_w_nonneg(min_x + box_w);
+
+        // Pass 1: Exact coarse cell occupancy (replaces redundant point-by-point distance scan).
+        // Proof: in vanilla 0x163C1E9, cell_active[idx] = (best_d2 < FLT_MAX), which is 1 iff
+        // at least one neighbor cell in [-rx..rx] x [-ry..ry] has count != 0 (every int16 point
+        // yields d2 <= 2*65535^2 < FLT_MAX).
+        const int32_t cy_lo = (y0 > 0) ? y0 : 0;
+        const int32_t cy_hi = (y1 < grid_rows - 1) ? y1 : (grid_rows - 1);
+        const int32_t cx_lo = (x0 > 0) ? x0 : 0;
+        const int32_t cx_hi = (x1 < grid_cols - 1) ? x1 : (grid_cols - 1);
+
+        for (int32_t gy = cy_lo; gy <= cy_hi; ++gy) {
+            const int32_t ny_lo = (gy - ry > 0) ? (gy - ry) : 0;
+            const int32_t ny_hi = (gy + ry < grid_rows - 1) ? (gy + ry) : (grid_rows - 1);
+            uint8_t* const active_row = cell_active + static_cast<int64_t>(gy) * grid_cols;
+            for (int32_t gx = cx_lo; gx <= cx_hi; ++gx) {
+                const int32_t nx_lo = (gx - rx > 0) ? (gx - rx) : 0;
+                const int32_t nx_hi = (gx + rx < grid_cols - 1) ? (gx + rx) : (grid_cols - 1);
+                uint8_t has_any = 0u;
+                for (int32_t ny = ny_lo; ny <= ny_hi && !has_any; ++ny) {
+                    const uint8_t* cell = cells_base + (static_cast<int64_t>(ny) * grid_cols + nx_lo) * 24;
+                    for (int32_t nx = nx_lo; nx <= nx_hi; ++nx, cell += 24) {
+                        if (*reinterpret_cast<const int32_t*>(cell + 0x0C) != 0) {
+                            has_any = 1u;
+                            break;
+                        }
+                    }
+                }
+                active_row[gx] = has_any;
+            }
+        }
+
+        // Pass 2: Per-scanline exact distance field with SSE2 4-wide point scan & zero per-pixel IDIVs.
+        int32_t cached_gx = -1;
+        int32_t cached_gy = -1;
+        ncells = 0;
+
+        const int32_t scan_cnt      = *reinterpret_cast<const int32_t*>(prov_def + 0x64);
+        const uint8_t* const scans  = *reinterpret_cast<const uint8_t* const*>(prov_def + 0x58);
+        if (scan_cnt <= 0) continue;
+
+        for (int32_t si = 0; si < scan_cnt; ++si) {
+            const uint8_t* const sc = scans + static_cast<int64_t>(si) * 6;
+            const int16_t start_x16 = *reinterpret_cast<const int16_t*>(sc + 0);
+            const int16_t y16       = *reinterpret_cast<const int16_t*>(sc + 2);
+            const uint16_t slen     = *reinterpret_cast<const uint16_t*>(sc + 4);
+            if (slen == 0u) continue;
+
+            const int32_t py = static_cast<int32_t>(y16);
+            const int32_t sx = static_cast<int32_t>(start_x16);
+            const int32_t gy_row = div_h_nonneg(py);
+            const int32_t gx0    = div_w_nonneg(sx);
+
+            int32_t start_cell_idx = -1;
+            if (gx0 >= 0 && gx0 < grid_cols && gy_row >= 0 && gy_row < grid_rows) {
+                start_cell_idx = gy_row * grid_cols + gx0;
+            }
+            if (start_cell_idx < 0 || start_cell_idx >= total_grid_cells) {
+                const int32_t rem_range[2] = { pi, end_idx };
+                g_orig_grad_border_fill(self, rem_range);
+                return;
+            }
+
+            int32_t rem_x = mod_w_nonneg(sx);
+            uint8_t* active_ptr = cell_active + start_cell_idx;
+            uint8_t* const tex_row = tex_pixels + static_cast<int64_t>(tex_height - py - 1) * tex_pitch;
+
+            const bool simple_x = (sx >= 0 && sx + static_cast<int32_t>(slen) <= 32767);
+            int32_t cur_gx   = gx0;
+            int32_t cur_modx = rem_x;
+
+            for (uint32_t dx_i = 0u; dx_i < static_cast<uint32_t>(slen); ++dx_i) {
+                const int16_t px16 = static_cast<int16_t>(start_x16 + static_cast<int16_t>(dx_i));
+                const int32_t px   = static_cast<int32_t>(px16);
+
+                // Exact replication of vanilla 0x163C32D..0x163C348 quirk:
+                // advances active_ptr when rem_x > tile_w (NOT >= tile_w!).
+                if (rem_x > tile_w) {
+                    rem_x -= tile_w;
+                    ++active_ptr;
+                }
+
+                uint8_t out_alpha = 0u;
+                if (*active_ptr != 0u) {
+                    const int32_t gx = simple_x ? cur_gx : div_w_nonneg(px);
+                    const int32_t gy = gy_row;
+
+                    if (gx != cached_gx || gy != cached_gy) {
+                        cached_gx = gx;
+                        cached_gy = gy;
+                        ncells = 0;
+                        const int32_t ny_lo = (gy - ry > 0) ? (gy - ry) : 0;
+                        const int32_t ny_hi = (gy + ry < grid_rows - 1) ? (gy + ry) : (grid_rows - 1);
+                        const int32_t nx_lo = (gx - rx > 0) ? (gx - rx) : 0;
+                        const int32_t nx_hi = (gx + rx < grid_cols - 1) ? (gx + rx) : (grid_cols - 1);
+                        for (int32_t ny = ny_lo; ny <= ny_hi; ++ny) {
+                            const uint8_t* cell = cells_base + (static_cast<int64_t>(ny) * grid_cols + nx_lo) * 24;
+                            for (int32_t nx = nx_lo; nx <= nx_hi; ++nx, cell += 24) {
+                                if (*reinterpret_cast<const int32_t*>(cell + 0x0C) != 0) {
+                                    cell_ptrs[ncells++] = cell;
+                                }
+                            }
+                        }
+                    }
+
+                    if (ncells > 0) {
+                        float best_d2 = 3.4028234663852886e+38f; // exact 0x7F7FFFFF (FLT_MAX)
+                        const __m128i vpx = _mm_set1_epi32(px);
+                        const __m128i vpy = _mm_set1_epi32(py);
+                        __m128 vbest   = _mm_set1_ps(best_d2);
+                        __m128 vthresh = _mm_set1_ps(best_d2 + cell_diag_sq);
+
+                        for (int32_t ci = 0; ci < ncells; ++ci) {
+                            const uint8_t* const cell = cell_ptrs[ci];
+                            const int16_t* const pts  = *reinterpret_cast<const int16_t* const*>(cell);
+                            const int32_t cnt         = *reinterpret_cast<const int32_t*>(cell + 0x0C);
+                            int32_t j = 0;
+                            for (; j + 4 <= cnt; j += 4) {
+                                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pts + j * 2));
+                                const __m128i vx  = _mm_srai_epi32(_mm_slli_epi32(raw, 16), 16);
+                                const __m128i vy  = _mm_srai_epi32(raw, 16);
+                                const __m128 fdx  = _mm_cvtepi32_ps(_mm_sub_epi32(vx, vpx));
+                                const __m128 fdy  = _mm_cvtepi32_ps(_mm_sub_epi32(vy, vpy));
+                                const __m128 d2   = _mm_add_ps(_mm_mul_ps(fdy, fdy), _mm_mul_ps(fdx, fdx));
+                                const int lt = _mm_movemask_ps(_mm_cmplt_ps(d2, vbest));
+                                const int gt = _mm_movemask_ps(_mm_cmpgt_ps(d2, vthresh));
+                                if ((lt | gt) == 0) continue;
+                                if (lt == 0) goto next_cell_h1;
+                                float d2_arr[4];
+                                _mm_storeu_ps(d2_arr, d2);
+                                for (int k = 0; k < 4; ++k) {
+                                    const float cur = d2_arr[k];
+                                    if (cur < best_d2) {
+                                        best_d2 = cur;
+                                        if (best_d2 <= 0.5f) goto done_dist_h1;
+                                    } else if (cur > best_d2 + cell_diag_sq) {
+                                        goto next_cell_h1;
+                                    }
+                                }
+                                vbest   = _mm_set1_ps(best_d2);
+                                vthresh = _mm_set1_ps(best_d2 + cell_diag_sq);
+                            }
+                            for (; j < cnt; ++j) {
+                                const float fdx = static_cast<float>(static_cast<int32_t>(pts[j * 2]) - px);
+                                const float fdy = static_cast<float>(static_cast<int32_t>(pts[j * 2 + 1]) - py);
+                                const float cur = fdy * fdy + fdx * fdx;
+                                if (cur < best_d2) {
+                                    best_d2 = cur;
+                                    if (best_d2 <= 0.5f) goto done_dist_h1;
+                                    vbest   = _mm_set1_ps(best_d2);
+                                    vthresh = _mm_set1_ps(best_d2 + cell_diag_sq);
+                                } else if (cur > best_d2 + cell_diag_sq) {
+                                    break;
+                                }
+                            }
+                        next_cell_h1:;
+                            if (best_d2 <= 0.5f) break;
+                        }
+                    done_dist_h1:;
+
+                        const float dist = std::sqrt(best_d2);
+                        int32_t alpha = 0;
+                        if (param_28 >= dist) {
+                            const uint32_t d_u8 = static_cast<uint8_t>(static_cast<int32_t>(dist));
+                            alpha = 255 - static_cast<int32_t>(d_u8);
+                        } else {
+                            const float scaled = (dist - param_28) * param_30 * 255.0f;
+                            alpha = 255 - static_cast<int32_t>(scaled) - param28_i32;
+                        }
+                        alpha -= 8;
+                        if (alpha < 0) alpha = 0;
+                        else if (alpha > 255) alpha = 255;
+                        out_alpha = static_cast<uint8_t>(alpha);
+                    }
+                }
+
+                tex_row[px] = out_alpha;
+                ++rem_x;
+                if (simple_x) {
+                    if (++cur_modx == tile_w) {
+                        cur_modx = 0;
+                        ++cur_gx;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Wave D2 — H2: Supply Distribution Loop W^X Micro-Stub (0x12B1AD0 in 0x12B0FF0)
+// Eliminates dead 64-bit idiv r14 on the last element of every inner loop
+// (100% of 1-source, 50% of 2-source, 33% of 3-source nodes) + adds exact
+// fast-paths (rcx==0, 32-bit unsigned div, power-of-2 shift) before idiv r14.
+// ============================================================================
+size_t EmitSupplyDistIdivStubBytes(
+    uint8_t* buf, size_t cap, uintptr_t stub_addr,
+    uintptr_t nonlast_target, uintptr_t last_target) noexcept {
+    if (!buf || cap < 112u) return 0u;
+    size_t pos = 0u;
+    auto emit = [&](const uint8_t* src, size_t n) noexcept {
+        std::memcpy(buf + pos, src, n);
+        pos += n;
+    };
+    auto emit_rel32_jmp = [&](uintptr_t target) noexcept -> bool {
+        const int64_t rel = static_cast<int64_t>(target) - static_cast<int64_t>(stub_addr + pos + 5u);
+        if (rel < -0x7FFF0000LL || rel > 0x7FFF0000LL) return false;
+        buf[pos] = 0xE9u;
+        const int32_t r32 = static_cast<int32_t>(rel);
+        std::memcpy(buf + pos + 1u, &r32, 4u);
+        pos += 5u;
+        return true;
+    };
+    auto patch_rel8 = [&](size_t disp_pos, size_t target_pos) noexcept -> bool {
+        const int64_t rel = static_cast<int64_t>(target_pos) - static_cast<int64_t>(disp_pos + 1u);
+        if (rel < -128 || rel > 127) return false;
+        buf[disp_pos] = static_cast<uint8_t>(static_cast<int8_t>(rel));
+        return true;
+    };
+
+    // 1. Last-element dead-IDIV bypass: if (r11 + 0x18 == [rsp + 0x68]) { r15 = rdi; jmp last; }
+    static constexpr uint8_t kChkLast[] = {
+        0x49, 0x8D, 0x43, 0x18,             // lea rax, [r11 + 0x18]
+        0x48, 0x3B, 0x44, 0x24, 0x68,       // cmp rax, qword ptr [rsp + 0x68]
+        0x75, 0x00                          // jne not_last
+    };
+    emit(kChkLast, sizeof(kChkLast));
+    const size_t disp_not_last = pos - 1u;
+
+    static constexpr uint8_t kSetR15[] = { 0x4C, 0x8B, 0xFF }; // mov r15, rdi
+    emit(kSetR15, sizeof(kSetR15));
+    if (!emit_rel32_jmp(last_target)) return 0u;
+
+    // 2. Non-last: exact vanilla sentinel check
+    const size_t lbl_not_last = pos;
+    static constexpr uint8_t kSentinel[] = {
+        0x49, 0x8B, 0x4B, 0x08,                                 // mov rcx, qword ptr [r11 + 8]
+        0x48, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // movabs rax, 0x7FFFFFFFFFFFFFFE
+        0x48, 0x03, 0xC1,                                       // add rax, rcx
+        0x48, 0x83, 0xF8, 0xFC,                                 // cmp rax, -4
+        0x77, 0x00                                              // ja is_sentinel
+    };
+    emit(kSentinel, sizeof(kSentinel));
+    const size_t disp_is_sentinel = pos - 1u;
+
+    // 3. Fast path: rcx == 0 -> rcx stays 0
+    static constexpr uint8_t kZeroChk[] = {
+        0x48, 0x85, 0xC9,                   // test rcx, rcx
+        0x74, 0x00                          // je done_nonlast
+    };
+    emit(kZeroChk, sizeof(kZeroChk));
+    const size_t disp_zero_done = pos - 1u;
+
+    // 4. rax = rcx * 100000 (exact 64-bit signed mod 2^64) + 32-bit unsigned div fast-path
+    static constexpr uint8_t kMulAnd32Chk[] = {
+        0x48, 0x69, 0xC1, 0xA0, 0x86, 0x01, 0x00, // imul rax, rcx, 0x186A0
+        0x4C, 0x8B, 0xC0,                         // mov r8, rax
+        0x4D, 0x09, 0xF0,                         // or r8, r14
+        0x49, 0xC1, 0xE8, 0x20,                   // shr r8, 32
+        0x75, 0x00                                // jnz check_pow2
+    };
+    emit(kMulAnd32Chk, sizeof(kMulAnd32Chk));
+    const size_t disp_chk_pow2 = pos - 1u;
+
+    static constexpr uint8_t kDiv32[] = {
+        0x31, 0xD2,                         // xor edx, edx
+        0x41, 0xF7, 0xF6,                   // div r14d
+        0x89, 0xC1,                         // mov ecx, eax
+        0xEB, 0x00                          // jmp done_nonlast
+    };
+    emit(kDiv32, sizeof(kDiv32));
+    const size_t disp_div32_done = pos - 1u;
+
+    // 5. Fast path: rax >= 0 && power-of-2 r14 -> bsf + shr
+    const size_t lbl_chk_pow2 = pos;
+    static constexpr uint8_t kPow2[] = {
+        0x48, 0x85, 0xC0,                   // test rax, rax
+        0x78, 0x00,                         // js slow_idiv
+        0x4D, 0x8D, 0x46, 0xFF,             // lea r8, [r14 - 1]
+        0x4D, 0x85, 0xC6,                   // test r14, r8
+        0x75, 0x00,                         // jnz slow_idiv
+        0x49, 0x0F, 0xBC, 0xCE,             // bsf rcx, r14
+        0x48, 0xD3, 0xE8,                   // shr rax, cl
+        0x48, 0x8B, 0xC8,                   // mov rcx, rax
+        0xEB, 0x00                          // jmp done_nonlast
+    };
+    const size_t disp_neg_slow   = pos + 4u;
+    const size_t disp_npow2_slow = pos + 13u;
+    emit(kPow2, sizeof(kPow2));
+    const size_t disp_pow2_done = pos - 1u;
+
+    // 6. Exact 64-bit signed fallback
+    const size_t lbl_slow_idiv = pos;
+    static constexpr uint8_t kSlowIdiv[] = {
+        0x48, 0x99,                         // cqo
+        0x49, 0xF7, 0xFE,                   // idiv r14
+        0x48, 0x8B, 0xC8,                   // mov rcx, rax
+        0xEB, 0x00                          // jmp done_nonlast
+    };
+    emit(kSlowIdiv, sizeof(kSlowIdiv));
+    const size_t disp_slow_done = pos - 1u;
+
+    // 7. Sentinel -> 0xFFFFFFFF
+    const size_t lbl_is_sentinel = pos;
+    static constexpr uint8_t kMovSent[] = { 0xB9, 0xFF, 0xFF, 0xFF, 0xFF }; // mov ecx, 0xFFFFFFFF
+    emit(kMovSent, sizeof(kMovSent));
+
+    // 8. Jump back to nonlast_target (0x12B1B1B)
+    const size_t lbl_done_nonlast = pos;
+    if (!emit_rel32_jmp(nonlast_target)) return 0u;
+
+    if (!patch_rel8(disp_not_last, lbl_not_last) ||
+        !patch_rel8(disp_is_sentinel, lbl_is_sentinel) ||
+        !patch_rel8(disp_zero_done, lbl_done_nonlast) ||
+        !patch_rel8(disp_chk_pow2, lbl_chk_pow2) ||
+        !patch_rel8(disp_div32_done, lbl_done_nonlast) ||
+        !patch_rel8(disp_neg_slow, lbl_slow_idiv) ||
+        !patch_rel8(disp_npow2_slow, lbl_slow_idiv) ||
+        !patch_rel8(disp_pow2_done, lbl_done_nonlast) ||
+        !patch_rel8(disp_slow_done, lbl_done_nonlast)) {
+        return 0u;
+    }
+    return pos;
+}
+
+bool InstallSupplyDistIdivStub(
+    uintptr_t host_base, uint32_t rva_loop, uint32_t rva_nonlast, uint32_t rva_last) noexcept {
+    if (!rva_loop || !rva_nonlast || !rva_last) return false;
+    const uintptr_t site    = host_base + rva_loop;
+    const uintptr_t nonlast = host_base + rva_nonlast;
+    const uintptr_t last    = host_base + rva_last;
+    static constexpr uint8_t kExp14[14] = {
+        0x49, 0x8B, 0x4B, 0x08,
+        0x48, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F
+    };
+
+    bool is_near = false;
+    auto* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 128u, &is_near));
+    if (!stub || !is_near) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    const size_t nbytes = EmitSupplyDistIdivStubBytes(
+        stub, 128u, reinterpret_cast<uintptr_t>(stub), nonlast, last);
+    if (nbytes == 0u) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    const bool ok = eng::patch::InstallRawNear5Jump("HOI4_SupDistIdivLoop", site, kExp14, sizeof(kExp14), stub);
+    if (!ok) eng::patch::SealNearPool();
+    return ok;
+}
+
+// ============================================================================
+// Wave D2 — Bonus: SupplyNode Dual std::stable_sort Worker (0x0F45A50)
+// Eliminates up to 4x calls to CCountryTag::GetIndex (0xC0C530) per compare,
+// heap _get_temporary_buffer/free allocs, and memmove overhead; 100% stable!
+// ============================================================================
+struct SupSortItem24 {
+    uint32_t f0;
+    uint32_t f4;
+    uint64_t f8;
+    int32_t  tag;
+    uint32_t f14;
+};
+static_assert(sizeof(SupSortItem24) == 24u, "SupSortItem24 must be 24B");
+
+struct SupSortItem16 {
+    uint16_t w0;
+    uint16_t w2;
+    uint32_t f4;
+    int64_t  val8;
+};
+static_assert(sizeof(SupSortItem16) == 16u, "SupSortItem16 must be 16B");
+
+struct SupSortTlsScratch {
+    std::vector<SupSortItem24> tmp24;
+    std::vector<int32_t>       idx24;
+    std::vector<int32_t>       idx24_tmp;
+    std::vector<SupSortItem16> tmp16;
+};
+thread_local SupSortTlsScratch t_sup_sort_tls;
+
+__forceinline bool LessSupItem24(
+    const SupSortItem24& a, int32_t ai, const SupSortItem24& b, int32_t bi) noexcept {
+    if (ai != bi) return ai < bi;
+    if (a.f0 != b.f0) return a.f0 < b.f0;
+    return a.f4 < b.f4;
+}
+
+__forceinline bool LessSupItem16(const SupSortItem16& a, const SupSortItem16& b) noexcept {
+    const uint32_t ka = (static_cast<uint32_t>(a.w0) << 16) | a.w2;
+    const uint32_t kb = (static_cast<uint32_t>(b.w0) << 16) | b.w2;
+    if (ka != kb) return ka < kb;
+    return a.val8 < b.val8;
+}
+
+void StableSortSupItems24(SupSortItem24* arr, int32_t n, const int32_t* tag_to_idx) noexcept {
+    if (n <= 1) return;
+    if (n <= 32) {
+        int32_t idx[32];
+        idx[0] = (arr[0].tag == 0) ? 0 : tag_to_idx[arr[0].tag];
+        bool sorted = true;
+        for (int32_t i = 1; i < n; ++i) {
+            idx[i] = (arr[i].tag == 0) ? 0 : tag_to_idx[arr[i].tag];
+            if (LessSupItem24(arr[i], idx[i], arr[i - 1], idx[i - 1])) {
+                sorted = false;
+            }
+        }
+        if (sorted) return;
+        for (int32_t i = 1; i < n; ++i) {
+            const SupSortItem24 v = arr[i];
+            const int32_t vi      = idx[i];
+            int32_t j = i;
+            while (j > 0 && LessSupItem24(v, vi, arr[j - 1], idx[j - 1])) {
+                arr[j] = arr[j - 1];
+                idx[j] = idx[j - 1];
+                --j;
+            }
+            arr[j] = v;
+            idx[j] = vi;
+        }
+        return;
+    }
+
+    auto& tls = t_sup_sort_tls;
+    const size_t nu = static_cast<size_t>(n);
+    if (tls.idx24.size() < nu) tls.idx24.resize(nu);
+    int32_t* idx = tls.idx24.data();
+    idx[0] = (arr[0].tag == 0) ? 0 : tag_to_idx[arr[0].tag];
+    bool sorted = true;
+    for (int32_t i = 1; i < n; ++i) {
+        idx[i] = (arr[i].tag == 0) ? 0 : tag_to_idx[arr[i].tag];
+        if (LessSupItem24(arr[i], idx[i], arr[i - 1], idx[i - 1])) {
+            sorted = false;
+        }
+    }
+    if (sorted) return;
+
+    if (tls.tmp24.size() < nu) tls.tmp24.resize(nu);
+    if (tls.idx24_tmp.size() < nu) tls.idx24_tmp.resize(nu);
+
+    constexpr int32_t kRun = 16;
+    for (int32_t base = 0; base < n; base += kRun) {
+        const int32_t hi = (base + kRun < n) ? (base + kRun) : n;
+        for (int32_t i = base + 1; i < hi; ++i) {
+            const SupSortItem24 v = arr[i];
+            const int32_t vi      = idx[i];
+            int32_t j = i;
+            while (j > base && LessSupItem24(v, vi, arr[j - 1], idx[j - 1])) {
+                arr[j] = arr[j - 1];
+                idx[j] = idx[j - 1];
+                --j;
+            }
+            arr[j] = v;
+            idx[j] = vi;
+        }
+    }
+
+    SupSortItem24* src_v = arr;
+    SupSortItem24* dst_v = tls.tmp24.data();
+    int32_t*       src_i = idx;
+    int32_t*       dst_i = tls.idx24_tmp.data();
+
+    for (int32_t width = kRun; width < n; width <<= 1) {
+        for (int32_t lo = 0; lo < n; lo += (width << 1)) {
+            const int32_t mid = (lo + width < n) ? (lo + width) : n;
+            const int32_t hi  = (lo + (width << 1) < n) ? (lo + (width << 1)) : n;
+            int32_t l = lo, r = mid, o = lo;
+            if (mid < hi && !LessSupItem24(src_v[mid], src_i[mid], src_v[mid - 1], src_i[mid - 1])) {
+                std::memcpy(dst_v + lo, src_v + lo, static_cast<size_t>(hi - lo) * sizeof(SupSortItem24));
+                std::memcpy(dst_i + lo, src_i + lo, static_cast<size_t>(hi - lo) * sizeof(int32_t));
+                continue;
+            }
+            while (l < mid && r < hi) {
+                // Stability: take left when src_v[r] is NOT strictly less than src_v[l]!
+                if (LessSupItem24(src_v[r], src_i[r], src_v[l], src_i[l])) {
+                    dst_v[o] = src_v[r];
+                    dst_i[o] = src_i[r];
+                    ++r;
+                } else {
+                    dst_v[o] = src_v[l];
+                    dst_i[o] = src_i[l];
+                    ++l;
+                }
+                ++o;
+            }
+            if (l < mid) {
+                std::memcpy(dst_v + o, src_v + l, static_cast<size_t>(mid - l) * sizeof(SupSortItem24));
+                std::memcpy(dst_i + o, src_i + l, static_cast<size_t>(mid - l) * sizeof(int32_t));
+            } else if (r < hi) {
+                std::memcpy(dst_v + o, src_v + r, static_cast<size_t>(hi - r) * sizeof(SupSortItem24));
+                std::memcpy(dst_i + o, src_i + r, static_cast<size_t>(hi - r) * sizeof(int32_t));
+            }
+        }
+        std::swap(src_v, dst_v);
+        std::swap(src_i, dst_i);
+    }
+
+    if (src_v != arr) {
+        std::memcpy(arr, src_v, nu * sizeof(SupSortItem24));
+    }
+}
+
+void StableSortSupItems16(SupSortItem16* arr, int32_t n) noexcept {
+    if (n <= 1) return;
+    bool sorted = true;
+    for (int32_t i = 1; i < n; ++i) {
+        if (LessSupItem16(arr[i], arr[i - 1])) {
+            sorted = false;
+            break;
+        }
+    }
+    if (sorted) return;
+
+    if (n <= 32) {
+        for (int32_t i = 1; i < n; ++i) {
+            const SupSortItem16 v = arr[i];
+            int32_t j = i;
+            while (j > 0 && LessSupItem16(v, arr[j - 1])) {
+                arr[j] = arr[j - 1];
+                --j;
+            }
+            arr[j] = v;
+        }
+        return;
+    }
+
+    auto& tls = t_sup_sort_tls;
+    const size_t nu = static_cast<size_t>(n);
+    if (tls.tmp16.size() < nu) tls.tmp16.resize(nu);
+
+    constexpr int32_t kRun = 16;
+    for (int32_t base = 0; base < n; base += kRun) {
+        const int32_t hi = (base + kRun < n) ? (base + kRun) : n;
+        for (int32_t i = base + 1; i < hi; ++i) {
+            const SupSortItem16 v = arr[i];
+            int32_t j = i;
+            while (j > base && LessSupItem16(v, arr[j - 1])) {
+                arr[j] = arr[j - 1];
+                --j;
+            }
+            arr[j] = v;
+        }
+    }
+
+    SupSortItem16* src = arr;
+    SupSortItem16* dst = tls.tmp16.data();
+    for (int32_t width = kRun; width < n; width <<= 1) {
+        for (int32_t lo = 0; lo < n; lo += (width << 1)) {
+            const int32_t mid = (lo + width < n) ? (lo + width) : n;
+            const int32_t hi  = (lo + (width << 1) < n) ? (lo + (width << 1)) : n;
+            int32_t l = lo, r = mid, o = lo;
+            if (mid < hi && !LessSupItem16(src[mid], src[mid - 1])) {
+                std::memcpy(dst + lo, src + lo, static_cast<size_t>(hi - lo) * sizeof(SupSortItem16));
+                continue;
+            }
+            while (l < mid && r < hi) {
+                if (LessSupItem16(src[r], src[l])) {
+                    dst[o++] = src[r++];
+                } else {
+                    dst[o++] = src[l++];
+                }
+            }
+            if (l < mid) {
+                std::memcpy(dst + o, src + l, static_cast<size_t>(mid - l) * sizeof(SupSortItem16));
+            } else if (r < hi) {
+                std::memcpy(dst + o, src + r, static_cast<size_t>(hi - r) * sizeof(SupSortItem16));
+            }
+        }
+        std::swap(src, dst);
+    }
+
+    if (src != arr) {
+        std::memcpy(arr, src, nu * sizeof(SupSortItem16));
+    }
+}
+
+void __fastcall DetourSupplyNodeStableSort(
+    const uint8_t* const* const* ctx_ptr, const int32_t* range) noexcept {
+    int32_t cur       = range[0];
+    const int32_t end = range[1];
+    if (cur == end) return;
+
+    if (!g_ctx.gamestate_slot || !g_ctx.off_gs_tag_to_idx) {
+        g_orig_sup_node_stable_sort(ctx_ptr, range);
+        return;
+    }
+    const uint8_t* const gs = *g_ctx.gamestate_slot;
+    if (!gs) {
+        g_orig_sup_node_stable_sort(ctx_ptr, range);
+        return;
+    }
+    const int32_t* const tag_to_idx = *reinterpret_cast<const int32_t* const*>(gs + g_ctx.off_gs_tag_to_idx);
+    if (!tag_to_idx) {
+        g_orig_sup_node_stable_sort(ctx_ptr, range);
+        return;
+    }
+
+    const uint8_t* const owner_obj = **ctx_ptr;
+    uint8_t* const node_arr        = *reinterpret_cast<uint8_t* const*>(owner_obj + 0x138);
+
+    for (; cur != end; ++cur) {
+        uint8_t* const elem = node_arr + static_cast<int64_t>(cur) * 0xD8;
+
+        const int32_t cnt24 = *reinterpret_cast<const int32_t*>(elem + 0x24);
+        if (cnt24 > 1) {
+            auto* const arr24 = *reinterpret_cast<SupSortItem24* const*>(elem + 0x18);
+            StableSortSupItems24(arr24, cnt24, tag_to_idx);
+        }
+
+        const int32_t cnt16 = *reinterpret_cast<const int32_t*>(elem + 0x3C);
+        if (cnt16 > 1) {
+            auto* const arr16 = *reinterpret_cast<SupSortItem16* const*>(elem + 0x30);
+            StableSortSupItems16(arr16, cnt16);
+        }
+    }
+}
+
+// ============================================================================
+// Wave E1-A: Missed lock-xadd Parallel Lambdas (0x0020D460 & 0x00CC8400)
+// Eliminates stride=1 atomic contention across workers while preserving exact
+// element execution and balanced tail-stealing.
+// ============================================================================
+void __fastcall DetourArmyMemberLambda(void* task_wrap) {
+    auto* const ctx      = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step         = (stride > 0) ? stride : 1;
+    if (total >= 64) {
+        int32_t want = total >> 6;
+        const int32_t cap = (total >= 512) ? 16 : 8;
+        if (want > cap) want = cap;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    const auto fn          = *reinterpret_cast<const FnVoidThis*>(ctx + 0x30);
+    const int64_t this_adj = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(ctx + 0x38));
+    uint64_t batches       = 0u;
+
+    do {
+        ++batches;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
+        for (int32_t i = idx; i < end; ++i) {
+            uint8_t* const* const arr = *reinterpret_cast<uint8_t* const* const*>(
+                *reinterpret_cast<const uint8_t* const*>(ctx + 0x28));
+            if (i + 2 < end) {
+                _mm_prefetch(reinterpret_cast<const char*>(arr[i + 2] + this_adj), _MM_HINT_T0);
+            }
+            fn(arr[i] + this_adj);
+        }
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_lxd_army_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+void __fastcall DetourStratAirLambda(void* task_wrap) {
+    auto* const ctx      = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step         = (stride > 0) ? stride : 1;
+    if (total >= 64) {
+        int32_t want = total >> 5;
+        if (want > 8) want = 8;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    void* const cap_ptr = ctx + 0x28;
+    uint64_t batches    = 0u;
+
+    do {
+        ++batches;
+        const int32_t end   = (idx + step < total) ? (idx + step) : total;
+        const int32_t rng[2] = { idx, end };
+        g_fn_strat_air_callee(cap_ptr, rng);
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_lxd_air_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+// ============================================================================
+// Wave E1-C: Land Pathfinding A* (0x00E9F680)
+// Eliminates per-call 320KB node-table zeroing, 13KB closed-array memset,
+// 213KB open-heap Alloc/Free, and thread-stack allocator overhead via O(1)
+// generation-stamped TLS buffers + 100% bit-exact vanilla binary min-heap!
+// ============================================================================
+struct LandNode24 {
+    uint16_t prov_id;
+    uint16_t parent_id;
+    uint32_t pad;
+    int64_t  f;
+    int64_t  g;
+};
+static_assert(sizeof(LandNode24) == 24u, "LandNode24 must match vanilla 24B layout");
+
+struct LandHeapItem16 {
+    int64_t  f;
+    uint32_t prov_id;
+    uint32_t pad;
+};
+static_assert(sizeof(LandHeapItem16) == 16u, "LandHeapItem16 must be 16B");
+
+struct LandAStarTlsState {
+    std::vector<uint32_t>       closed_gen;
+    std::vector<uint32_t>       node_gen;
+    std::vector<LandNode24>     nodes;
+    std::vector<LandHeapItem16> heap;
+    uint32_t                    gen    = 0u;
+    bool                        in_use = false;
+
+    void EnsureCapacity(size_t n) {
+        if (closed_gen.size() < n) {
+            closed_gen.assign(n, 0u);
+            node_gen.assign(n, 0u);
+            nodes.resize(n);
+            gen = 0u;
+        }
+        if (heap.capacity() < 1024u) {
+            heap.reserve(1024u);
+        }
+    }
+
+    uint32_t NextGen() noexcept {
+        ++gen;
+        if (gen == 0u) {
+            std::memset(closed_gen.data(), 0, closed_gen.size() * sizeof(uint32_t));
+            std::memset(node_gen.data(), 0, node_gen.size() * sizeof(uint32_t));
+            gen = 1u;
+        }
+        return gen;
+    }
+};
+thread_local LandAStarTlsState t_land_astar_tls;
+
+struct LandMode5Arr {
+    void**  data;
+    int32_t cap;
+    int32_t size;
+    void*   alloc;
+};
+
+__forceinline void LandHeapPush(std::vector<LandHeapItem16>& h, int64_t f, uint32_t pid) {
+    int32_t idx = static_cast<int32_t>(h.size());
+    h.push_back(LandHeapItem16{ f, pid, 0u });
+    LandHeapItem16* const d = h.data();
+    while (idx > 0) {
+        const int32_t par = (idx - 1) >> 1;
+        // Exact vanilla sift-up (0xCCBFD2 / 0xE9CB33): cmp par.f, child.f; jl break (swaps when par.f >= child.f!)
+        if (d[par].f < d[idx].f) break;
+        const LandHeapItem16 tmp = d[par];
+        d[par] = d[idx];
+        d[idx] = tmp;
+        idx = par;
+    }
+}
+
+__forceinline LandHeapItem16 LandHeapPop(std::vector<LandHeapItem16>& h) noexcept {
+    LandHeapItem16* const d = h.data();
+    const LandHeapItem16 top = d[0];
+    const int32_t sz = static_cast<int32_t>(h.size()) - 1;
+    if (sz <= 0) {
+        h.clear();
+        return top;
+    }
+    d[0] = d[sz];
+    h.pop_back();
+    int32_t cur = 0;
+    for (;;) {
+        const int32_t l = cur * 2 + 1;
+        if (l >= sz) break;
+        const int32_t r = l + 1;
+        if (r < sz) {
+            const int64_t pf = d[cur].f;
+            const int64_t lf = d[l].f;
+            const int64_t rf = d[r].f;
+            // Exact vanilla sift-down (0xCD359A..0xCD35BA): stop if pf < lf && pf < rf; pick left iff lf < rf!
+            if (pf < lf && pf < rf) break;
+            const int32_t pick = (lf < rf) ? l : r;
+            const LandHeapItem16 tmp = d[cur];
+            d[cur] = d[pick];
+            d[pick] = tmp;
+            cur = pick;
+        } else {
+            if (d[cur].f < d[l].f) break;
+            const LandHeapItem16 tmp = d[cur];
+            d[cur] = d[l];
+            d[l] = tmp;
+            break;
+        }
+    }
+    return top;
+}
+
+uint8_t __fastcall DetourLandAStar(void* pathfinder, void* out_path, const uint8_t* query) {
+    if (!g_fn_land_precheck || !g_ctx.gamestate_slot || !g_ctx.off_gs_tag_to_idx || !g_ctx.off_gs_countries) {
+        return g_orig_land_astar(pathfinder, out_path, query);
+    }
+
+    if (g_fn_land_precheck(pathfinder, query) == 0u) {
+        return 0u;
+    }
+
+    const uint8_t* const gs = *g_ctx.gamestate_slot;
+    if (!gs) {
+        return g_orig_land_astar(pathfinder, out_path, query);
+    }
+
+    const int32_t num_provs = *reinterpret_cast<const int32_t*>(gs + 0x2BC);
+    const uint8_t* const start_prov = *reinterpret_cast<const uint8_t* const*>(query + 0x10);
+    const uint8_t* const goal_prov  = *reinterpret_cast<const uint8_t* const*>(query + 0x18);
+    if (num_provs <= 0 || num_provs > 65535 || !start_prov || !goal_prov) {
+        return g_orig_land_astar(pathfinder, out_path, query);
+    }
+
+    const int32_t start_id = *reinterpret_cast<const int32_t*>(start_prov + 0xA4);
+    const int32_t goal_id  = *reinterpret_cast<const int32_t*>(goal_prov + 0xA4);
+    if (static_cast<uint32_t>(start_id) >= static_cast<uint32_t>(num_provs) ||
+        static_cast<uint32_t>(goal_id) >= static_cast<uint32_t>(num_provs)) {
+        return g_orig_land_astar(pathfinder, out_path, query);
+    }
+
+    LandAStarTlsState& tls = t_land_astar_tls;
+    if (tls.in_use) {
+        return g_orig_land_astar(pathfinder, out_path, query);
+    }
+
+    struct InUseGuard {
+        bool& flag;
+        ~InUseGuard() noexcept { flag = false; }
+    };
+    tls.in_use = true;
+    InUseGuard in_use_guard{ tls.in_use };
+
+    const uint32_t* const tag_to_idx = *reinterpret_cast<const uint32_t* const*>(gs + g_ctx.off_gs_tag_to_idx);
+    const uint8_t* const* const all_countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_ctx.off_gs_countries);
+    const int32_t ctry_cnt = *reinterpret_cast<const int32_t*>(gs + g_ctx.off_gs_countries + 0x0Cu);
+    if (!tag_to_idx || !all_countries || ctry_cnt <= 0) {
+        return g_orig_land_astar(pathfinder, out_path, query);
+    }
+
+    auto get_tag_idx = [&](uint32_t raw_tag) noexcept -> uint32_t {
+        return (raw_tag == 0u) ? 0u : tag_to_idx[raw_tag];
+    };
+    auto get_country_by_raw = [&](const uint32_t* raw_ptr) noexcept -> const uint8_t* {
+        const uint32_t idx = get_tag_idx(*raw_ptr);
+        if (idx < static_cast<uint32_t>(ctry_cnt)) return all_countries[idx];
+        return g_fn_land_get_ctry_raw(raw_ptr);
+    };
+
+    try {
+        tls.EnsureCapacity(static_cast<size_t>(num_provs));
+    } catch (...) {
+        return g_orig_land_astar(pathfinder, out_path, query);
+    }
+
+    const uint32_t gen = tls.NextGen();
+    uint32_t* const closed_gen = tls.closed_gen.data();
+    uint32_t* const node_gen   = tls.node_gen.data();
+    LandNode24* const nodes    = tls.nodes.data();
+    tls.heap.clear();
+
+    // Get province pointer array via virtual [gs+8]->v[2]()
+    using FnGetProvsWrap = const uint8_t* const* const*(__fastcall*)(void* gs_sub);
+    void* const gs_sub = const_cast<uint8_t*>(gs + 8);
+    const auto get_provs_fn = (*reinterpret_cast<const FnGetProvsWrap* const*>(gs_sub))[2];
+    const uint8_t* const* const provs = *get_provs_fn(gs_sub);
+
+    const uint8_t* const unit = *reinterpret_cast<const uint8_t* const*>(query + 0x08);
+    const uint32_t unit_tag_raw = *reinterpret_cast<const uint32_t*>(unit + 0x1E0);
+    const uint32_t unit_tag_pair[2] = { unit_tag_raw, get_tag_idx(unit_tag_raw) };
+    const uint8_t* const unit_ctry = (unit_tag_pair[1] < static_cast<uint32_t>(ctry_cnt))
+        ? all_countries[unit_tag_pair[1]]
+        : g_fn_land_get_ctry_raw(&unit_tag_raw);
+    const uint8_t* const unit_dip  = *reinterpret_cast<const uint8_t* const*>(unit_ctry + 0xF88);
+
+    const uint8_t* const goal_def  = *reinterpret_cast<const uint8_t* const*>(goal_prov + 0xB8);
+    const int32_t goal_x           = *reinterpret_cast<const int32_t*>(goal_def + 0xB0);
+    const int32_t goal_y           = *reinterpret_cast<const int32_t*>(goal_def + 0xB4);
+    const uint32_t* const avoid_p  = *reinterpret_cast<const uint32_t* const*>(query + 0x20);
+    const int32_t avoid_raw        = static_cast<int32_t>(*avoid_p);
+    const int32_t mode             = *reinterpret_cast<const int32_t*>(query);
+    const uint8_t strat_redep      = query[0x2D];
+    const int64_t heur_mul         = (strat_redep != 0u) ? 50000LL : 125000LL;
+    const int32_t map_w            = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pathfinder) + 0x4C);
+    const int32_t map_half         = map_w / 2;
+    const int32_t heur_mode        = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pathfinder) + 0x48);
+
+    // Seed start node
+    node_gen[start_id] = gen;
+    nodes[start_id] = LandNode24{ static_cast<uint16_t>(start_id), 0u, 0u, 0LL, 0LL };
+    LandHeapPush(tls.heap, 0LL, static_cast<uint32_t>(start_id));
+
+    // Mode 5 temporary state list
+    LandMode5Arr mode5_arr{ nullptr, 0, 0, g_land_default_alloc };
+    struct Mode5Guard {
+        LandMode5Arr& arr;
+        ~Mode5Guard() noexcept {
+            if (arr.data && arr.alloc) {
+                using FnAllocFree = void(__fastcall*)(void* alloc, void* ptr);
+                const auto free_fn = (*reinterpret_cast<const FnAllocFree* const*>(arr.alloc))[2];
+                free_fn(arr.alloc, arr.data);
+            }
+        }
+    };
+    Mode5Guard mode5_guard{ mode5_arr };
+    if (mode == 5) {
+        g_fn_land_build_mode5(unit_tag_pair, goal_prov, &mode5_arr);
+    }
+
+    uint8_t found_result = 0u;
+    const int64_t strat_mul = *g_land_strat_speed_mul;
+    const int64_t mode5_mul = static_cast<int64_t>(*g_land_mode5_war_mul);
+
+    while (!tls.heap.empty()) {
+        const LandHeapItem16 top = LandHeapPop(tls.heap);
+        const int32_t cur_id = static_cast<int32_t>(top.prov_id);
+        const uint8_t* const cur_prov = provs[cur_id];
+
+        if (cur_id == goal_id) {
+            if (out_path != nullptr) {
+                const int32_t out_sz = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(out_path) + 0x0C);
+                if (out_sz != 0) {
+                    const int32_t* const out_d = *reinterpret_cast<const int32_t* const*>(out_path);
+                    if (out_d[0] == cur_id) {
+                        found_result = 0u;
+                        break;
+                    }
+                }
+                g_fn_land_reconstruct(&nodes[cur_id], nodes, out_path);
+            }
+            found_result = 1u;
+            break;
+        }
+
+        closed_gen[cur_id] = gen;
+
+        if (avoid_raw > 0) {
+            uint32_t tmp_ctrl = 0u;
+            const uint32_t* const cp = g_fn_land_prov_get_ctrl(cur_prov, &tmp_ctrl);
+            const uint32_t ctrl_raw = *cp;
+            const uint32_t av_u32   = *avoid_p;
+            if (av_u32 == ctrl_raw ||
+                (av_u32 != 0u && ctrl_raw != 0u &&
+                 g_fn_land_tag_is_same(avoid_p, static_cast<int32_t>(ctrl_raw)) != 0u)) {
+                continue;
+            }
+        }
+
+        const uint8_t* const cur_def = *reinterpret_cast<const uint8_t* const*>(cur_prov + 0xB8);
+        const int32_t deg            = *reinterpret_cast<const int32_t*>(cur_def + 0x7C);
+        if (deg <= 0) continue;
+        const uint8_t* const edges_base = *reinterpret_cast<const uint8_t* const*>(cur_def + 0x70);
+        const int64_t cur_g = nodes[cur_id].g;
+
+        for (int32_t ei = 0; ei < deg; ++ei) {
+            const uint8_t* const edge = edges_base + static_cast<size_t>(ei) * 0x30u;
+            const int32_t nbr_id = *reinterpret_cast<const int32_t*>(edge + 8);
+            if (closed_gen[nbr_id] == gen) continue;
+
+            const uint8_t* const next_prov = provs[nbr_id];
+            bool can_pass = false;
+            switch (mode) {
+                case 0:
+                    can_pass = (g_fn_land_can_pass0(pathfinder, cur_prov, next_prov, edge, query) != 0u);
+                    break;
+                case 1:
+                    can_pass = (g_fn_land_can_pass1(pathfinder, cur_prov, next_prov, edge, query) != 0u);
+                    break;
+                case 2:
+                    can_pass = (g_fn_land_can_pass0(pathfinder, cur_prov, next_prov, edge, query) != 0u) &&
+                               (g_fn_land_can_pass2_extra(pathfinder, next_prov, query) != 0u);
+                    break;
+                case 3:
+                    if (g_fn_land_can_pass0(pathfinder, cur_prov, next_prov, edge, query) != 0u) {
+                        if (next_prov == goal_prov) {
+                            can_pass = true;
+                        } else if (*reinterpret_cast<const int32_t*>(unit + 8) == 1) {
+                            int64_t val = 0LL;
+                            g_fn_land_calc_case3(pathfinder, &val, reinterpret_cast<const uint32_t*>(unit + 0x1E0), next_prov);
+                            using FnUnitLimit = int64_t*(__fastcall*)(const uint8_t* u, int64_t* out);
+                            const auto lim_fn = (*reinterpret_cast<const FnUnitLimit* const*>(unit))[0xF8u / 8u];
+                            int64_t lim_buf = 0LL;
+                            const int64_t lim = *lim_fn(unit, &lim_buf);
+                            can_pass = (val <= lim);
+                        } else {
+                            const uint8_t* const u_ctry = get_country_by_raw(reinterpret_cast<const uint32_t*>(unit + 0x1E0));
+                            const uint32_t n_raw = *reinterpret_cast<const uint32_t*>(next_prov + 0x188);
+                            const uint32_t n_pair[2] = { n_raw, get_tag_idx(n_raw) };
+                            if (g_fn_land_is_at_war(u_ctry, n_pair) == 0u &&
+                                g_fn_land_prov_case3(next_prov, 1) == 0u) {
+                                can_pass = true;
+                            }
+                        }
+                    }
+                    break;
+                case 4:
+                    if (g_fn_land_can_pass0(pathfinder, cur_prov, next_prov, edge, query) != 0u) {
+                        if (next_prov == goal_prov) {
+                            can_pass = true;
+                        } else {
+                            const uint8_t* const ndef = *reinterpret_cast<const uint8_t* const*>(next_prov + 0xB8);
+                            if ((ndef[0xD2] & 1u) == 0u) {
+                                can_pass = true;
+                            } else {
+                                uint32_t tmp_c = 0u;
+                                const int32_t ctrl = *reinterpret_cast<const int32_t*>(g_fn_land_prov_get_ctrl(next_prov, &tmp_c));
+                                can_pass = (ctrl > 0);
+                            }
+                        }
+                    }
+                    break;
+                case 5:
+                    if (g_fn_land_can_pass0(pathfinder, cur_prov, next_prov, edge, query) != 0u) {
+                        const uint32_t u1d8_raw = *reinterpret_cast<const uint32_t*>(unit + 0x1D8);
+                        const uint32_t u1d8_pair[2] = { u1d8_raw, get_tag_idx(u1d8_raw) };
+                        const uint32_t g_raw = *reinterpret_cast<const uint32_t*>(goal_prov + 0x188);
+                        const uint32_t g_pair[2] = { g_raw, get_tag_idx(g_raw) };
+                        const uint8_t* const u1d8_ctry = (u1d8_pair[1] < static_cast<uint32_t>(ctry_cnt))
+                            ? all_countries[u1d8_pair[1]]
+                            : g_fn_land_get_ctry_raw(&u1d8_raw);
+                        if (g_fn_land_is_at_war(u1d8_ctry, g_pair) == 0u ||
+                            *reinterpret_cast<void* const*>(cur_prov + 0xD0) == *reinterpret_cast<void* const*>(next_prov + 0xD0)) {
+                            can_pass = true;
+                        } else {
+                            const uint8_t cur_war = g_fn_land_is_at_war(
+                                get_country_by_raw(reinterpret_cast<const uint32_t*>(cur_prov + 0x188)), u1d8_pair);
+                            const uint8_t nxt_war = g_fn_land_is_at_war(
+                                get_country_by_raw(reinterpret_cast<const uint32_t*>(next_prov + 0x188)), u1d8_pair);
+                            if (cur_war != 0u) {
+                                can_pass = (nxt_war != 0u);
+                            } else if (nxt_war == 0u) {
+                                can_pass = true;
+                            } else {
+                                void* const want_st = *reinterpret_cast<void* const*>(next_prov + 0xD0);
+                                for (int32_t mi = 0; mi < mode5_arr.size; ++mi) {
+                                    if (mode5_arr.data[mi] == want_st) {
+                                        can_pass = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                default:
+                    can_pass = false;
+                    break;
+            }
+            if (!can_pass) continue;
+
+            int64_t edge_cost = *reinterpret_cast<const int64_t*>(edge + 0x18);
+            if (edge_cost == 0LL) continue;
+
+            if (strat_redep != 0u) {
+                using FnGetArmy = void*(__fastcall*)(const uint8_t* u);
+                const auto get_army_fn = (*reinterpret_cast<const FnGetArmy* const*>(unit))[0x40u / 8u];
+                if (get_army_fn(unit) != nullptr) {
+                    int64_t spd_raw = 0LL;
+                    const int64_t base_spd = *g_fn_land_strat_speed(&spd_raw, cur_prov, next_prov, 0);
+                    const int64_t speed = FixedDiv100k(base_spd * strat_mul);
+                    if (speed != 0LL) {
+                        const uint64_t chk = static_cast<uint64_t>(edge_cost) + 0x7FFFFFFFFFFFFFFEULL;
+                        if (chk > 0xFFFFFFFFFFFFFFFCULL) {
+                            edge_cost = static_cast<int64_t>(0xFFFFFFFFu); // exact mov ebx, 0xFFFFFFFF
+                        } else {
+                            edge_cost = (edge_cost * 100000LL) / speed;
+                        }
+                    }
+                }
+            }
+
+            const int64_t base_cost = edge_cost;
+            uint32_t nbr_ctrl_tmp = 0u;
+            const uint32_t nbr_ctrl_raw = *g_fn_land_prov_get_ctrl(next_prov, &nbr_ctrl_tmp);
+            const uint32_t nbr_ctrl_idx = get_tag_idx(nbr_ctrl_raw);
+            const uint32_t nbr_ctrl_pair[2] = { nbr_ctrl_raw, nbr_ctrl_idx };
+
+            const bool same_ctrl = (nbr_ctrl_raw == unit_tag_pair[0]) ||
+                (nbr_ctrl_raw != 0u && unit_tag_pair[0] != 0u && nbr_ctrl_idx == unit_tag_pair[1]);
+            if (!same_ctrl) {
+                const bool at_war = (g_fn_land_is_at_war(unit_ctry, nbr_ctrl_pair) != 0u);
+                bool can_use = at_war;
+                if (!can_use) {
+                    const uint8_t* const* const rels = *reinterpret_cast<const uint8_t* const* const*>(unit_dip + 8);
+                    can_use = (g_fn_land_rel_can_use(rels[nbr_ctrl_idx]) != 0u);
+                }
+                if (can_use) {
+                    if (mode == 5) {
+                        edge_cost = mode5_mul * base_cost;
+                    }
+                } else {
+                    edge_cost += edge_cost;
+                }
+            }
+
+            const int64_t new_g = cur_g + edge_cost;
+            int64_t h = 0LL;
+            if (node_gen[nbr_id] == gen) {
+                if (new_g >= nodes[nbr_id].g) continue;
+                h = nodes[nbr_id].f - nodes[nbr_id].g;
+            } else {
+                const uint8_t* const ndef = *reinterpret_cast<const uint8_t* const*>(next_prov + 0xB8);
+                int32_t dx = goal_x - *reinterpret_cast<const int32_t*>(ndef + 0xB0);
+                const int32_t dy = goal_y - *reinterpret_cast<const int32_t*>(ndef + 0xB4);
+                if (dx < -map_half)      dx += map_w;
+                else if (dx > map_half)  dx -= map_w;
+                if (heur_mode == 1) {
+                    const int32_t d2 = dx * dx + dy * dy;
+                    const double d2f = static_cast<double>(d2);
+                    const int32_t dist_i = static_cast<int32_t>(std::sqrt(d2f));
+                    h = FixedDiv100k((static_cast<int64_t>(dist_i) * 100000LL) * heur_mul);
+                } else {
+                    h = static_cast<int64_t>(dx + dy) * 100000LL;
+                }
+                node_gen[nbr_id] = gen;
+                nodes[nbr_id].prov_id = static_cast<uint16_t>(nbr_id);
+            }
+
+            nodes[nbr_id].parent_id = static_cast<uint16_t>(cur_id);
+            nodes[nbr_id].g = new_g;
+            nodes[nbr_id].f = new_g + h;
+            LandHeapPush(tls.heap, new_g + h, static_cast<uint32_t>(static_cast<uint16_t>(nbr_id)));
+        }
+    }
+
+    static thread_local uint32_t tl_land_hits = 0u;
+    if ((++tl_land_hits & 31u) == 0u) {
+        g_land_astar_fast.fetch_add(32u, std::memory_order_relaxed);
+    }
+    return found_result;
+}
+
+bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_land_astar || s.near_land_astar < 5u ||
+        !g_ctx.gamestate_slot || !g_ctx.off_gs_tag_to_idx || !g_ctx.off_gs_countries) {
+        return false;
+    }
+
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_land_astar);
+    constexpr size_t kScanLen = 0xDE0u;
+    uint8_t probe[16]{};
+    if (!eng::patch::SafeReadBytes(reinterpret_cast<uintptr_t>(fn), probe, sizeof(probe))) {
+        return false;
+    }
+
+    auto read_call_at = [&](size_t start, size_t end, std::vector<uintptr_t>& out_calls) {
+        for (size_t off = start; off < end;) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, end - off);
+            if (ins.len == 0u) break;
+            if (ins.is_direct_call_rel32) {
+                const uintptr_t tgt = reinterpret_cast<uintptr_t>(fn + off + ins.len) +
+                                      static_cast<ptrdiff_t>(ins.rel32);
+                out_calls.push_back(tgt);
+            }
+            off += ins.len;
+        }
+    };
+
+    // 1. Precheck: first direct call in prologue [0..0x60)
+    std::vector<uintptr_t> tmp;
+    read_call_at(0u, 0x60u, tmp);
+    if (tmp.empty()) return false;
+    const uintptr_t addr_precheck = tmp[0];
+
+    // 2. Find `cmp dword ptr [r12], 5` (41 83 3C 24 05) -> g_land_default_alloc (prior LEA) & build_mode5 (next CALL)
+    uintptr_t addr_def_alloc   = 0u;
+    uintptr_t addr_build_mode5 = 0u;
+    uintptr_t addr_prov_ctrl   = 0u;
+    uintptr_t addr_tag_same    = 0u;
+    uintptr_t addr_strat_spd   = 0u;
+    uintptr_t addr_strat_mul   = 0u;
+    uintptr_t addr_mode5_mul   = 0u;
+    uintptr_t addr_reconstruct = 0u;
+    uint32_t  jt_rva           = 0u;
+    size_t    off_closed_set   = 0u;
+    size_t    off_strat_mul    = 0u;
+
+    for (size_t off = 0u; off + 16u < kScanLen;) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, kScanLen - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+
+        // `lea rax, [rip+disp]` right before `cmp dword ptr [r12], 5`
+        if (!addr_build_mode5 && ins.len == 5u &&
+            p[0] == 0x41u && p[1] == 0x83u && p[2] == 0x3Cu && p[3] == 0x24u && p[4] == 0x05u) {
+            // Backscan up to 24B for `lea rax, [rip+disp32]` (48 8D 05)
+            for (size_t b = (off >= 24u ? off - 24u : 0u); b + 7u <= off; ++b) {
+                if (fn[b] == 0x48u && fn[b + 1u] == 0x8Du && fn[b + 2u] == 0x05u) {
+                    int32_t disp = 0;
+                    std::memcpy(&disp, fn + b + 3u, 4u);
+                    addr_def_alloc = reinterpret_cast<uintptr_t>(fn + b + 7u) + static_cast<ptrdiff_t>(disp);
+                }
+            }
+            tmp.clear();
+            read_call_at(off + 5u, std::min<size_t>(off + 40u, kScanLen), tmp);
+            if (!tmp.empty()) addr_build_mode5 = tmp[0];
+        }
+
+        // `mov byte ptr [r15+r9], 1` (43 C6 04 0F 01) -> prov_get_ctrl + tag_is_same right after
+        if (!off_closed_set && ins.len == 5u &&
+            p[0] == 0x43u && p[1] == 0xC6u && p[2] == 0x04u && p[3] == 0x0Fu && p[4] == 0x01u) {
+            off_closed_set = off;
+            tmp.clear();
+            read_call_at(off + 5u, std::min<size_t>(off + 0x55u, kScanLen), tmp);
+            if (tmp.size() >= 2u) {
+                addr_prov_ctrl = tmp[0];
+                addr_tag_same  = tmp[1];
+            }
+        }
+
+        // Jump table load: `mov ecx, dword ptr [r10 + rax*4 + disp32]` (41 8B 8C 82 <disp32>)
+        if (!jt_rva && ins.len == 8u &&
+            p[0] == 0x41u && p[1] == 0x8Bu && p[2] == 0x8Cu && p[3] == 0x82u) {
+            std::memcpy(&jt_rva, p + 4u, 4u);
+        }
+
+        // `imul rcx, qword ptr [rip + disp32]` (48 0F AF 0D <disp32>)
+        if (!addr_strat_mul && ins.len == 8u &&
+            p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x0Du) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 4u, 4u);
+            addr_strat_mul = reinterpret_cast<uintptr_t>(fn + off + 8u) + static_cast<ptrdiff_t>(disp);
+            off_strat_mul  = off;
+            // Preceding call is calc_strat_speed (`call rel32` 8 bytes earlier: 5B call + 3B `mov rcx,[rax]`)
+            if (off >= 8u && fn[off - 8u] == 0xE8u) {
+                int32_t rel = 0;
+                std::memcpy(&rel, fn + off - 7u, 4u);
+                addr_strat_spd = reinterpret_cast<uintptr_t>(fn + off - 3u) + static_cast<ptrdiff_t>(rel);
+            }
+        }
+
+        // `movsxd rbx, dword ptr [rip + disp32]` (48 63 1D <disp32>)
+        if (!addr_mode5_mul && off_strat_mul != 0u && ins.len == 7u &&
+            p[0] == 0x48u && p[1] == 0x63u && p[2] == 0x1Du) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 3u, 4u);
+            addr_mode5_mul = reinterpret_cast<uintptr_t>(fn + off + 7u) + static_cast<ptrdiff_t>(disp);
+        }
+
+        // `call rel32; mov bl, 1` (E8 xx xx xx xx B3 01) -> reconstruct_path
+        if (!addr_reconstruct && ins.is_direct_call_rel32 && off + 7u <= kScanLen &&
+            p[5] == 0xB3u && p[6] == 0x01u) {
+            addr_reconstruct = reinterpret_cast<uintptr_t>(fn + off + 5u) + static_cast<ptrdiff_t>(ins.rel32);
+        }
+
+        off += ins.len;
+    }
+
+    if (!addr_precheck || !addr_def_alloc || !addr_build_mode5 || !addr_prov_ctrl || !addr_tag_same ||
+        !jt_rva || !addr_strat_spd || !addr_strat_mul || !addr_mode5_mul || !addr_reconstruct) {
+        return false;
+    }
+
+    // 3. Read 6-entry switch jump table (cases 0..5)
+    uint32_t jt[6]{};
+    if (!eng::patch::SafeReadBytes(host_base + jt_rva, jt, sizeof(jt))) {
+        return false;
+    }
+    for (int i = 0; i < 6; ++i) {
+        if (jt[i] < s.rva_land_astar || jt[i] >= s.rva_land_astar + kScanLen) return false;
+    }
+
+    auto calls_in_case = [&](int ci, size_t max_len) -> std::vector<uintptr_t> {
+        std::vector<uintptr_t> v;
+        const size_t st = jt[ci] - s.rva_land_astar;
+        const size_t en = std::min<size_t>(st + max_len, kScanLen);
+        read_call_at(st, en, v);
+        return v;
+    };
+
+    const auto c0 = calls_in_case(0, 0x20u);
+    const auto c1 = calls_in_case(1, 0x20u);
+    const auto c2 = calls_in_case(2, 0x40u);
+    const auto c3 = calls_in_case(3, 0xD0u);
+    if (c0.size() < 1u || c1.size() < 1u || c2.size() < 2u || c3.size() < 6u) {
+        return false;
+    }
+    if (c2[0] != c0[0] || c3[0] != c0[0]) {
+        return false;
+    }
+
+    const uintptr_t addr_can_pass0  = c0[0];
+    const uintptr_t addr_can_pass1  = c1[0];
+    const uintptr_t addr_can_pass2x = c2[1];
+    const uintptr_t addr_calc_case3 = c3[1];
+    const uintptr_t addr_get_ctry   = c3[2];
+    const uintptr_t addr_get_tidx   = c3[3];
+    const uintptr_t addr_is_at_war  = c3[4];
+    const uintptr_t addr_prov_case3 = c3[5];
+
+    // 4. Find rel_can_use_path: call immediately after is_at_war in [off_strat_mul..off_strat_mul+0x150)
+    uintptr_t addr_rel_can_use = 0u;
+    tmp.clear();
+    read_call_at(off_strat_mul, std::min<size_t>(off_strat_mul + 0x150u, kScanLen), tmp);
+    for (size_t i = 0u; i + 1u < tmp.size(); ++i) {
+        if (tmp[i] == addr_is_at_war) {
+            addr_rel_can_use = tmp[i + 1u];
+            break;
+        }
+    }
+    if (!addr_rel_can_use) {
+        return false;
+    }
+
+    g_fn_land_precheck        = reinterpret_cast<FnLandPrecheck>(addr_precheck);
+    g_fn_land_build_mode5     = reinterpret_cast<FnLandBuildMode5>(addr_build_mode5);
+    g_fn_land_prov_get_ctrl   = reinterpret_cast<FnLandProvGetCtrl>(addr_prov_ctrl);
+    g_fn_land_tag_is_same     = reinterpret_cast<FnLandTagIsSame>(addr_tag_same);
+    g_fn_land_can_pass0       = reinterpret_cast<FnLandCanPassEdge>(addr_can_pass0);
+    g_fn_land_can_pass1       = reinterpret_cast<FnLandCanPassEdge>(addr_can_pass1);
+    g_fn_land_can_pass2_extra = reinterpret_cast<FnLandCanPassCase2>(addr_can_pass2x);
+    g_fn_land_calc_case3      = reinterpret_cast<FnLandCalcCase3>(addr_calc_case3);
+    g_fn_land_get_ctry_raw    = reinterpret_cast<FnLandGetCtryRaw>(addr_get_ctry);
+    g_fn_land_get_tag_idx     = reinterpret_cast<FnLandGetTagIdx>(addr_get_tidx);
+    g_fn_land_is_at_war       = reinterpret_cast<FnLandIsAtWar>(addr_is_at_war);
+    g_fn_land_prov_case3      = reinterpret_cast<FnLandProvCase3>(addr_prov_case3);
+    g_fn_land_strat_speed     = reinterpret_cast<FnLandStratSpeed>(addr_strat_spd);
+    g_fn_land_rel_can_use     = reinterpret_cast<FnLandRelCanUse>(addr_rel_can_use);
+    g_fn_land_reconstruct     = reinterpret_cast<FnLandReconstruct>(addr_reconstruct);
+    g_land_default_alloc      = reinterpret_cast<void*>(addr_def_alloc);
+    g_land_strat_speed_mul    = reinterpret_cast<const int64_t*>(addr_strat_mul);
+    g_land_mode5_war_mul      = reinterpret_cast<const int32_t*>(addr_mode5_mul);
+    return true;
+}
+
+// ============================================================================
+// Wave E2 — P1: CArmy::CalcOrgRegain Unconditional CTriggerScope Skip (0x0CE4AE5)
+// Checks state->dynamic_modifiers ([rbx+0x7b0], count [rbx+0x7bc]) for any
+// entry matching org_dyn_mod_id (0x4D) BEFORE constructing CTriggerScope.
+// Preserves rbx, rcx, rdi, rsi, rbp, rsp, r12-r15; uses only scratch regs.
+// ============================================================================
+size_t EmitOrgRegainScopeSkipStubBytes(
+    uint8_t* out, size_t cap, uintptr_t stub_base,
+    uintptr_t skip_dst, uintptr_t resume_dst, uint8_t mod_id, uintptr_t shards_addr) noexcept {
+    if (!out || cap < 160u || mod_id > 0x7Fu) return 0u;
+    size_t pos = 0u;
+    auto emit = [&](const uint8_t* b, size_t n) noexcept -> bool {
+        if (pos + n > cap) return false;
+        std::memcpy(out + pos, b, n);
+        pos += n;
+        return true;
+    };
+    auto emit_jmp32 = [&](uintptr_t target) noexcept -> bool {
+        if (pos + 5u > cap) return false;
+        const int64_t rel = static_cast<int64_t>(target) - static_cast<int64_t>(stub_base + pos + 5u);
+        if (rel < -0x7FFF0000LL || rel > 0x7FFF0000LL) return false;
+        out[pos] = 0xE9u;
+        const int32_t r32 = static_cast<int32_t>(rel);
+        std::memcpy(out + pos + 1u, &r32, 4u);
+        pos += 5u;
+        return true;
+    };
+
+    static constexpr uint8_t kHead[] = {
+        0x8B, 0x83, 0xBC, 0x07, 0x00, 0x00, // mov eax, dword ptr [rbx + 0x7bc]
+        0x85, 0xC0,                         // test eax, eax
+        0x7E, 0x00                          // jle .skip_scope
+    };
+    if (!emit(kHead, sizeof(kHead))) return 0u;
+    const size_t fix_jle_skip = pos - 1u;
+
+    static constexpr uint8_t kOuterInit[] = {
+        0x4C, 0x8B, 0x83, 0xB0, 0x07, 0x00, 0x00, // mov r8, qword ptr [rbx + 0x7b0]
+        0x41, 0x89, 0xC1                          // mov r9d, eax
+    };
+    if (!emit(kOuterInit, sizeof(kOuterInit))) return 0u;
+    const size_t lbl_outer = pos;
+
+    static constexpr uint8_t kOuterBody1[] = {
+        0x49, 0x8B, 0x50, 0x18,                   // mov rdx, qword ptr [r8 + 0x18]
+        0x48, 0x85, 0xD2,                         // test rdx, rdx
+        0x74, 0x00                                // je .next_outer
+    };
+    if (!emit(kOuterBody1, sizeof(kOuterBody1))) return 0u;
+    const size_t fix_je_next = pos - 1u;
+
+    static constexpr uint8_t kOuterBody2[] = {
+        0x44, 0x8B, 0x9A, 0xC4, 0x01, 0x00, 0x00, // mov r11d, dword ptr [rdx + 0x1c4]
+        0x45, 0x85, 0xDB,                         // test r11d, r11d
+        0x7E, 0x00                                // jle .next_outer
+    };
+    if (!emit(kOuterBody2, sizeof(kOuterBody2))) return 0u;
+    const size_t fix_jle_next = pos - 1u;
+
+    static constexpr uint8_t kInnerInit[] = {
+        0x4C, 0x8B, 0x92, 0xB8, 0x01, 0x00, 0x00  // mov r10, qword ptr [rdx + 0x1b8]
+    };
+    if (!emit(kInnerInit, sizeof(kInnerInit))) return 0u;
+    const size_t lbl_inner = pos;
+
+    const uint8_t kCmpMod[] = {
+        0x41, 0x83, 0x3A, mod_id,                 // cmp dword ptr [r10], mod_id
+        0x74, 0x00                                // je .need_scope
+    };
+    if (!emit(kCmpMod, sizeof(kCmpMod))) return 0u;
+    const size_t fix_je_need = pos - 1u;
+
+    static constexpr uint8_t kInnerStep[] = {
+        0x49, 0x81, 0xC2, 0xD8, 0x00, 0x00, 0x00, // add r10, 0xd8
+        0x41, 0xFF, 0xCB,                         // dec r11d
+        0x75, 0x00                                // jnz .inner
+    };
+    if (!emit(kInnerStep, sizeof(kInnerStep))) return 0u;
+    {
+        const int64_t back = static_cast<int64_t>(lbl_inner) - static_cast<int64_t>(pos);
+        if (back < -128 || back > 127) return 0u;
+        out[pos - 1u] = static_cast<uint8_t>(static_cast<int8_t>(back));
+    }
+
+    const size_t lbl_next_outer = pos;
+    {
+        const int64_t d1 = static_cast<int64_t>(lbl_next_outer) - static_cast<int64_t>(fix_je_next + 1u);
+        const int64_t d2 = static_cast<int64_t>(lbl_next_outer) - static_cast<int64_t>(fix_jle_next + 1u);
+        if (d1 < -128 || d1 > 127 || d2 < -128 || d2 > 127) return 0u;
+        out[fix_je_next]  = static_cast<uint8_t>(static_cast<int8_t>(d1));
+        out[fix_jle_next] = static_cast<uint8_t>(static_cast<int8_t>(d2));
+    }
+
+    static constexpr uint8_t kOuterStep[] = {
+        0x49, 0x83, 0xC0, 0x40,                   // add r8, 0x40
+        0x41, 0xFF, 0xC9,                         // dec r9d
+        0x75, 0x00                                // jnz .outer
+    };
+    if (!emit(kOuterStep, sizeof(kOuterStep))) return 0u;
+    {
+        const int64_t back = static_cast<int64_t>(lbl_outer) - static_cast<int64_t>(pos);
+        if (back < -128 || back > 127) return 0u;
+        out[pos - 1u] = static_cast<uint8_t>(static_cast<int8_t>(back));
+    }
+
+    const size_t lbl_skip_scope = pos;
+    {
+        const int64_t d0 = static_cast<int64_t>(lbl_skip_scope) - static_cast<int64_t>(fix_jle_skip + 1u);
+        if (d0 < -128 || d0 > 127) return 0u;
+        out[fix_jle_skip] = static_cast<uint8_t>(static_cast<int8_t>(d0));
+    }
+    if (shards_addr != 0u) {
+        static constexpr uint8_t kShardHead[] = {
+            0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00, // mov eax, dword ptr gs:[0x48]
+            0xC1, 0xE8, 0x02,                               // shr eax, 2
+            0x83, 0xE0, 0x0F,                               // and eax, 15
+            0x48, 0xC1, 0xE0, 0x06,                         // shl rax, 6
+            0x48, 0xBA                                      // movabs rdx, shards_addr
+        };
+        if (!emit(kShardHead, sizeof(kShardHead))) return 0u;
+        if (pos + 12u > cap) return 0u;
+        std::memcpy(out + pos, &shards_addr, 8u);
+        pos += 8u;
+        static constexpr uint8_t kShardInc[] = { 0x48, 0xFF, 0x04, 0x02 }; // inc qword ptr [rdx + rax]
+        if (!emit(kShardInc, sizeof(kShardInc))) return 0u;
+    }
+    if (!emit_jmp32(skip_dst)) return 0u;
+
+    const size_t lbl_need_scope = pos;
+    {
+        const int64_t dn = static_cast<int64_t>(lbl_need_scope) - static_cast<int64_t>(fix_je_need + 1u);
+        if (dn < -128 || dn > 127) return 0u;
+        out[fix_je_need] = static_cast<uint8_t>(static_cast<int8_t>(dn));
+    }
+    static constexpr uint8_t kOrigLea[] = { 0x48, 0x8D, 0x8D, 0xB0, 0x05, 0x00, 0x00 }; // lea rcx, [rbp + 0x5b0]
+    if (!emit(kOrigLea, sizeof(kOrigLea))) return 0u;
+    if (!emit_jmp32(resume_dst)) return 0u;
+    return pos;
+}
+
+bool InstallOrgRegainScopeSkipStub(
+    uintptr_t host_base, uint32_t rva_site, uint32_t rva_skip, uint32_t mod_id) noexcept {
+    if (!rva_site || !rva_skip || mod_id == 0u || mod_id > 0x7Fu) return false;
+    const uintptr_t site       = host_base + rva_site;
+    const uintptr_t skip_dst   = host_base + rva_skip;
+    const uintptr_t resume_dst = site + 7u;
+    static constexpr uint8_t kExp7[7] = { 0x48, 0x8D, 0x8D, 0xB0, 0x05, 0x00, 0x00 };
+
+    bool is_near = false;
+    auto* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 160u, &is_near));
+    if (!stub || !is_near) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    const size_t nbytes = EmitOrgRegainScopeSkipStubBytes(
+        stub, 160u, reinterpret_cast<uintptr_t>(stub), skip_dst, resume_dst,
+        static_cast<uint8_t>(mod_id), reinterpret_cast<uintptr_t>(g_e2_org_skip_shards));
+    if (nbytes == 0u) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    const bool ok = eng::patch::InstallRawNear5Jump("HOI4_OrgRegainScopeSkip", site, kExp7, sizeof(kExp7), stub);
+    if (!ok) eng::patch::SealNearPool();
+    return ok;
+}
+
+// ============================================================================
+// Wave E2 — P2a: Player Frontline Dead Debug Loop Skip (0x01574B45..0x015756DC)
+// Runtime-verifies 0x001542E0 starts with ret / ret 0 before bypassing the
+// 2,967-byte zero-side-effect std::string formatting loop.
+// ============================================================================
+bool InstallFrontlineDbgSkipStub(
+    uintptr_t host_base, uint32_t rva_start, uint32_t rva_end, uint32_t rva_stub) noexcept {
+    if (!rva_start || !rva_end || !rva_stub || rva_end <= rva_start) return false;
+    const uint8_t* const sp = reinterpret_cast<const uint8_t*>(host_base + rva_stub);
+    if (!(sp[0] == 0xC3u || (sp[0] == 0xC2u && sp[1] == 0x00u && sp[2] == 0x00u))) {
+        return false;
+    }
+    const uintptr_t site = host_base + rva_start;
+    const uintptr_t dst  = host_base + rva_end;
+    const uint8_t* const p = reinterpret_cast<const uint8_t*>(site);
+    if (p[0] != 0x48u || p[1] != 0x8Bu || p[2] != 0x0Du || p[7] != 0xE8u) {
+        return false;
+    }
+    uint8_t exp7[7]{};
+    std::memcpy(exp7, p, 7u);
+
+    bool is_near = false;
+    auto* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(site, 32u, &is_near));
+    if (!stub || !is_near) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    // movabs rax, &g_e2_frt_dbg_skip; inc qword ptr [rax]; jmp dst
+    const uintptr_t ctr_addr = reinterpret_cast<uintptr_t>(&g_e2_frt_dbg_skip);
+    stub[0] = 0x48u; stub[1] = 0xB8u;
+    std::memcpy(stub + 2u, &ctr_addr, 8u);
+    stub[10] = 0x48u; stub[11] = 0xFFu; stub[12] = 0x00u;
+    const int64_t rel = static_cast<int64_t>(dst) - static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub) + 18u);
+    if (rel < -0x7FFF0000LL || rel > 0x7FFF0000LL) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    stub[13] = 0xE9u;
+    const int32_t r32 = static_cast<int32_t>(rel);
+    std::memcpy(stub + 14u, &r32, 4u);
+
+    const bool ok = eng::patch::InstallRawNear5Jump("HOI4_FrontlineDbgSkip", site, exp7, sizeof(exp7), stub);
+    if (!ok) eng::patch::SealNearPool();
+    return ok;
+}
+
+// ============================================================================
+// Wave E2 — P2b: CRefPtr::_pPtr Zero-Frame Guarded Fast Patch (0x1564CD0/D50)
+// Replaces 18-byte prologue (push rbx; sub rsp, 0x30; cmp [flag], 0; mov rbx, rcx; je)
+// with zero-frame inline fastpath:
+//   cmp byte ptr [g_assert_enabled], 0; jne +4; mov rax, [rcx]; ret; jmp slow_stub
+// Preserves 100% vanilla assert path if -debug ever enables g_assert_enabled!
+// ============================================================================
+bool InstallRefPtrFastPatch(
+    const char* name, uintptr_t host_base, uint32_t fn_rva, uint32_t flag_rva) noexcept {
+    if (!fn_rva || !flag_rva) return false;
+    const uintptr_t fn_addr = host_base + fn_rva;
+    const uint8_t* const p = reinterpret_cast<const uint8_t*>(fn_addr);
+    if (p[0] != 0x40u || p[1] != 0x53u ||
+        p[2] != 0x48u || p[3] != 0x83u || p[4] != 0xECu || p[5] != 0x30u ||
+        p[6] != 0x80u || p[7] != 0x3Du || p[12] != 0x00u ||
+        p[13] != 0x48u || p[14] != 0x8Bu || p[15] != 0xD9u ||
+        p[16] != 0x74u || p[17] != 0x5Du) {
+        return false;
+    }
+    int32_t orig_disp = 0;
+    std::memcpy(&orig_disp, p + 8u, 4u);
+    const int64_t check_flag = static_cast<int64_t>(fn_rva + 13u) + static_cast<int64_t>(orig_disp);
+    if (check_flag != static_cast<int64_t>(flag_rva)) return false;
+
+    const int64_t new_disp64 = static_cast<int64_t>(orig_disp) + 6LL;
+    if (new_disp64 < -0x7FFF0000LL || new_disp64 > 0x7FFF0000LL) return false;
+
+    bool is_near = false;
+    auto* stub = static_cast<uint8_t*>(eng::patch::AllocNearStubForAnchor(fn_addr, 32u, &is_near));
+    if (!stub || !is_near) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    // Slow stub: push rbx; sub rsp, 0x30; mov rbx, rcx; jmp fn_addr + 18
+    static constexpr uint8_t kSlowHead[9] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9
+    };
+    std::memcpy(stub, kSlowHead, sizeof(kSlowHead));
+    const int64_t rel_back = static_cast<int64_t>(fn_addr + 18u) -
+                             static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub) + 14u);
+    if (rel_back < -0x7FFF0000LL || rel_back > 0x7FFF0000LL) {
+        eng::patch::SealNearPool();
+        return false;
+    }
+    stub[9] = 0xE9u;
+    const int32_t rb32 = static_cast<int32_t>(rel_back);
+    std::memcpy(stub + 10u, &rb32, 4u);
+    eng::patch::SealNearPool(); // Strict W^X: RX BEFORE patching live function!
+
+    const int64_t rel_stub = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) -
+                             static_cast<int64_t>(fn_addr + 18u);
+    if (rel_stub < -0x7FFF0000LL || rel_stub > 0x7FFF0000LL) return false;
+
+    uint8_t exp18[18]{};
+    std::memcpy(exp18, p, 18u);
+    uint8_t pat18[18]{};
+    pat18[0] = 0x80u; pat18[1] = 0x3Du;
+    const int32_t nd32 = static_cast<int32_t>(new_disp64);
+    std::memcpy(pat18 + 2u, &nd32, 4u);
+    pat18[6]  = 0x00u; // cmp byte ptr [g_assert_enabled], 0
+    pat18[7]  = 0x75u; pat18[8] = 0x04u; // jne +4 -> pat18[13]
+    pat18[9]  = 0x48u; pat18[10] = 0x8Bu; pat18[11] = 0x01u; // mov rax, [rcx]
+    pat18[12] = 0xC3u; // ret
+    pat18[13] = 0xE9u;
+    const int32_t rs32 = static_cast<int32_t>(rel_stub);
+    std::memcpy(pat18 + 14u, &rs32, 4u);
+
+    return eng::patch::InstallCodeBytesPatch(name, fn_addr, exp18, pat18, sizeof(exp18));
+}
+
+// ============================================================================
+// Wave E2 — P4: Supply Country Consumer-to-Province Distribution (0x012B6200)
+// 100% bit-exact zero-idiv fastpath + inlined tag_to_idx + exact tail order!
+// ============================================================================
+constexpr int64_t kE2FixedOne     = 100000LL;
+constexpr int64_t kE2SafeMulLimit = 92233720368547LL; // INT64_MAX / 100000
+
+__forceinline int64_t ComputeSupCtry2RatioExact(
+    int64_t rcx, int64_t r8, int64_t sub_val, bool& fast_div) noexcept {
+    if (static_cast<uint64_t>(rcx) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
+        fast_div = true;
+        return kE2FixedOne; // Vanilla: rdi = 0xFFFFFFFF -> cmovg rdi, 0x186A0 => 100000
+    }
+    if (rcx == 0LL) {
+        fast_div = true;
+        return 0LL;
+    }
+    if ((rcx > 0LL && r8 > 0LL && rcx >= r8 && rcx <= kE2SafeMulLimit) ||
+        (sub_val == 0LL && rcx < 0LL && rcx >= -kE2SafeMulLimit)) {
+        fast_div = true;
+        return kE2FixedOne;
+    }
+    fast_div = false;
+    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(rcx) * 100000ULL);
+    int64_t ratio = prod / r8;
+    if (ratio > kE2FixedOne) ratio = kE2FixedOne;
+    return ratio;
+}
+
+__forceinline int64_t MulDiv100kMagicExact(int64_t a, int64_t b) noexcept {
+    if (a == kE2FixedOne && b >= -kE2SafeMulLimit && b <= kE2SafeMulLimit) {
+        return b;
+    }
+    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
+    const int64_t hi   = __mulh(prod, 0x29F16B11C6D1E109LL);
+    const int64_t s    = hi >> 14;
+    return s + static_cast<int64_t>(static_cast<uint64_t>(s) >> 63);
+}
+
+__forceinline int64_t CanonicalTagKey64(uint32_t raw_tag, const int32_t* tag_to_idx) noexcept {
+    if (raw_tag == 0u) return (1LL << 33);
+    if (tag_to_idx != nullptr) return static_cast<int64_t>(tag_to_idx[static_cast<int32_t>(raw_tag)]);
+    return static_cast<int64_t>(raw_tag) | (1LL << 32);
+}
+
+thread_local std::vector<int64_t> t_sup_c2_keys;
+thread_local uint32_t t_e2_sup_c2_batch = 0u;
+
+struct SupCtry2HelperCtx {
+    const uint8_t* tag_ptr;
+    uint8_t*       elem;
+    uint8_t*       self;
+    const int64_t* local_factor_ptr;
+};
+
+void __fastcall DetourSupplyCtry2Prov(uint8_t* self) noexcept {
+    uint8_t* const sup_obj = *reinterpret_cast<uint8_t* const*>(self + 0x80);
+    *reinterpret_cast<uint32_t*>(self + 0x2C) = 0u;
+    const uint8_t* const tag_ptr = *reinterpret_cast<const uint8_t* const*>(self + 0x78) + 8;
+
+    uint8_t* elem = *reinterpret_cast<uint8_t* const*>(sup_obj + 0xB8);
+    const int32_t elem_cnt = *reinterpret_cast<const int32_t*>(sup_obj + 0xC4);
+    if (elem_cnt <= 0) return;
+
+    const uint8_t* const gs = g_ctx.gamestate_slot ? *g_ctx.gamestate_slot : nullptr;
+    const int32_t* const tag_to_idx = gs
+        ? *reinterpret_cast<const int32_t* const*>(gs + g_ctx.off_gs_tag_to_idx)
+        : nullptr;
+    const int64_t mul_val = *g_sup_ctry2_mul_slot;
+
+    using FnAlloc   = void*(__fastcall*)(void* alloc, size_t bytes, size_t align);
+    using FnDealloc = void(__fastcall*)(void* alloc, void* ptr);
+
+    uint32_t local_fast = 0u;
+    uint8_t* const elem_end = elem + static_cast<int64_t>(elem_cnt) * 0xE8;
+    for (; elem != elem_end; elem += 0xE8) {
+        const int64_t rcx     = *reinterpret_cast<const int64_t*>(elem + 0x38);
+        const int64_t sub_val = *reinterpret_cast<const int64_t*>(elem + 0x40);
+        const int64_t r8      = rcx - sub_val;
+        if (r8 == 0LL) continue;
+
+        bool fast_div = false;
+        const int64_t ratio = ComputeSupCtry2RatioExact(rcx, r8, sub_val, fast_div);
+        if (fast_div) ++local_fast;
+
+        const uint8_t* cons = *reinterpret_cast<const uint8_t* const*>(elem + 0xD0);
+        const int32_t cons_cnt = *reinterpret_cast<const int32_t*>(elem + 0xDC);
+        if (cons_cnt > 0) {
+            uint8_t* arr_data = *reinterpret_cast<uint8_t**>(elem + 0xB8);
+            int32_t  arr_cap  = *reinterpret_cast<int32_t*>(elem + 0xC0);
+            int32_t  arr_sz   = *reinterpret_cast<int32_t*>(elem + 0xC4);
+
+            int64_t  stack_keys[32];
+            int64_t* keys = stack_keys;
+            int32_t  keys_cap = 32;
+            if (arr_sz > 32) {
+                if (t_sup_c2_keys.size() < static_cast<size_t>(arr_sz + cons_cnt)) {
+                    t_sup_c2_keys.resize(static_cast<size_t>(arr_sz + cons_cnt));
+                }
+                keys = t_sup_c2_keys.data();
+                keys_cap = static_cast<int32_t>(t_sup_c2_keys.size());
+            }
+            for (int32_t i = 0; i < arr_sz; ++i) {
+                const uint32_t etag = *reinterpret_cast<const uint32_t*>(arr_data + static_cast<size_t>(i) * 0x30u);
+                keys[i] = CanonicalTagKey64(etag, tag_to_idx);
+            }
+
+            const uint8_t* const cons_end = cons + static_cast<int64_t>(cons_cnt) * 0x28;
+            for (; cons != cons_end; cons += 0x28) {
+                const uint32_t raw_tag = *reinterpret_cast<const uint32_t*>(cons + 0x04);
+                const int64_t  ckey    = CanonicalTagKey64(raw_tag, tag_to_idx);
+
+                int32_t found_idx = -1;
+                for (int32_t i = 0; i < arr_sz; ++i) {
+                    if (keys[i] == ckey) {
+                        found_idx = i;
+                        break;
+                    }
+                }
+
+                uint8_t* slot = nullptr;
+                if (found_idx >= 0) {
+                    slot = arr_data + static_cast<size_t>(found_idx) * 0x30u;
+                } else {
+                    if (arr_sz == arr_cap) {
+                        int32_t new_cap = static_cast<int32_t>(static_cast<float>(arr_cap) * 1.5f);
+                        if (arr_sz + 1 > new_cap) new_cap = arr_sz + 1;
+                        void* const alloc = *reinterpret_cast<void* const*>(elem + 0xC8);
+                        const auto vtbl   = *reinterpret_cast<const uintptr_t* const*>(alloc);
+                        auto* const new_buf = static_cast<uint8_t*>(
+                            reinterpret_cast<FnAlloc>(vtbl[1])(alloc, static_cast<size_t>(new_cap) * 0x30u, 8u));
+                        uint8_t* const dst = new_buf + static_cast<size_t>(arr_sz) * 0x30u;
+                        *reinterpret_cast<uint32_t*>(dst + 0x00) = raw_tag;
+                        *reinterpret_cast<uint32_t*>(dst + 0x04) = 0u;
+                        *reinterpret_cast<int64_t*>(dst + 0x08)  = 0LL;
+                        *reinterpret_cast<int64_t*>(dst + 0x10)  = 0LL;
+                        *reinterpret_cast<int64_t*>(dst + 0x18)  = 0LL;
+                        *reinterpret_cast<int64_t*>(dst + 0x20)  = kE2FixedOne;
+                        *reinterpret_cast<int64_t*>(dst + 0x28)  = 0LL;
+                        if (arr_sz > 0) {
+                            std::memcpy(new_buf, arr_data, static_cast<size_t>(arr_sz) * 0x30u);
+                        }
+                        *reinterpret_cast<int32_t*>(elem + 0xC4) = 0;
+                        reinterpret_cast<FnDealloc>(vtbl[2])(alloc, arr_data);
+                        arr_data = new_buf;
+                        arr_cap  = new_cap;
+                        *reinterpret_cast<uint8_t**>(elem + 0xB8) = arr_data;
+                        *reinterpret_cast<int32_t*>(elem + 0xC0)  = arr_cap;
+                        *reinterpret_cast<int32_t*>(elem + 0xC4)  = arr_sz + 1;
+                    } else {
+                        uint8_t* const dst = arr_data + static_cast<size_t>(arr_sz) * 0x30u;
+                        *reinterpret_cast<uint32_t*>(dst + 0x00) = raw_tag;
+                        *reinterpret_cast<uint32_t*>(dst + 0x04) = 0u;
+                        *reinterpret_cast<int64_t*>(dst + 0x08)  = 0LL;
+                        *reinterpret_cast<int64_t*>(dst + 0x10)  = 0LL;
+                        *reinterpret_cast<int64_t*>(dst + 0x18)  = 0LL;
+                        *reinterpret_cast<int64_t*>(dst + 0x20)  = kE2FixedOne;
+                        *reinterpret_cast<int64_t*>(dst + 0x28)  = 0LL;
+                        *reinterpret_cast<int32_t*>(elem + 0xC4) = arr_sz + 1;
+                    }
+                    if (arr_sz >= keys_cap) {
+                        const size_t want = static_cast<size_t>(arr_sz) + 32u;
+                        if (keys == stack_keys) {
+                            t_sup_c2_keys.assign(stack_keys, stack_keys + arr_sz);
+                        }
+                        t_sup_c2_keys.resize(want);
+                        keys     = t_sup_c2_keys.data();
+                        keys_cap = static_cast<int32_t>(t_sup_c2_keys.size());
+                    }
+                    keys[arr_sz] = ckey;
+                    slot = arr_data + static_cast<size_t>(arr_sz) * 0x30u;
+                    ++arr_sz;
+                }
+
+                const int64_t cval  = *reinterpret_cast<const int64_t*>(cons + 0x18);
+                const int64_t delta = MulDiv100kMagicExact(ratio, cval);
+                *reinterpret_cast<int64_t*>(slot + 0x08) += delta;
+            }
+        }
+
+        const int64_t base_v = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(elem + 0x90));
+        const int64_t tmp    = static_cast<int64_t>(static_cast<uint64_t>(base_v) * static_cast<uint64_t>(mul_val));
+        const int64_t scaled = static_cast<int64_t>(static_cast<uint64_t>(tmp) * 100000ULL);
+        const int64_t hi     = __mulh(scaled, 0x29F16B11C6D1E109LL);
+        const int64_t s      = hi >> 14;
+        const int64_t local_factor = (s + static_cast<int64_t>(static_cast<uint64_t>(s) >> 63)) + kE2FixedOne;
+
+        SupCtry2HelperCtx ctx{ tag_ptr, elem, self, &local_factor };
+        uint8_t* slot = *reinterpret_cast<uint8_t**>(elem + 0xB8);
+        const int32_t final_sz = *reinterpret_cast<const int32_t*>(elem + 0xC4);
+        uint8_t* const slot_end = slot + static_cast<int64_t>(final_sz) * 0x30;
+        for (; slot != slot_end; slot += 0x30) {
+            g_fn_sup_ctry2_helper(&ctx, slot);
+        }
+    }
+
+    if (local_fast) {
+        t_e2_sup_c2_batch += local_fast;
+        if (t_e2_sup_c2_batch >= 64u) {
+            g_e2_sup_ctry2_fast.fetch_add(t_e2_sup_c2_batch, std::memory_order_relaxed);
+            t_e2_sup_c2_batch = 0u;
+        }
+    }
+}
+
+// ============================================================================
+// Wave E2 — P5a: Equipment Validity Chain (0x00CF5230)
+// Zero-frame fast walk when no ancestor has a non-empty trigger; lazily
+// constructs ONE reused CTriggerScope across triggered ancestors.
+// ============================================================================
+thread_local uint32_t t_e2_eq_chain_batch = 0u;
+
+__declspec(noinline) uint8_t __fastcall EquipValidChainSlow(
+    const uint8_t* cur, void* country) noexcept {
+    alignas(16) uint8_t scope[0xB0];
+    g_fn_eq_scope_ctor(scope);
+    g_fn_eq_scope_set_ctry(scope, country, 1u);
+
+    uint8_t ok = 1u;
+    using FnTrigEval = uint8_t(__fastcall*)(const uint8_t* trig, void* scope);
+    for (uint32_t guard = 0u; guard < 128u; ++guard) {
+        const uint8_t* const trig = *reinterpret_cast<const uint8_t* const*>(cur + 0x5E0);
+        if (trig && *reinterpret_cast<const int32_t*>(trig + 0x14) != 0) {
+            const auto vtbl = *reinterpret_cast<const uintptr_t* const*>(trig);
+            if (!reinterpret_cast<FnTrigEval>(vtbl[3])(trig, scope)) {
+                ok = 0u;
+                break;
+            }
+        }
+        const uint8_t* next = *reinterpret_cast<const uint8_t* const*>(cur + 0x548);
+        if (next && next != cur) {
+            cur = next;
+            continue;
+        }
+        next = *reinterpret_cast<const uint8_t* const*>(cur + 0x540);
+        if (next && next != cur) {
+            cur = next;
+            continue;
+        }
+        break;
+    }
+
+    g_fn_eq_scope_dtor(scope);
+    return ok;
+}
+
+uint8_t __fastcall DetourEquipValidChain(const uint8_t* equip, void* country) noexcept {
+    const uint8_t* cur = equip;
+    for (uint32_t guard = 0u; guard < 128u; ++guard) {
+        const uint8_t* const trig = *reinterpret_cast<const uint8_t* const*>(cur + 0x5E0);
+        if (trig && *reinterpret_cast<const int32_t*>(trig + 0x14) != 0) {
+            return EquipValidChainSlow(cur, country);
+        }
+        const uint8_t* next = *reinterpret_cast<const uint8_t* const*>(cur + 0x548);
+        if (next && next != cur) {
+            cur = next;
+            continue;
+        }
+        next = *reinterpret_cast<const uint8_t* const*>(cur + 0x540);
+        if (next && next != cur) {
+            cur = next;
+            continue;
+        }
+        break;
+    }
+    if (++t_e2_eq_chain_batch >= 64u) {
+        g_e2_eq_chain_fast.fetch_add(t_e2_eq_chain_batch, std::memory_order_relaxed);
+        t_e2_eq_chain_batch = 0u;
+    }
+    return 1u;
+}
+
+// ============================================================================
+// Wave E2 — P5b: Strength Ratio Zero-IDIV Leaf (0x00FFBDE0)
+// 100% bit-exact including 0x7FFFFFFFFFFFFFFE overflow sentinel -> 100000!
+// ============================================================================
+thread_local uint32_t t_e2_str_ratio_batch = 0u;
+
+__forceinline int64_t CalcStrengthRatioExact(int64_t cur, int64_t max_val, bool& fast_hit) noexcept {
+    if (max_val <= 0LL) {
+        fast_hit = true;
+        return 0LL;
+    }
+    if (cur == 0LL) {
+        fast_hit = true;
+        return 0LL;
+    }
+    if (cur >= max_val && cur <= kE2SafeMulLimit) {
+        fast_hit = true;
+        return kE2FixedOne;
+    }
+    if (static_cast<uint64_t>(cur) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
+        // Vanilla 0x00FFBE1F: mov eax, 0xFFFFFFFF (zero-extended -> 4294967295) -> min(rax, 100000) == 100000!
+        fast_hit = true;
+        return kE2FixedOne;
+    }
+    fast_hit = false;
+    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(cur) * 100000ULL);
+    const int64_t q    = prod / max_val;
+    return (q < kE2FixedOne) ? q : kE2FixedOne;
+}
+
+int64_t* __fastcall DetourCalcStrengthRatio(const uint8_t* obj, int64_t* out) noexcept {
+    const int64_t max_val = *reinterpret_cast<const int64_t*>(obj + 0x150);
+    const int64_t cur     = (max_val > 0LL) ? *reinterpret_cast<const int64_t*>(obj + 0x38) : 0LL;
+    bool fast_hit = false;
+    *out = CalcStrengthRatioExact(cur, max_val, fast_hit);
+    if (fast_hit && ++t_e2_str_ratio_batch >= 256u) {
+        g_e2_str_ratio_fast.fetch_add(t_e2_str_ratio_batch, std::memory_order_relaxed);
+        t_e2_str_ratio_batch = 0u;
+    }
+    return out;
+}
+
+// ============================================================================
+// Wave E2 — P5c: OpenList BFS Ring-Buffer 5x idiv r15d -> Branchless cmove
+// ============================================================================
+uint32_t InstallOpenListIdivPatches(uintptr_t host_base, const uint32_t sites[5]) noexcept {
+    static constexpr uint8_t kExpR14[29] = {
+        0x41, 0x8D, 0x46, 0x01, 0x85, 0xC0, 0x79, 0x0E,
+        0xF7, 0xD8, 0x99, 0x41, 0xF7, 0xFF, 0x45, 0x8B, 0xF7, 0x44, 0x2B, 0xF2, 0xEB, 0x07,
+        0x99, 0x41, 0xF7, 0xFF, 0x44, 0x8B, 0xF2
+    };
+    static constexpr uint8_t kPatR14[29] = {
+        0x41, 0xFF, 0xC6,             // inc r14d
+        0x45, 0x39, 0xFE,             // cmp r14d, r15d
+        0x31, 0xC0,                   // xor eax, eax
+        0x44, 0x0F, 0x44, 0xF0,       // cmove r14d, eax
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    static constexpr uint8_t kExpEsi[26] = {
+        0x8D, 0x46, 0x01, 0x85, 0xC0, 0x79, 0x0D,
+        0xF7, 0xD8, 0x99, 0x41, 0xF7, 0xFF, 0x41, 0x8B, 0xF7, 0x2B, 0xF2, 0xEB, 0x06,
+        0x99, 0x41, 0xF7, 0xFF, 0x8B, 0xF2
+    };
+    static constexpr uint8_t kPatEsi[26] = {
+        0xFF, 0xC6,                   // inc esi
+        0x44, 0x39, 0xFE,             // cmp esi, r15d
+        0x31, 0xC0,                   // xor eax, eax
+        0x0F, 0x44, 0xF0,             // cmove esi, eax
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    static const char* const kNames[5] = {
+        "HOI4_OpenListWrap0", "HOI4_OpenListWrap1", "HOI4_OpenListWrap2",
+        "HOI4_OpenListWrap3", "HOI4_OpenListWrap4"
+    };
+    const bool is_r14[5] = { true, false, false, true, false };
+    uint32_t patched = 0u;
+    for (int i = 0; i < 5; ++i) {
+        if (!sites[i]) continue;
+        const bool ok = is_r14[i]
+            ? eng::patch::InstallCodeBytesPatch(kNames[i], host_base + sites[i], kExpR14, kPatR14, sizeof(kExpR14))
+            : eng::patch::InstallCodeBytesPatch(kNames[i], host_base + sites[i], kExpEsi, kPatEsi, sizeof(kExpEsi));
+        if (ok) ++patched;
+    }
+    return patched;
+}
+
 } // namespace
 
 // Shared @TAG / @STATE / @NUMBER Dynamic Prefix Formatter (0 Heap Allocs!)
@@ -979,6 +3691,1785 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
     }
 
     return false;
+}
+
+// ============================================================================
+// Wave E3-7a: CProduction::HourlyUpdate (0x00EDFAC0)
+//   - Stack-local tmp_buf[64] (heap fallback >64) eliminates TLS static guard +
+//     per-country CArray Alloc/Free in Loop 1.
+//   - Per-call 16-slot direct-mapped (eq_ptr -> valid) memo for constant country->tag
+//     (Loop 1 is strictly read-only until RemoveLines at 0x00EDFCD6).
+//   - 4-entry TLS vtable cache replacing MSVC __RTDynamicCast in Loop 2 (fallback to
+//     __RTDynamicCast on unseen vtables). 100% bit-exact.
+// ============================================================================
+struct ProdVtblCastEntry {
+    uintptr_t vtbl    = 0u;
+    intptr_t  delta   = 0;
+    uint8_t   matched = 0u;
+};
+
+struct ProdVtblCastCache {
+    ProdVtblCastEntry entries[4]{};
+    uint32_t          count = 0u;
+};
+thread_local ProdVtblCastCache t_prod_vtc;
+
+__forceinline uint8_t* FastCastGenToBldProdLine(void* line, uint64_t& local_vtc_hits) noexcept {
+    if (!line) return nullptr;
+    const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(line);
+    const uint32_t n = t_prod_vtc.count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (t_prod_vtc.entries[i].vtbl == vtbl) {
+            ++local_vtc_hits;
+            if (!t_prod_vtc.entries[i].matched) return nullptr;
+            return reinterpret_cast<uint8_t*>(
+                reinterpret_cast<uintptr_t>(line) + static_cast<uintptr_t>(t_prod_vtc.entries[i].delta));
+        }
+    }
+    void* const res = g_fn_prod_rtdyncast(line, 0, g_prod_td_src, g_prod_td_dst, 0);
+    if (n < 4u) {
+        ProdVtblCastEntry& e = t_prod_vtc.entries[n];
+        e.vtbl    = vtbl;
+        e.matched = res ? 1u : 0u;
+        e.delta   = res ? static_cast<intptr_t>(reinterpret_cast<uintptr_t>(res) - reinterpret_cast<uintptr_t>(line)) : 0;
+        t_prod_vtc.count = n + 1u;
+    }
+    return reinterpret_cast<uint8_t*>(res);
+}
+
+void __fastcall DetourProdHourlyUpdate(uint8_t* prod) {
+    // 1. Exact fixed-point cap update on [prod + 0x4C8] (0x00EDFAE7..0x00EDFB6F)
+    const int64_t q0 = FixedDiv100k(*reinterpret_cast<const int64_t*>(prod + 0x390));
+    const int32_t diff32 = static_cast<int32_t>(q0) - *reinterpret_cast<const int32_t*>(prod + 0x3C8);
+    const int64_t scaled = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(diff32) * 100000LL) *
+                                                static_cast<uint64_t>(*g_prod_scale_global));
+    const int64_t r8  = FixedDiv100k(scaled);
+    const int64_t rdx = FixedDiv100k(r8);
+    const int64_t rem = r8 - rdx * 100000LL;
+    int32_t lim = static_cast<int32_t>(rdx) + (rem > 0LL ? 1 : 0);
+    const int32_t cur4c8 = *reinterpret_cast<const int32_t*>(prod + 0x4C8);
+    if (cur4c8 < lim) lim = cur4c8;
+    *reinterpret_cast<int32_t*>(prod + 0x4C8) = lim;
+
+    // 2. Loop 1: collect invalid production lines using stack buffer + 16-slot (eq -> valid) memo
+    void* stack_buf[64];
+    std::vector<void*> heap_buf;
+    void** invalid_ptr = stack_buf;
+    int32_t invalid_cnt = 0;
+
+    uint8_t* const* const lines = *reinterpret_cast<uint8_t* const* const*>(prod + 0x58);
+    const int32_t num_lines     = *reinterpret_cast<const int32_t*>(prod + 0x64);
+    uint64_t local_memo_hits = 0u;
+
+    if (num_lines > 0 && lines) {
+        struct EqMemoSlot {
+            const void* eq    = nullptr;
+            uint8_t     valid = 0u;
+        };
+        EqMemoSlot memo[16]{};
+        const uint8_t* const ctry_tag = *reinterpret_cast<const uint8_t* const*>(prod + 0x2A8) + 8;
+
+        for (int32_t i = 0; i < num_lines; ++i) {
+            uint8_t* const line = lines[i];
+            const void* const eq = *reinterpret_cast<const void* const*>(line + 0x88);
+            const size_t slot_idx = (reinterpret_cast<uintptr_t>(eq) >> 4) & 15u;
+            uint8_t valid = 0u;
+            if (eq != nullptr && memo[slot_idx].eq == eq) {
+                valid = memo[slot_idx].valid;
+                ++local_memo_hits;
+            } else {
+                valid = g_fn_prod_eq_valid(eq, ctry_tag);
+                if (eq != nullptr) {
+                    memo[slot_idx].eq    = eq;
+                    memo[slot_idx].valid = valid;
+                }
+            }
+            if (!valid) {
+                if (invalid_cnt < 64 && heap_buf.empty()) {
+                    stack_buf[invalid_cnt++] = line;
+                } else {
+                    if (heap_buf.empty()) {
+                        heap_buf.reserve(128u);
+                        heap_buf.assign(stack_buf, stack_buf + invalid_cnt);
+                    }
+                    heap_buf.push_back(line);
+                    invalid_ptr = heap_buf.data();
+                    ++invalid_cnt;
+                }
+            }
+        }
+    }
+
+    if (local_memo_hits > 0u) {
+        g_e3_prod_memo_hits.fetch_add(local_memo_hits, std::memory_order_relaxed);
+    }
+
+    struct PtrSpan {
+        void** begin;
+        void** end;
+    };
+    const PtrSpan span{ invalid_cnt > 0 ? invalid_ptr : nullptr,
+                        invalid_cnt > 0 ? (invalid_ptr + invalid_cnt) : nullptr };
+    g_fn_prod_remove_lines(prod, &span, 0u);
+
+    // 3. Mid-section state updates (0x00EDFCDE..0x00EDFD0C)
+    if (prod[0x4C0] != 0u) {
+        g_fn_prod_ee2d10(prod);
+        prod[0x4C0] = 0u;
+        g_fn_prod_ee7e60(prod);
+    } else {
+        g_fn_prod_ee7e60(prod);
+        g_fn_prod_ee3510(prod, 1u);
+    }
+
+    // 4. Loop 2: backwards scan of building production lines with 4-entry TLS vtable cache
+    const int32_t bld_cnt = *reinterpret_cast<const int32_t*>(prod + 0x7C);
+    uint64_t local_vtc_hits = 0u;
+    for (int64_t idx = static_cast<int64_t>(bld_cnt) - 1; idx >= 0; --idx) {
+        void* const raw_line = (*reinterpret_cast<void* const* const*>(prod + 0x70))[idx];
+        uint8_t* const bld_line = FastCastGenToBldProdLine(raw_line, local_vtc_hits);
+        if (!bld_line) continue;
+
+        uint8_t* const rsi = *reinterpret_cast<uint8_t* const*>(bld_line + 0x78);
+        void* const r15    = g_fn_prod_get_tag(rsi);
+        void* const r8_obj = *reinterpret_cast<void* const*>(rsi + 0x1E0);
+        void* const ctry   = *reinterpret_cast<void* const*>(prod + 0x2A8);
+        if (g_fn_prod_can_build(ctry, r15, r8_obj) != 0u) continue;
+
+        using FnGetAssigned = int32_t(__fastcall*)(void*);
+        const auto get_assigned = (*reinterpret_cast<const FnGetAssigned* const*>(bld_line))[0xA8u / 8u];
+        const int32_t r14d = get_assigned(bld_line);
+        g_fn_prod_remove_bld(prod, bld_line);
+        if (r14d != 0) {
+            uint8_t* const ctry2 = g_fn_prod_get_ctry(r15);
+            void* const prod2    = *reinterpret_cast<void* const*>(ctry2 + 0xF68);
+            alignas(16) uint8_t tmp_out[64]{};
+            void* const key_ptr  = g_fn_prod_make_key(rsi, tmp_out);
+            g_fn_prod_add_bld(prod2, 1u, key_ptr, r14d, 1u, 0u);
+        }
+    }
+    if (local_vtc_hits > 0u) {
+        g_e3_prod_vtc_hits.fetch_add(local_vtc_hits, std::memory_order_relaxed);
+    }
+}
+
+bool ValidateAndBindProdHourlyUpdate(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_prod_hourly_update || s.near_prod_hourly_update < 5u) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_prod_hourly_update);
+    constexpr size_t kScanLen = 0x390u;
+
+    uint8_t probe[kScanLen]{};
+    if (!eng::patch::SafeReadBytes(reinterpret_cast<uintptr_t>(fn), probe, kScanLen)) return false;
+
+    uintptr_t scale_global = 0u;
+    uintptr_t td_src       = 0u;
+    uintptr_t td_dst       = 0u;
+    struct CallRec { size_t off; uintptr_t tgt; };
+    std::vector<CallRec> calls;
+    calls.reserve(16u);
+
+    for (size_t off = 0u; off + 5u < kScanLen;) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, kScanLen - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+
+        // `imul rcx, qword ptr [rip + disp32]` (48 0F AF 0D <disp32>)
+        if (!scale_global && ins.len == 8u &&
+            p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x0Du) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 4u, 4u);
+            scale_global = reinterpret_cast<uintptr_t>(fn + off + 8u) + static_cast<ptrdiff_t>(disp);
+        }
+
+        // `lea r9, [rip + disp32]` (4C 8D 0D) followed by `lea r8, [rip + disp32]` (4C 8D 05)
+        if (!td_dst && ins.len == 7u && p[0] == 0x4Cu && p[1] == 0x8Du && p[2] == 0x0Du &&
+            off + 14u <= kScanLen && p[7] == 0x4Cu && p[8] == 0x8Du && p[9] == 0x05u) {
+            int32_t d9 = 0, d8 = 0;
+            std::memcpy(&d9, p + 3u, 4u);
+            std::memcpy(&d8, p + 10u, 4u);
+            td_dst = reinterpret_cast<uintptr_t>(fn + off + 7u) + static_cast<ptrdiff_t>(d9);
+            td_src = reinterpret_cast<uintptr_t>(fn + off + 14u) + static_cast<ptrdiff_t>(d8);
+        }
+
+        if (ins.is_direct_call_rel32) {
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(fn + off + ins.len) +
+                                  static_cast<ptrdiff_t>(ins.rel32);
+            calls.push_back(CallRec{ off, tgt });
+        }
+        off += ins.len;
+    }
+
+    // Expected direct calls in body before epilogue (excluding TLS init stub calls after ret):
+    // [0]=0xC30880 (eq_valid), [1]=memcpy, [2]=0xEE5830 (remove_lines),
+    // [3]=0xEE2D10, [4]=0xEE7E60, [5]=0xEE7E60 (dup!), [6]=0xEE3510,
+    // [7]=__RTDynamicCast, [8]=0x11695B0, [9]=0x726990, [10]=0xEE54A0,
+    // [11]=0xC0B430, [12]=0x1169800, [13]=0xED5610
+    if (!scale_global || !td_src || !td_dst || calls.size() < 14u) return false;
+    if (calls[4].tgt != calls[5].tgt) return false; // structural cross-check on 0xEE7E60!
+
+    g_prod_scale_global    = reinterpret_cast<const int64_t*>(scale_global);
+    g_prod_td_src          = reinterpret_cast<void*>(td_src);
+    g_prod_td_dst          = reinterpret_cast<void*>(td_dst);
+    g_fn_prod_eq_valid     = reinterpret_cast<FnProdEqValid>(calls[0].tgt);
+    g_fn_prod_remove_lines = reinterpret_cast<FnProdRemoveLines>(calls[2].tgt);
+    g_fn_prod_ee2d10       = reinterpret_cast<FnProdVoid>(calls[3].tgt);
+    g_fn_prod_ee7e60       = reinterpret_cast<FnProdVoid>(calls[4].tgt);
+    g_fn_prod_ee3510       = reinterpret_cast<FnProdFlag>(calls[6].tgt);
+    g_fn_prod_rtdyncast    = reinterpret_cast<FnRTDynamicCast>(calls[7].tgt);
+    g_fn_prod_get_tag      = reinterpret_cast<FnProdGetTag>(calls[8].tgt);
+    g_fn_prod_can_build    = reinterpret_cast<FnProdCanBuild>(calls[9].tgt);
+    g_fn_prod_remove_bld   = reinterpret_cast<FnProdRemoveBld>(calls[10].tgt);
+    g_fn_prod_get_ctry     = reinterpret_cast<FnProdGetCtry>(calls[11].tgt);
+    g_fn_prod_make_key     = reinterpret_cast<FnProdMakeKey>(calls[12].tgt);
+    g_fn_prod_add_bld      = reinterpret_cast<FnProdAddBld>(calls[13].tgt);
+    return true;
+}
+
+// ============================================================================
+// Wave E3-7b: SupplyFlowCollect (0x0117F3D0)
+//   - Deduplicates pure 0x7429B0(country) call (2 -> 1).
+//   - Hoists CCountryTag::GetIndex(country + 8) ONCE before both loops (was per-node!).
+//   - Preserves exact fixed-point FixedDiv100k + exact IPdxAllocator growth.
+// ============================================================================
+struct SfcOutItem16 {
+    void*   node_ptr;
+    int64_t val;
+};
+static_assert(sizeof(SfcOutItem16) == 16u, "SfcOutItem16 must be 16B");
+
+__forceinline void SfcPushBack(uint8_t* out_arr, void* node_ptr, int64_t val, float grow_factor) noexcept {
+    int32_t size = *reinterpret_cast<int32_t*>(out_arr + 0x0C);
+    int32_t cap  = *reinterpret_cast<int32_t*>(out_arr + 0x08);
+    auto* data   = *reinterpret_cast<SfcOutItem16**>(out_arr + 0x00);
+    if (size == cap) {
+        int32_t new_cap = static_cast<int32_t>(static_cast<float>(cap) * grow_factor);
+        if (size + 1 > new_cap) new_cap = size + 1;
+        void* const alloc = *reinterpret_cast<void**>(out_arr + 0x10);
+        using FnAlloc = void*(__fastcall*)(void*, size_t, size_t);
+        using FnFree  = void(__fastcall*)(void*, void*);
+        const auto vtbl = *reinterpret_cast<void* const* const*>(alloc);
+        auto* const new_buf = reinterpret_cast<SfcOutItem16*>(
+            reinterpret_cast<FnAlloc>(vtbl[1])(alloc, static_cast<size_t>(new_cap) * 16u, 8u));
+        new_buf[size].node_ptr = node_ptr;
+        new_buf[size].val      = val;
+        if (size > 0 && data) {
+            std::memcpy(new_buf, data, static_cast<size_t>(size) * 16u);
+        }
+        *reinterpret_cast<int32_t*>(out_arr + 0x0C) = 0;
+        reinterpret_cast<FnFree>(vtbl[2])(alloc, data);
+        *reinterpret_cast<SfcOutItem16**>(out_arr + 0x00) = new_buf;
+        *reinterpret_cast<int32_t*>(out_arr + 0x08)       = new_cap;
+        *reinterpret_cast<int32_t*>(out_arr + 0x0C)       = size + 1;
+    } else {
+        data[size].node_ptr = node_ptr;
+        data[size].val      = val;
+        *reinterpret_cast<int32_t*>(out_arr + 0x0C) = size + 1;
+    }
+}
+
+int64_t* __fastcall DetourSupplyFlowCollect(int64_t* out_sum, void* /*unused_rdx*/, void* country, uint8_t* out_arr) {
+    *out_sum = 0LL;
+    const auto* const ctry_tag = reinterpret_cast<const uint8_t*>(country) + 8;
+    const uint8_t* const lists = g_fn_sfc_get_lists(country);
+    const int64_t mul          = *g_sfc_mul_slot;
+    const float grow_factor    = *g_sfc_grow_factor;
+
+    const int32_t cnt1 = *reinterpret_cast<const int32_t*>(lists + 0x1C);
+    const int32_t cnt2 = *reinterpret_cast<const int32_t*>(lists + 0x34);
+    if (cnt1 <= 0 && cnt2 <= 0) {
+        IncE3SupplyFlowFast();
+        return out_sum;
+    }
+
+    // Hoist CCountryTag::GetIndex ONCE for both loops (constant country->tag!)
+    const uint32_t raw_tag = *reinterpret_cast<const uint32_t*>(ctry_tag);
+    const int64_t ctry_idx = (raw_tag == 0u) ? 0LL : static_cast<int64_t>(g_fn_sfc_tag_idx(ctry_tag));
+
+    int64_t total_sum = 0LL;
+    auto process_list = [&](uint8_t* const* nodes, int32_t count) noexcept {
+        for (int32_t i = 0; i < count; ++i) {
+            uint8_t* const node = nodes[i];
+            const uint8_t* const* const tbl = *reinterpret_cast<const uint8_t* const* const*>(node + 0x30);
+            const uint8_t* const r8 = tbl[ctry_idx];
+            if (!r8 || r8[0x1E] == 0u) continue;
+            int64_t rbx = *reinterpret_cast<const int64_t*>(r8 + 0xE0);
+            if (rbx <= 0LL) continue;
+            const int64_t v1 = FixedDiv100k(static_cast<int64_t>(
+                static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(r8 + 0xE8)) *
+                static_cast<uint64_t>(mul)));
+            const int64_t v2 = FixedDiv100k(static_cast<int64_t>(
+                static_cast<uint64_t>(v1) *
+                static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(r8 + 0x30))));
+            if (v2 < rbx) rbx = v2;
+            SfcPushBack(out_arr, node, rbx, grow_factor);
+            total_sum += rbx;
+        }
+    };
+
+    if (cnt1 > 0) {
+        process_list(*reinterpret_cast<uint8_t* const* const*>(lists + 0x10), cnt1);
+    }
+    if (cnt2 > 0) {
+        process_list(*reinterpret_cast<uint8_t* const* const*>(lists + 0x28), cnt2);
+    }
+
+    *out_sum = total_sum;
+    IncE3SupplyFlowFast();
+    return out_sum;
+}
+
+bool ValidateAndBindSupplyFlowCollect(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_supply_flow_collect || s.near_supply_flow_collect < 5u) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_supply_flow_collect);
+    constexpr size_t kScanLen = 0x360u;
+
+    uint8_t probe[kScanLen]{};
+    if (!eng::patch::SafeReadBytes(reinterpret_cast<uintptr_t>(fn), probe, kScanLen)) return false;
+
+    uintptr_t fn_lists1 = 0u, fn_lists2 = 0u;
+    uintptr_t fn_tag1   = 0u, fn_tag2   = 0u;
+    uintptr_t mul1      = 0u, mul2      = 0u;
+    uintptr_t grow_ptr  = 0u;
+    bool has_magic      = false;
+    std::vector<uintptr_t> calls;
+
+    for (size_t off = 0u; off + 5u < kScanLen;) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, kScanLen - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+
+        // `movss xmm6, dword ptr [rip + disp32]` (F3 0F 10 35 <disp32>)
+        if (!grow_ptr && ins.len == 8u &&
+            p[0] == 0xF3u && p[1] == 0x0Fu && p[2] == 0x10u && p[3] == 0x35u) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 4u, 4u);
+            grow_ptr = reinterpret_cast<uintptr_t>(fn + off + 8u) + static_cast<ptrdiff_t>(disp);
+        }
+
+        // `movabs rbp, 0x29F16B11C6D1E109`
+        if (!has_magic && ins.len == 10u && p[0] == 0x48u && p[1] == 0xBDu) {
+            uint64_t imm = 0u;
+            std::memcpy(&imm, p + 2u, 8u);
+            if (imm == 0x29F16B11C6D1E109ULL) has_magic = true;
+        }
+
+        // `imul rcx, qword ptr [rip + disp32]` (48 0F AF 0D <disp32>)
+        if (ins.len == 8u && p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x0Du) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 4u, 4u);
+            const uintptr_t m = reinterpret_cast<uintptr_t>(fn + off + 8u) + static_cast<ptrdiff_t>(disp);
+            if (!mul1) mul1 = m;
+            else if (!mul2) mul2 = m;
+        }
+
+        if (ins.is_direct_call_rel32) {
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(fn + off + ins.len) +
+                                  static_cast<ptrdiff_t>(ins.rel32);
+            calls.push_back(tgt);
+        }
+        off += ins.len;
+    }
+
+    // Expected direct calls: [0]=0x7429B0, [1]=0xC0C530, [2]=memcpy, [3]=0x7429B0, [4]=0xC0C530, [5]=memcpy
+    if (!has_magic || !grow_ptr || !mul1 || mul1 != mul2 || calls.size() < 5u) return false;
+    fn_lists1 = calls[0];
+    fn_tag1   = calls[1];
+    fn_lists2 = calls[3];
+    fn_tag2   = calls[4];
+    if (fn_lists1 != fn_lists2 || fn_tag1 != fn_tag2) return false;
+
+    g_fn_sfc_get_lists = reinterpret_cast<FnSfcGetLists>(fn_lists1);
+    g_fn_sfc_tag_idx   = reinterpret_cast<FnSfcTagIdx>(fn_tag1);
+    g_sfc_mul_slot     = reinterpret_cast<const int64_t*>(mul1);
+    g_sfc_grow_factor  = reinterpret_cast<const float*>(grow_ptr);
+    return true;
+}
+
+// ============================================================================
+// Wave E3-8: ArenaAlloc40Zero (0x00EFEBD0)
+//   - Replaces scalar 5-qword zero loop with std::memset(ptr, 0, count * 40u).
+//   - Falls back to vanilla if assert_enabled != 0. 100% bit-exact.
+// ============================================================================
+void* __fastcall DetourArenaAlloc40Zero(uint8_t** arena_slot, void** out_span, int32_t count) {
+    if (g_arena_assert_enabled && *g_arena_assert_enabled != 0u && g_orig_arena_alloc40_zero) {
+        return g_orig_arena_alloc40_zero(arena_slot, out_span, count);
+    }
+    uint8_t* const arena = *arena_slot;
+    const int64_t n = static_cast<int64_t>(count);
+    const int32_t bytes32 = static_cast<int32_t>(n * 40LL);
+    const int64_t old_off = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(arena + 8));
+    uint8_t* const ptr = *reinterpret_cast<uint8_t* const*>(arena) + old_off;
+    *reinterpret_cast<int32_t*>(arena + 8) = static_cast<int32_t>(old_off + bytes32);
+    out_span[0] = ptr;
+    out_span[1] = ptr + n * 40LL;
+    if (count > 0) {
+        std::memset(ptr, 0, static_cast<size_t>(n) * 40u);
+    }
+    IncE3ArenaZeroFast();
+    return out_span;
+}
+
+bool ValidateAndBindArenaAlloc40Zero(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_arena_alloc40_zero || s.near_arena_alloc40_zero < 5u || !s.rva_assert_enabled_flag) {
+        return false;
+    }
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_arena_alloc40_zero);
+    constexpr size_t kScanLen = 0xE5u;
+    uint8_t probe[kScanLen]{};
+    if (!eng::patch::SafeReadBytes(reinterpret_cast<uintptr_t>(fn), probe, kScanLen)) return false;
+
+    bool has_mul40 = false;
+    bool has_step40 = false;
+    bool has_assert_cmp = false;
+    const uintptr_t expected_assert = host_base + s.rva_assert_enabled_flag;
+
+    for (size_t off = 0u; off + 4u < kScanLen;) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, kScanLen - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+        // `lea esi, [rbx + rbx*4]; shl esi, 3` (8D 34 9B C1 E6 03)
+        if (!has_mul40 && off + 6u <= kScanLen &&
+            p[0] == 0x8Du && p[1] == 0x34u && p[2] == 0x9Bu &&
+            p[3] == 0xC1u && p[4] == 0xE6u && p[5] == 0x03u) {
+            has_mul40 = true;
+        }
+        // `cmp byte ptr [rip + disp32], 0` (80 3D <disp32> 00)
+        if (!has_assert_cmp && ins.len == 7u && p[0] == 0x80u && p[1] == 0x3Du && p[6] == 0x00u) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 2u, 4u);
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(fn + off + 7u) + static_cast<ptrdiff_t>(disp);
+            if (tgt == expected_assert) has_assert_cmp = true;
+        }
+        // `lea rax, [rax + 0x28]` (48 8D 40 28)
+        if (!has_step40 && ins.len == 4u &&
+            p[0] == 0x48u && p[1] == 0x8Du && p[2] == 0x40u && p[3] == 0x28u) {
+            has_step40 = true;
+        }
+        off += ins.len;
+    }
+    if (!has_mul40 || !has_step40 || !has_assert_cmp) return false;
+    g_arena_assert_enabled = reinterpret_cast<const uint8_t*>(expected_assert);
+    return true;
+}
+
+// ============================================================================
+// Wave E4-4: 4x UpdateSupply Critical-Path lock-xadd Batched Lambdas
+//   0x0F52CA0 (node sort, cap=64), 0x0F52D10 (country prov, cap=32),
+//   0x0F522C0 (country upd, cap=32), 0x0F52110 (prov mod, cap=64)
+// ============================================================================
+__forceinline uint8_t* FastSupPtrDeref(uint8_t* const* slot) noexcept {
+    if (g_e4_assert_enabled_slot && *g_e4_assert_enabled_slot == 0u) {
+        uint8_t* const p = *slot;
+        if (p != nullptr) return p;
+    }
+    return g_fn_e4_sup_deref ? g_fn_e4_sup_deref(slot) : *slot;
+}
+
+// E4-4a: 0x00F52CA0 (112B) — node-level SupplyNodeStableSort batching
+void __fastcall DetourSupLambdaSort(void* task_wrap) {
+    auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step = (stride > 0) ? stride : 1;
+    if (total >= 128) {
+        int32_t want = total >> 6;
+        if (want > 64) want = 64;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    const auto* const cap_ptr = reinterpret_cast<const uint8_t* const* const*>(ctx + 0x28);
+    const bool direct_sort = (g_orig_sup_node_stable_sort != nullptr);
+    uint64_t batches = 0u;
+
+    do {
+        ++batches;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
+        const int32_t rng[2] = { idx, end };
+        if (direct_sort) {
+            DetourSupplyNodeStableSort(cap_ptr, rng);
+        } else {
+            g_fn_e4_sup_sort_callee(cap_ptr, rng);
+        }
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_e4_sup_lambda_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+// E4-4b: 0x00F52D10 (202B) — country-level consumer->prov + post-pass batching
+void __fastcall DetourSupLambdaCtryProv(void* task_wrap) {
+    auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step = (stride > 0) ? stride : 1;
+    if (total >= 128) {
+        int32_t want = total >> 6;
+        if (want > 32) want = 32;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    const auto* const sys_slot = *reinterpret_cast<const uint8_t* const* const*>(ctx + 0x28);
+    const bool direct_c1 = (g_orig_sup_ctry2_prov != nullptr);
+    uint64_t batches = 0u;
+
+    do {
+        ++batches;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
+        for (int32_t i = idx; i < end; ++i) {
+            const uint8_t* const sys = *sys_slot;
+            uint8_t* const* const arr = *reinterpret_cast<uint8_t* const* const*>(sys + 0x108);
+            if (i + 1 < end) {
+                _mm_prefetch(reinterpret_cast<const char*>(arr[i + 1]), _MM_HINT_T0);
+            }
+            uint8_t* const elem1 = FastSupPtrDeref(&arr[i]);
+            if (direct_c1) {
+                DetourSupplyCtry2Prov(elem1);
+            } else {
+                g_fn_e4_sup_d10_c1(elem1);
+            }
+            const uint8_t* const sys2 = *sys_slot;
+            uint8_t* const* const arr2 = *reinterpret_cast<uint8_t* const* const*>(sys2 + 0x108);
+            uint8_t* const elem2 = FastSupPtrDeref(&arr2[i]);
+            g_fn_e4_sup_d10_c2(elem2);
+        }
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_e4_sup_lambda_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+// E4-4c: 0x00F522C0 (161B) — country-level supply update batching
+void __fastcall DetourSupLambdaCtryUpd(void* task_wrap) {
+    auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step = (stride > 0) ? stride : 1;
+    if (total >= 128) {
+        int32_t want = total >> 6;
+        if (want > 32) want = 32;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    const int32_t* const idx_arr = *reinterpret_cast<const int32_t* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x28));
+    const uint8_t* const sup_sys = *reinterpret_cast<const uint8_t* const*>(ctx + 0x30);
+    uint64_t batches = 0u;
+
+    do {
+        ++batches;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
+        for (int32_t i = idx; i < end; ++i) {
+            uint8_t* const* const arr = *reinterpret_cast<uint8_t* const* const*>(sup_sys + 0x108);
+            const int64_t ci = static_cast<int64_t>(idx_arr[i]);
+            if (i + 1 < end) {
+                _mm_prefetch(reinterpret_cast<const char*>(arr[idx_arr[i + 1]]), _MM_HINT_T0);
+            }
+            uint8_t* const elem = FastSupPtrDeref(&arr[ci]);
+            uint8_t* const sub  = *reinterpret_cast<uint8_t* const*>(elem + 0x80);
+            g_fn_e4_sup_2c0_c(sub, elem);
+        }
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_e4_sup_lambda_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+// E4-4d: 0x00F52110 (412B) — node-level province supply modifier batching
+void __fastcall DetourSupLambdaProvMod(void* task_wrap) {
+    auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
+    const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
+    const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step = (stride > 0) ? stride : 1;
+    if (total >= 128) {
+        int32_t want = total >> 6;
+        if (want > 64) want = 64;
+        if (want > step) step = want;
+    }
+
+    auto* const counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    if (idx >= total) return;
+
+    const int32_t* const idx_arr = *reinterpret_cast<const int32_t* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x28));
+    uint8_t* const dst_base = *reinterpret_cast<uint8_t* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x30) + 0x10);
+    const uint8_t* const* const provs = *reinterpret_cast<const uint8_t* const* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x38));
+    void* const weather_mgr = *reinterpret_cast<void* const*>(
+        *reinterpret_cast<const uint8_t* const*>(ctx + 0x40));
+    const uint32_t mod_id = g_e4_sup_pm_mod_id;
+    uint64_t batches = 0u;
+
+    do {
+        ++batches;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
+        for (int32_t i = idx; i < end; ++i) {
+            const int64_t pid = static_cast<int64_t>(idx_arr[i]);
+            if (i + 2 < end) {
+                const int64_t pf_pid = static_cast<int64_t>(idx_arr[i + 2]);
+                _mm_prefetch(reinterpret_cast<const char*>(provs[pf_pid] + 0xC0), _MM_HINT_T0);
+            }
+            const uint8_t* const prov = provs[pid];
+            int64_t acc = 100000LL;
+
+            if (const uint8_t* const p1 = g_fn_e4_sup_pm_c1(weather_mgr, pid)) {
+                int64_t tmp = 0LL;
+                const int64_t* const r = g_fn_e4_sup_pm_mod(p1 + 0x10, &tmp, mod_id);
+                acc = *r + 100000LL;
+            }
+            if (const void* const st = *reinterpret_cast<const void* const*>(prov + 0xC0)) {
+                int64_t tmp = 0LL;
+                const int64_t* const r = g_fn_e4_sup_pm_c2(st, &tmp, prov + 0x188, mod_id, 0ULL, 0u, 0ULL);
+                acc += *r;
+            }
+            if (const uint8_t* const reg = *reinterpret_cast<const uint8_t* const*>(prov + 0xC8)) {
+                const int32_t rid = *reinterpret_cast<const int32_t*>(reg + 0x60);
+                if (const uint8_t* const p2 = g_fn_e4_sup_pm_c3(weather_mgr, rid)) {
+                    int64_t tmp = 0LL;
+                    const int64_t* const r = g_fn_e4_sup_pm_mod(p2 + 0x10, &tmp, mod_id);
+                    acc += *r;
+                }
+            }
+            if (acc < 10000LL) acc = 10000LL;
+            *reinterpret_cast<int64_t*>(dst_base + (pid << 5)) = acc;
+        }
+        if (end == total) break;
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
+    } while (idx < total);
+
+    g_e4_sup_lambda_batches.fetch_add(batches, std::memory_order_relaxed);
+}
+
+// ============================================================================
+// Wave E4-10: CProductionLine::CanProduce (0x00C30880, 39B) Zero-Frame Fastpath
+// Zero pointer caching -> 100% UAF-free for dynamic equipment designer variants!
+// ============================================================================
+thread_local uint32_t t_e4_can_produce_batch = 0u;
+
+uint8_t __fastcall DetourProdLineCanProduce(const uint8_t* prod_line, void* tag) noexcept {
+    if (!prod_line) return 0u;
+    const uint8_t* node = *reinterpret_cast<const uint8_t* const*>(prod_line + 0x3F8u);
+    if (!node) return 0u;
+
+    for (uint32_t depth = 0u; depth < 32u; ++depth) {
+        const uint8_t* const trig = *reinterpret_cast<const uint8_t* const*>(node + 0x5E0u);
+        if (trig && *reinterpret_cast<const int32_t*>(trig + 0x14u) != 0) {
+            return g_fn_e4_equip_valid_chain(node, tag);
+        }
+        const uint8_t* next = *reinterpret_cast<const uint8_t* const*>(node + 0x548u);
+        if (next && next != node) {
+            node = next;
+            continue;
+        }
+        next = *reinterpret_cast<const uint8_t* const*>(node + 0x540u);
+        if (next && next != node) {
+            node = next;
+            continue;
+        }
+        if (++t_e4_can_produce_batch >= 64u) {
+            g_e4_can_produce_fast.fetch_add(t_e4_can_produce_batch, std::memory_order_relaxed);
+            t_e4_can_produce_batch = 0u;
+        }
+        return 1u;
+    }
+    return g_fn_e4_equip_valid_chain(node, tag);
+}
+
+// Wave E4 Binding Validators (strict decoded-instruction verification before hooking)
+bool ValidateAndBindSupLambdaSort(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_sup_lambda_sort || s.near_sup_lambda_sort < 5u || !s.rva_sup_node_stable_sort) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_lambda_sort);
+    const uintptr_t want_sort = host_base + s.rva_sup_node_stable_sort;
+    bool has_xadd = false, has_sort_call = false;
+    size_t off = 0u;
+    while (off < 0x70u) {
+        if (fn[off] == 0xCCu) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x70u - off);
+        if (ins.len == 0u) break;
+        if (fn[off] == 0xF0u && ins.len >= 3u && fn[off + 1] == 0x0Fu && fn[off + 2] == 0xC1u) has_xadd = true;
+        if (ins.is_direct_call_rel32) {
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(fn + off + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+            if (tgt == want_sort) has_sort_call = true;
+        }
+        off += ins.len;
+    }
+    if (!has_xadd || !has_sort_call) return false;
+    g_fn_e4_sup_sort_callee = reinterpret_cast<FnSupNodeStableSort>(want_sort);
+    return true;
+}
+
+bool ValidateAndBindSupLambdaCtryProv(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_sup_lambda_ctry_prov || s.near_sup_lambda_ctry_prov < 5u ||
+        !s.rva_sup_lambda_deref || !s.rva_sup_ctry2_prov || !s.rva_sup_lambda_ctry_prov_c2) {
+        return false;
+    }
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_lambda_ctry_prov);
+    const uintptr_t want_deref = host_base + s.rva_sup_lambda_deref;
+    const uintptr_t want_c1    = host_base + s.rva_sup_ctry2_prov;
+    const uintptr_t want_c2    = host_base + s.rva_sup_lambda_ctry_prov_c2;
+    uintptr_t calls[8]{};
+    uint32_t cnt = 0u;
+    bool has_xadd = false, has_108 = false;
+    size_t off = 0u;
+    while (off < 0xD0u) {
+        if (fn[off] == 0xCCu) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0xD0u - off);
+        if (ins.len == 0u) break;
+        if (fn[off] == 0xF0u && ins.len >= 3u && fn[off + 1] == 0x0Fu && fn[off + 2] == 0xC1u) has_xadd = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x108) has_108 = true;
+        if (ins.is_direct_call_rel32 && cnt < 8u) {
+            calls[cnt++] = reinterpret_cast<uintptr_t>(fn + off + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+        }
+        off += ins.len;
+    }
+    if (!has_xadd || !has_108 || cnt != 4u ||
+        calls[0] != want_deref || calls[1] != want_c1 || calls[2] != want_deref || calls[3] != want_c2) {
+        return false;
+    }
+    g_fn_e4_sup_deref  = reinterpret_cast<FnSupLambdaDeref>(want_deref);
+    g_fn_e4_sup_d10_c1 = reinterpret_cast<FnSupLambdaCtry1>(want_c1);
+    g_fn_e4_sup_d10_c2 = reinterpret_cast<FnSupLambdaCtry1>(want_c2);
+    return true;
+}
+
+bool ValidateAndBindSupLambdaCtryUpd(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_sup_lambda_ctry_upd || s.near_sup_lambda_ctry_upd < 5u ||
+        !s.rva_sup_lambda_deref || !s.rva_sup_lambda_ctry_upd_c) {
+        return false;
+    }
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_lambda_ctry_upd);
+    const uintptr_t want_deref = host_base + s.rva_sup_lambda_deref;
+    const uintptr_t want_c     = host_base + s.rva_sup_lambda_ctry_upd_c;
+    uintptr_t calls[4]{};
+    uint32_t cnt = 0u;
+    bool has_xadd = false, has_108 = false, has_80 = false;
+    size_t off = 0u;
+    while (off < 0xA4u) {
+        if (fn[off] == 0xCCu) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0xA4u - off);
+        if (ins.len == 0u) break;
+        if (fn[off] == 0xF0u && ins.len >= 3u && fn[off + 1] == 0x0Fu && fn[off + 2] == 0xC1u) has_xadd = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x108) has_108 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x80)  has_80  = true;
+        if (ins.is_direct_call_rel32 && cnt < 4u) {
+            calls[cnt++] = reinterpret_cast<uintptr_t>(fn + off + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+        }
+        off += ins.len;
+    }
+    if (!has_xadd || !has_108 || !has_80 || cnt != 2u || calls[0] != want_deref || calls[1] != want_c) {
+        return false;
+    }
+    g_fn_e4_sup_deref = reinterpret_cast<FnSupLambdaDeref>(want_deref);
+    g_fn_e4_sup_2c0_c = reinterpret_cast<FnSupLambdaCtryUpd>(want_c);
+    return true;
+}
+
+bool ValidateAndBindSupLambdaProvMod(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_sup_lambda_prov_mod || s.near_sup_lambda_prov_mod < 5u ||
+        !s.rva_sup_lambda_pm_c1 || !s.rva_sup_lambda_pm_mod ||
+        !s.rva_sup_lambda_pm_c2 || !s.rva_sup_lambda_pm_c3 || !s.sup_lambda_pm_mod_id) {
+        return false;
+    }
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_lambda_prov_mod);
+    const uintptr_t want_c1  = host_base + s.rva_sup_lambda_pm_c1;
+    const uintptr_t want_mod = host_base + s.rva_sup_lambda_pm_mod;
+    const uintptr_t want_c2  = host_base + s.rva_sup_lambda_pm_c2;
+    const uintptr_t want_c3  = host_base + s.rva_sup_lambda_pm_c3;
+    uintptr_t calls[8]{};
+    uint32_t cnt = 0u;
+    bool has_xadd = false, has_c0 = false, has_c8 = false, has_188 = false;
+    size_t off = 0u;
+    while (off < 0x1A0u) {
+        if (fn[off] == 0xCCu) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x1A0u - off);
+        if (ins.len == 0u) break;
+        if (fn[off] == 0xF0u &&
+            ((ins.len >= 3u && fn[off + 1] == 0x0Fu && fn[off + 2] == 0xC1u) ||
+             (ins.len >= 4u && (fn[off + 1] & 0xF0u) == 0x40u && fn[off + 2] == 0x0Fu && fn[off + 3] == 0xC1u))) {
+            has_xadd = true;
+        }
+        if (ins.disp_size == 4u && ins.disp32 == 0xC0)  has_c0  = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0xC8)  has_c8  = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x188) has_188 = true;
+        if (ins.is_direct_call_rel32 && cnt < 8u) {
+            calls[cnt++] = reinterpret_cast<uintptr_t>(fn + off + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+        }
+        off += ins.len;
+    }
+    if (!has_xadd || !has_c0 || !has_c8 || !has_188 || cnt != 5u ||
+        calls[0] != want_c1 || calls[1] != want_mod || calls[2] != want_c2 ||
+        calls[3] != want_c3 || calls[4] != want_mod) {
+        return false;
+    }
+    g_fn_e4_sup_pm_c1  = reinterpret_cast<FnSupLambdaPmC1>(want_c1);
+    g_fn_e4_sup_pm_mod = reinterpret_cast<FnSupLambdaPmMod>(want_mod);
+    g_fn_e4_sup_pm_c2  = reinterpret_cast<FnSupLambdaPmC2>(want_c2);
+    g_fn_e4_sup_pm_c3  = reinterpret_cast<FnSupLambdaPmC3>(want_c3);
+    g_e4_sup_pm_mod_id = s.sup_lambda_pm_mod_id;
+    return true;
+}
+
+bool ValidateAndBindProdLineCanProduce(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_prod_line_can_produce || s.near_prod_line_can_produce < 5u || !s.rva_equip_valid_chain) {
+        return false;
+    }
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_prod_line_can_produce);
+    const uintptr_t want_eq = host_base + s.rva_equip_valid_chain;
+    bool has_3f8 = false, has_eq_call = false;
+    size_t off = 0u;
+    while (off < 0x30u) {
+        if (fn[off] == 0xCCu) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x30u - off);
+        if (ins.len == 0u) break;
+        if (ins.disp_size == 4u && ins.disp32 == 0x3F8) has_3f8 = true;
+        if (ins.is_direct_call_rel32) {
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(fn + off + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+            if (tgt == want_eq) has_eq_call = true;
+        }
+        off += ins.len;
+    }
+    if (!has_3f8 || !has_eq_call) return false;
+    // Also verify EquipValidChain (+0x5E0, +0x14, +0x548, +0x540) structure
+    const uint8_t* const eq_fn = reinterpret_cast<const uint8_t*>(want_eq);
+    bool has_5e0 = false, has_548 = false, has_540 = false;
+    off = 0u;
+    while (off < 0xC0u) {
+        if (eq_fn[off] == 0xCCu) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(eq_fn + off, 0xC0u - off);
+        if (ins.len == 0u) break;
+        if (ins.disp_size == 4u && ins.disp32 == 0x5E0) has_5e0 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x548) has_548 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x540) has_540 = true;
+        off += ins.len;
+    }
+    if (!has_5e0 || !has_548 || !has_540) return false;
+    g_fn_e4_equip_valid_chain = (g_orig_equip_valid_chain != nullptr)
+        ? &DetourEquipValidChain
+        : reinterpret_cast<FnEquipValidChain>(want_eq);
+    return true;
+}
+
+// ============================================================================
+// Wave E5: Safe Final-Polish Wave (0-RVA, Pure Baseline SSE2, 0-LSB Bit-Exact)
+//   E5-2 : Static CRT memcmp (0x02611CE0) -> unaligned SSE2 _mm_loadu_si128
+//   E5-3a: Supply route min-val updater (0x012C3840) -> 0-call leaf
+//   E5-3b: Unit strength-cap updater (0x00C8D2C0) -> inlined Handle + Ratio
+//   E5-3c: Airbase/unit metric vfunc (0x00CD5960) -> inlined 2x flag getters
+//   E5-4a: CCountry::CalcAirScore (0x0072E260) -> dedup + hoist + 3-insn stat
+//   E5-4b: CAirTheater::CollectMissionWings (0x00CC70A0) -> hoisted set insert
+// ============================================================================
+
+using FnE5CrtMemcmp         = int(__fastcall*)(const void*, const void*, size_t);
+using FnE5SupRouteMinVals   = void(__fastcall*)(uint8_t*);
+using FnE5UnitStrCap        = void(__fastcall*)(uint8_t*);
+using FnE5AirBaseMetric     = int64_t*(__fastcall*)(uint8_t*, int64_t*, int64_t*);
+using FnE5CalcAirScore      = int64_t*(__fastcall*)(uint8_t*, int64_t*, void*);
+using FnE5CollectWings      = void(__fastcall*)(uint8_t*, const uint8_t*);
+using FnE5GetAirData        = const uint8_t*(__fastcall*)(const uint8_t*);
+using FnE5TagGetIndex       = int32_t(__fastcall*)(const void*);
+
+FnE5CrtMemcmp        g_orig_e5_crt_memcmp       = nullptr;
+FnE5SupRouteMinVals  g_orig_e5_sup_route_minvals = nullptr;
+FnE5UnitStrCap       g_orig_e5_unit_str_cap     = nullptr;
+FnE5AirBaseMetric    g_orig_e5_airbase_metric   = nullptr;
+FnE5CalcAirScore     g_orig_e5_calc_air_score   = nullptr;
+FnE5CollectWings     g_orig_e5_collect_wings    = nullptr;
+
+// Dynamically extracted globals (0-RVA!)
+const uint8_t* const* g_e5_hmgr_high            = nullptr; // ResolveHandle (> 0x1268)
+const uint8_t* const* g_e5_hmgr_mid             = nullptr; // ResolveHandle (0x64..0x1268)
+const uint8_t* const* g_e5_hmgr_low             = nullptr; // ResolveHandle (< 0x64 array[100])
+const int64_t*        g_e5_airbase_metric_mul   = nullptr; // AirBaseMetricVfunc multiplier
+FnE5GetAirData        g_fn_e5_get_air_data      = nullptr; // CalcAirScore 0x7429B0
+const int64_t*        g_e5_air_score_mult_slot  = nullptr; // CalcAirScore SCORE_CALC_SCORE_MULT
+FnE5TagGetIndex       g_fn_e5_tag_idx           = nullptr; // Tag::GetIndex
+const float*          g_e5_cmw_grow_factor      = nullptr; // CollectMissionWings 1.5f growth
+
+thread_local uint32_t t_e5_rmv_batch = 0u;
+thread_local uint32_t t_e5_usc_batch = 0u;
+thread_local uint32_t t_e5_abm_batch = 0u;
+thread_local uint32_t t_e5_cas_batch = 0u;
+thread_local uint32_t t_e5_cmw_batch = 0u;
+
+// Inline 0x0228E760 + 0x0228C770 (Global Handle Resolver Robin-Hood lookup)
+__forceinline uint8_t* InlineResolveHandleE5(const uint32_t* h) noexcept {
+    const uint32_t h0 = h[0];
+    const uint32_t h1 = h[1];
+    const uint8_t* mgr = nullptr;
+    if (h0 > 0x1268u) {
+        mgr = g_e5_hmgr_high ? *g_e5_hmgr_high : nullptr;
+    } else if (h0 < 0x64u) {
+        mgr = g_e5_hmgr_low ? g_e5_hmgr_low[h0] : nullptr;
+    } else {
+        mgr = g_e5_hmgr_mid ? *g_e5_hmgr_mid : nullptr;
+    }
+    if (!mgr) return nullptr;
+
+    const uint8_t* const buckets = *reinterpret_cast<const uint8_t* const*>(mgr + 0x08);
+    const int64_t mask = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(mgr + 0x14));
+    const uint64_t key64 = (static_cast<uint64_t>(h0) << 32u) + static_cast<uint64_t>(h1);
+    const uint64_t prod  = key64 * 0x49631A45ULL;
+    const int64_t hi32 = static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(prod >> 32u)));
+    const int64_t lo32 = static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(prod)));
+    const int64_t idx  = (hi32 ^ lo32) & mask;
+
+    const uint8_t* entry = buckets + idx * 24LL;
+    uint8_t dist = 1u;
+    while (dist <= entry[4]) {
+        if (*reinterpret_cast<const uint32_t*>(entry + 0x0C) == h1 &&
+            *reinterpret_cast<const uint32_t*>(entry + 0x08) == h0) {
+            return *reinterpret_cast<uint8_t* const*>(entry + 0x10);
+        }
+        entry += 24;
+        ++dist;
+    }
+    return nullptr;
+}
+
+// E5-2: Pure baseline SSE2 unaligned memcmp (0 aligned SIMD, 0 page over-reads, 0 atomics, exact -1/0/+1)
+__forceinline int E5CmpByteU8(uint8_t a, uint8_t b) noexcept {
+    return (a < b) ? -1 : 1;
+}
+
+__forceinline int E5CmpVec16Mismatch(const uint8_t* a, const uint8_t* b, uint32_t eq_mask) noexcept {
+    unsigned long idx = 0u;
+    _BitScanForward(&idx, static_cast<unsigned long>(eq_mask ^ 0xFFFFu));
+    return E5CmpByteU8(a[idx], b[idx]);
+}
+
+int __fastcall DetourE5CrtMemcmp(const void* a_raw, const void* b_raw, size_t n) noexcept {
+    const auto* a = reinterpret_cast<const uint8_t*>(a_raw);
+    const auto* b = reinterpret_cast<const uint8_t*>(b_raw);
+    if (n >= 16u) {
+        {
+            const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
+            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+            const uint32_t m = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)));
+            if (m != 0xFFFFu) {
+                return E5CmpVec16Mismatch(a, b, m);
+            }
+        }
+        if (n == 16u) return 0;
+
+        const uint8_t* const a_end = a + n;
+        const uint8_t* const b_end = b + n;
+        a += 16u;
+        b += 16u;
+        size_t rem = n - 16u;
+
+        while (rem >= 64u) {
+            const __m128i e0 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a)),
+                                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+            const __m128i e1 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + 16u)),
+                                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 16u)));
+            const __m128i e2 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + 32u)),
+                                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 32u)));
+            const __m128i e3 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + 48u)),
+                                              _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 48u)));
+            const __m128i all_eq = _mm_and_si128(_mm_and_si128(e0, e1), _mm_and_si128(e2, e3));
+            if (static_cast<uint32_t>(_mm_movemask_epi8(all_eq)) != 0xFFFFu) {
+                uint32_t m = static_cast<uint32_t>(_mm_movemask_epi8(e0));
+                if (m != 0xFFFFu) return E5CmpVec16Mismatch(a, b, m);
+                m = static_cast<uint32_t>(_mm_movemask_epi8(e1));
+                if (m != 0xFFFFu) return E5CmpVec16Mismatch(a + 16u, b + 16u, m);
+                m = static_cast<uint32_t>(_mm_movemask_epi8(e2));
+                if (m != 0xFFFFu) return E5CmpVec16Mismatch(a + 32u, b + 32u, m);
+                m = static_cast<uint32_t>(_mm_movemask_epi8(e3));
+                return E5CmpVec16Mismatch(a + 48u, b + 48u, m);
+            }
+            a += 64u;
+            b += 64u;
+            rem -= 64u;
+        }
+        while (rem >= 16u) {
+            const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
+            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+            const uint32_t m = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)));
+            if (m != 0xFFFFu) {
+                return E5CmpVec16Mismatch(a, b, m);
+            }
+            a += 16u;
+            b += 16u;
+            rem -= 16u;
+        }
+        if (rem != 0u) {
+            const uint8_t* const at = a_end - 16u;
+            const uint8_t* const bt = b_end - 16u;
+            const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(at));
+            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bt));
+            const uint32_t m = static_cast<uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)));
+            if (m != 0xFFFFu) {
+                return E5CmpVec16Mismatch(at, bt, m);
+            }
+        }
+        return 0;
+    }
+    if (n >= 8u) {
+        uint64_t xa = 0u, xb = 0u;
+        std::memcpy(&xa, a, 8u);
+        std::memcpy(&xb, b, 8u);
+        if (xa != xb) {
+            return (_byteswap_uint64(xa) < _byteswap_uint64(xb)) ? -1 : 1;
+        }
+        if (n > 8u) {
+            std::memcpy(&xa, a + (n - 8u), 8u);
+            std::memcpy(&xb, b + (n - 8u), 8u);
+            if (xa != xb) {
+                return (_byteswap_uint64(xa) < _byteswap_uint64(xb)) ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+    if (n >= 4u) {
+        uint32_t xa = 0u, xb = 0u;
+        std::memcpy(&xa, a, 4u);
+        std::memcpy(&xb, b, 4u);
+        if (xa != xb) {
+            return (_byteswap_ulong(xa) < _byteswap_ulong(xb)) ? -1 : 1;
+        }
+        if (n > 4u) {
+            std::memcpy(&xa, a + (n - 4u), 4u);
+            std::memcpy(&xb, b + (n - 4u), 4u);
+            if (xa != xb) {
+                return (_byteswap_ulong(xa) < _byteswap_ulong(xb)) ? -1 : 1;
+            }
+        }
+        return 0;
+    }
+    if (n >= 2u) {
+        if (a[0] != b[0]) return E5CmpByteU8(a[0], b[0]);
+        if (a[1] != b[1]) return E5CmpByteU8(a[1], b[1]);
+        if (n == 3u && a[2] != b[2]) return E5CmpByteU8(a[2], b[2]);
+        return 0;
+    }
+    if (n == 1u && a[0] != b[0]) {
+        return E5CmpByteU8(a[0], b[0]);
+    }
+    return 0;
+}
+
+// E5-3a: Supply route min-val updater (0x012C3840) — eliminates per-element call to CFixedPoint::operator-(100000)
+void __fastcall DetourE5SupRouteMinVals(uint8_t* obj) noexcept {
+    const uint8_t* const sub = *reinterpret_cast<const uint8_t* const*>(obj + 0x80);
+    const uint8_t* it  = *reinterpret_cast<const uint8_t* const*>(sub + 0x218);
+    const int64_t  cnt = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(sub + 0x224));
+    const uint8_t* const end = it + cnt * 24LL;
+    constexpr int64_t kNegOne = -100000LL;
+    for (; it != end; it += 24) {
+        uint8_t* const node = *reinterpret_cast<uint8_t* const*>(it + 0x08);
+        const int64_t  val  = *reinterpret_cast<const int64_t*>(it + 0x10);
+        node[0x1E] = 1u;
+        const int64_t cur = *reinterpret_cast<const int64_t*>(node + 0x38);
+        if (cur == kNegOne || cur > val) {
+            *reinterpret_cast<int64_t*>(node + 0x38) = val;
+        }
+    }
+    if (++t_e5_rmv_batch >= 64u) {
+        g_e5_route_minvals_fast.fetch_add(t_e5_rmv_batch, std::memory_order_relaxed);
+        t_e5_rmv_batch = 0u;
+    }
+}
+
+// E5-3b: Unit strength-cap updater (0x00C8D2C0) — 0-call leaf inlining ResolveHandle + CalcStrengthRatio
+void __fastcall DetourE5UnitStrCap(uint8_t* unit) noexcept {
+    const auto* const h = reinterpret_cast<const uint32_t*>(unit + 0x740);
+    if (h[0] == 0u && h[1] == 0u) {
+        return;
+    }
+    const uint8_t* const obj = InlineResolveHandleE5(h);
+    if (!obj) {
+        return;
+    }
+
+    const int64_t raw_cap  = *reinterpret_cast<const int64_t*>(unit + 0x308);
+    const int64_t cap_base = (raw_cap > 100LL) ? raw_cap : 100LL;
+    const int64_t max_val  = *reinterpret_cast<const int64_t*>(obj + 0x150);
+
+    int64_t out_val = 0LL;
+    if (max_val > 0LL) {
+        const int64_t cur_val = *reinterpret_cast<const int64_t*>(obj + 0x38);
+        // Fast exact path for normal fixed-point range [0 .. 9.22e13]
+        if (cur_val >= 0LL && cur_val <= 92233720368547LL && cap_base <= 92233720368547LL) {
+            if (cur_val == 0LL) {
+                out_val = 0LL;
+            } else if (cur_val >= max_val) {
+                out_val = cap_base;
+            } else {
+                const int64_t ratio = (cur_val * 100000LL) / max_val;
+                out_val = (cap_base * ratio) / 100000LL;
+                if (out_val < 0LL) out_val = 0LL;
+                else if (out_val > cap_base) out_val = cap_base;
+            }
+        } else {
+            // 100% bit-exact fallback matching 0x00FFBDE0 + 0x00C8D309 overflow wrap semantics
+            int64_t ratio = 0LL;
+            if (static_cast<uint64_t>(cur_val) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
+                ratio = 0xFFFFFFFFLL;
+            } else {
+                const int64_t num = static_cast<int64_t>(static_cast<uint64_t>(cur_val) * 100000ULL);
+                ratio = num / max_val;
+            }
+            if (ratio > 100000LL) ratio = 100000LL;
+            const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(cap_base) * static_cast<uint64_t>(ratio));
+            out_val = prod / 100000LL;
+            if (out_val < 0LL) out_val = 0LL;
+            else if (out_val > cap_base) out_val = cap_base;
+        }
+    }
+    *reinterpret_cast<int64_t*>(unit + 0x700) = out_val;
+    if (++t_e5_usc_batch >= 64u) {
+        g_e5_unit_str_cap_fast.fetch_add(t_e5_usc_batch, std::memory_order_relaxed);
+        t_e5_usc_batch = 0u;
+    }
+}
+
+// E5-3c: Airbase/unit metric vfunc (0x00CD5960) — 0-call early-out + inlines 0x00C5ACF0 & 0x00C5B270
+int64_t* __fastcall DetourE5AirBaseMetricVfunc(uint8_t* self, int64_t* out_val, int64_t* out_scaled) noexcept {
+    const uint8_t* const p = *reinterpret_cast<const uint8_t* const*>(self + 0x1E0);
+    if (!p) {
+        *out_val = 0LL;
+        return out_val;
+    }
+    const uint8_t* const sub = *reinterpret_cast<const uint8_t* const*>(p + 0xB8);
+    if ((sub[0xD2] & 1u) == 0u || *reinterpret_cast<const uint16_t*>(self + 0x23C) != 0u) {
+        *out_val = 0LL;
+        if (++t_e5_abm_batch >= 64u) {
+            g_e5_airbase_metric_fast.fetch_add(t_e5_abm_batch, std::memory_order_relaxed);
+            t_e5_abm_batch = 0u;
+        }
+        return out_val;
+    }
+
+    uint8_t* const base_obj = self - 0x10;
+    using FnGetMetric = void(__fastcall*)(uint8_t*, int64_t*);
+    void* const* const vt = *reinterpret_cast<void* const* const*>(base_obj);
+    int64_t tmp = 0LL;
+    reinterpret_cast<FnGetMetric>(vt[0x1B0u / 8u])(base_obj, &tmp);
+
+    const int64_t mult = *g_e5_airbase_metric_mul;
+    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(tmp) * static_cast<uint64_t>(mult));
+    *out_scaled = prod / 100000LL;
+    *reinterpret_cast<int32_t*>(self + 0x70) = 1;
+    *reinterpret_cast<int64_t*>(self + 0x78) = tmp;
+    *out_val = tmp;
+    if (++t_e5_abm_batch >= 64u) {
+        g_e5_airbase_metric_fast.fetch_add(t_e5_abm_batch, std::memory_order_relaxed);
+        t_e5_abm_batch = 0u;
+    }
+    return out_val;
+}
+
+// Guard: |stat| <= 9e7 && |cnt| <= 1e6 => |cnt * 100000 * stat| <= 9e18 < INT64_MAX (unsigned, zero UB)
+__forceinline int64_t ComputeAirScoreWingTerm(int64_t stat, int64_t cnt) noexcept {
+    if (static_cast<uint64_t>(stat) + 90000000ULL <= 180000000ULL &&
+        static_cast<uint64_t>(cnt) + 1000000ULL <= 2000000ULL) {
+        return cnt * stat;
+    }
+    const int64_t scaled_cnt = static_cast<int64_t>(static_cast<uint64_t>(cnt) * 100000ULL);
+    return static_cast<int64_t>(static_cast<uint64_t>(scaled_cnt) * static_cast<uint64_t>(stat)) / 100000LL;
+}
+
+// CCountry::CalcAirScore (0x0072E260) — dedup 0x7429B0 + hoist Tag::GetIndex + collapse 4 nested calls to 3 insns
+int64_t* __fastcall DetourE5CalcAirScore(uint8_t* country, int64_t* out_val, void* tooltip_str) noexcept {
+    if (tooltip_str != nullptr) {
+        return g_orig_e5_calc_air_score(country, out_val, tooltip_str);
+    }
+    const uint8_t* const air_data = g_fn_e5_get_air_data(country);
+    if (!air_data) {
+        *out_val = 0LL;
+        return out_val;
+    }
+
+    const uint8_t* const* const bases = *reinterpret_cast<const uint8_t* const* const*>(air_data + 0x10);
+    const int32_t base_cnt = *reinterpret_cast<const int32_t*>(air_data + 0x1C);
+    int64_t total = 0LL;
+    if (base_cnt > 0) {
+        const uint8_t* const tag_ptr = country + 8;
+        const int32_t tag_idx = (*reinterpret_cast<const uint32_t*>(tag_ptr) == 0u)
+            ? 0
+            : g_fn_e5_tag_idx(tag_ptr);
+        for (int32_t i = 0; i < base_cnt; ++i) {
+            const uint8_t* const base_obj = bases[i];
+            if (tag_idx < 0 || tag_idx >= *reinterpret_cast<const int32_t*>(base_obj + 0x3C)) {
+                continue;
+            }
+            const uint8_t* const* const slots = *reinterpret_cast<const uint8_t* const* const*>(base_obj + 0x30);
+            const uint8_t* const slot_ptr = slots[tag_idx];
+            if (!slot_ptr) continue;
+
+            const uint8_t* const arr = slot_ptr + 0xB8;
+            const uint8_t* const* const grps = *reinterpret_cast<const uint8_t* const* const*>(arr + 0x00);
+            const int32_t grp_cnt = *reinterpret_cast<const int32_t*>(arr + 0x0C);
+            for (int32_t g = 0; g < grp_cnt; ++g) {
+                const uint8_t* const grp = grps[g];
+                const uint8_t* const* const wings = *reinterpret_cast<const uint8_t* const* const*>(grp + 0x28);
+                const int32_t wing_cnt = *reinterpret_cast<const int32_t*>(grp + 0x34);
+                for (int32_t w = 0; w < wing_cnt; ++w) {
+                    const uint8_t* const wing = wings[w];
+                    // Collapses 0x00FEA9A0 -> 0x00FEAA50 -> 0x00FE84C0 -> 0x0109FB90(1)==0 (stat 0x33)
+                    const int8_t mission_slot = *reinterpret_cast<const int8_t*>(wing + 0x970 + 0x18);
+                    int64_t stat = 0LL;
+                    if (mission_slot != -1) {
+                        const uint8_t* const tbl = *reinterpret_cast<const uint8_t* const*>(wing + 0x970);
+                        stat = *reinterpret_cast<const int64_t*>(
+                            tbl + static_cast<int64_t>(mission_slot) * 0x278LL + 0x33LL * 8LL);
+                    } else {
+                        stat = *reinterpret_cast<const int64_t*>(wing + 0x390 + 0x33LL * 8LL);
+                    }
+                    const int64_t cnt = static_cast<int64_t>(*reinterpret_cast<const int32_t*>(wing + 0x7C));
+                    const int64_t term = ComputeAirScoreWingTerm(stat, cnt);
+                    total = static_cast<int64_t>(static_cast<uint64_t>(total) + static_cast<uint64_t>(term));
+                }
+            }
+        }
+    }
+
+    const int64_t mult = *g_e5_air_score_mult_slot;
+    *out_val = static_cast<int64_t>(static_cast<uint64_t>(total) * static_cast<uint64_t>(mult)) / 100000LL;
+    if (++t_e5_cas_batch >= 32u) {
+        g_e5_calc_air_score_fast.fetch_add(t_e5_cas_batch, std::memory_order_relaxed);
+        t_e5_cas_batch = 0u;
+    }
+    return out_val;
+}
+
+// E5-4b: CAirTheater::CollectMissionWings (0x00CC70A0) — hoists sorted-set insert out of innermost wing loop
+__forceinline void E5PushPtrPdxArray(uint8_t* arr, void* ptr, float grow_factor) noexcept {
+    int32_t size = *reinterpret_cast<int32_t*>(arr + 0x0C);
+    int32_t cap  = *reinterpret_cast<int32_t*>(arr + 0x08);
+    auto** data  = *reinterpret_cast<void***>(arr + 0x00);
+    if (size == cap) {
+        int32_t new_cap = static_cast<int32_t>(static_cast<float>(cap) * grow_factor);
+        if (size + 1 > new_cap) new_cap = size + 1;
+        void* const alloc = *reinterpret_cast<void**>(arr + 0x10);
+        using FnAlloc = void*(__fastcall*)(void*, size_t, size_t);
+        using FnFree  = void(__fastcall*)(void*, void*);
+        void* const* const vt = *reinterpret_cast<void* const* const*>(alloc);
+        auto** const new_buf = reinterpret_cast<void**>(
+            reinterpret_cast<FnAlloc>(vt[1])(alloc, static_cast<size_t>(new_cap) * 8u, 8u));
+        new_buf[size] = ptr;
+        if (size > 0 && data) {
+            std::memcpy(new_buf, data, static_cast<size_t>(size) * 8u);
+        }
+        *reinterpret_cast<int32_t*>(arr + 0x0C) = 0;
+        reinterpret_cast<FnFree>(vt[2])(alloc, data);
+        *reinterpret_cast<void***>(arr + 0x00)  = new_buf;
+        *reinterpret_cast<int32_t*>(arr + 0x08) = new_cap;
+        *reinterpret_cast<int32_t*>(arr + 0x0C) = size + 1;
+    } else {
+        data[size] = ptr;
+        *reinterpret_cast<int32_t*>(arr + 0x0C) = size + 1;
+    }
+}
+
+__forceinline void E5InsertUniqueSortedI32(uint8_t* arr, int32_t key, float grow_factor) noexcept {
+    int32_t* data = *reinterpret_cast<int32_t**>(arr + 0x00);
+    int32_t cap   = *reinterpret_cast<int32_t*>(arr + 0x08);
+    int32_t size  = *reinterpret_cast<int32_t*>(arr + 0x0C);
+
+    // Branchless lower_bound (signed int32 ascending, exact match to 0x00CC7300)
+    int32_t base = 0;
+    int32_t n = size;
+    while (n > 0) {
+        const int32_t half = n >> 1;
+        const int32_t mid = base + half;
+        if (data[mid] < key) {
+            base = mid + 1;
+            n -= half + 1;
+        } else {
+            n = half;
+        }
+    }
+    if (base < size && data[base] == key) {
+        return; // Already present — zero push/pop, zero realloc!
+    }
+
+    if (size == cap) {
+        int32_t new_cap = static_cast<int32_t>(static_cast<float>(cap) * grow_factor);
+        if (size + 1 > new_cap) new_cap = size + 1;
+        void* const alloc = *reinterpret_cast<void**>(arr + 0x10);
+        using FnAlloc = void*(__fastcall*)(void*, size_t, size_t);
+        using FnFree  = void(__fastcall*)(void*, void*);
+        void* const* const vt = *reinterpret_cast<void* const* const*>(alloc);
+        auto* const new_buf = reinterpret_cast<int32_t*>(
+            reinterpret_cast<FnAlloc>(vt[1])(alloc, static_cast<size_t>(new_cap) * 4u, 4u));
+        if (base > 0 && data) {
+            std::memcpy(new_buf, data, static_cast<size_t>(base) * 4u);
+        }
+        new_buf[base] = key;
+        if (base < size && data) {
+            std::memcpy(new_buf + base + 1, data + base, static_cast<size_t>(size - base) * 4u);
+        }
+        *reinterpret_cast<int32_t*>(arr + 0x0C) = 0;
+        reinterpret_cast<FnFree>(vt[2])(alloc, data);
+        *reinterpret_cast<int32_t**>(arr + 0x00) = new_buf;
+        *reinterpret_cast<int32_t*>(arr + 0x08)  = new_cap;
+        *reinterpret_cast<int32_t*>(arr + 0x0C)  = size + 1;
+    } else {
+        if (base < size) {
+            std::memmove(data + base + 1, data + base, static_cast<size_t>(size - base) * 4u);
+        }
+        data[base] = key;
+        *reinterpret_cast<int32_t*>(arr + 0x0C) = size + 1;
+    }
+}
+
+void __fastcall DetourE5CollectMissionWings(uint8_t* self, const uint8_t* filter) noexcept {
+    // 1. Reset bucket sizes (stride 0x18 at self+0x140, count self+0x14C)
+    uint8_t* const buckets = *reinterpret_cast<uint8_t**>(self + 0x140);
+    const int32_t bucket_cnt = *reinterpret_cast<const int32_t*>(self + 0x14C);
+    for (int32_t b = 0; b < bucket_cnt; ++b) {
+        *reinterpret_cast<int32_t*>(buckets + static_cast<ptrdiff_t>(b) * 24 + 0x0C) = 0;
+    }
+
+    const uint8_t* const* const items = *reinterpret_cast<const uint8_t* const* const*>(self + 0x10);
+    const int32_t item_cnt = *reinterpret_cast<const int32_t*>(self + 0x1C);
+    if (item_cnt <= 0) {
+        return;
+    }
+
+    // Hoist Tag::GetIndex(self + 0x90) ONCE before outer loop!
+    const uint8_t* const tag_ptr = self + 0x90;
+    const int32_t tag_idx = (*reinterpret_cast<const uint32_t*>(tag_ptr) == 0u)
+        ? 0
+        : g_fn_e5_tag_idx(tag_ptr);
+    const uint8_t* const filter_mask = *reinterpret_cast<const uint8_t* const*>(filter + 0x18);
+    const float grow_factor = *g_e5_cmw_grow_factor;
+
+    for (int32_t i = 0; i < item_cnt; ++i) {
+        const uint8_t* const item = items[i];
+        if (*reinterpret_cast<const uint64_t*>(item + 0x68) != 0ULL) {
+            continue;
+        }
+        const auto* const h = reinterpret_cast<const uint32_t*>(item + 0x60);
+        const uint8_t* const resolved = (h[0] == 0u && h[1] == 0u) ? nullptr : InlineResolveHandleE5(h);
+        if (!resolved) continue;
+
+        const uint8_t* const rdi = *reinterpret_cast<const uint8_t* const*>(resolved + 0x730);
+        if (*reinterpret_cast<const int32_t*>(rdi + 0x1B4) <= 0) {
+            continue;
+        }
+        const uint8_t* const p1f0 = *reinterpret_cast<const uint8_t* const*>(rdi + 0x1F0);
+        const uint8_t* const pc8  = *reinterpret_cast<const uint8_t* const*>(p1f0 + 0xC8);
+        const int32_t region_id   = *reinterpret_cast<const int32_t*>(pc8 + 0x60);
+        if (filter_mask[region_id] == 0u) {
+            continue;
+        }
+
+        const uint8_t* const* const tbl = *reinterpret_cast<const uint8_t* const* const*>(item + 0x30);
+        const uint8_t* const arr = tbl[tag_idx] + 0xB8;
+        const uint8_t* const* const grps = *reinterpret_cast<const uint8_t* const* const*>(arr + 0x00);
+        const int32_t grp_cnt = *reinterpret_cast<const int32_t*>(arr + 0x0C);
+        if (grp_cnt <= 0) continue;
+
+        uint8_t* const cur_bucket = buckets + static_cast<ptrdiff_t>(region_id) * 24;
+        bool pushed_any = false;
+        for (int32_t g = 0; g < grp_cnt; ++g) {
+            const uint8_t* const grp = grps[g];
+            uint8_t* const* const wings = *reinterpret_cast<uint8_t* const* const*>(grp + 0x28);
+            const int32_t wing_cnt = *reinterpret_cast<const int32_t*>(grp + 0x34);
+            for (int32_t w = 0; w < wing_cnt; ++w) {
+                uint8_t* const w_sub = wings[w] + 0x90;
+                if (*reinterpret_cast<void* const*>(w_sub + 0x30) != nullptr &&
+                    *reinterpret_cast<const int32_t*>(w_sub + 0x10) != 0) {
+                    continue;
+                }
+                E5PushPtrPdxArray(cur_bucket, w_sub, grow_factor);
+                pushed_any = true;
+            }
+        }
+        // Hoisted unique sorted insert: ONCE per outer airbase/region instead of once per wing!
+        if (pushed_any) {
+            E5InsertUniqueSortedI32(self + 0xC8, region_id, grow_factor);
+        }
+    }
+
+    if (++t_e5_cmw_batch >= 32u) {
+        g_e5_collect_wings_fast.fetch_add(t_e5_cmw_batch, std::memory_order_relaxed);
+        t_e5_cmw_batch = 0u;
+    }
+}
+
+// ============================================================================
+// Wave E5 Binding Validators (strict 0-RVA decoded-instruction verification)
+// ============================================================================
+bool ValidateAndBindResolveHandleE5(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_resolve_handle) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_resolve_handle);
+    uintptr_t hi_slot = 0u, low_arr = 0u, mid_slot = 0u;
+    size_t off = 0u;
+    while (off < 0x78u) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x78u - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+        // `mov rax, qword ptr [rip + disp32]` (48 8B 05 <disp32>)
+        if (ins.len == 7u && p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x05u) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 3u, 4u);
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(p + 7u) + static_cast<ptrdiff_t>(disp);
+            if (!hi_slot) hi_slot = tgt;
+            else if (!mid_slot) mid_slot = tgt;
+        }
+        // `lea r8, [rip + disp32]` (4C 8D 05 <disp32>)
+        if (ins.len == 7u && p[0] == 0x4Cu && p[1] == 0x8Du && p[2] == 0x05u) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 3u, 4u);
+            if (!low_arr) {
+                low_arr = reinterpret_cast<uintptr_t>(p + 7u) + static_cast<ptrdiff_t>(disp);
+            }
+        }
+        off += ins.len;
+    }
+    if (!hi_slot || !low_arr || !mid_slot) return false;
+    g_e5_hmgr_high = reinterpret_cast<const uint8_t* const*>(hi_slot);
+    g_e5_hmgr_low  = reinterpret_cast<const uint8_t* const*>(low_arr);
+    g_e5_hmgr_mid  = reinterpret_cast<const uint8_t* const*>(mid_slot);
+    return true;
+}
+
+bool ValidateAndBindE5CrtMemcmp(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_crt_memcmp || s.near_crt_memcmp < 5u) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_crt_memcmp);
+    // Verify `sub rdx, rcx; cmp r8, 8` prologue and `bswap rax; bswap rcx; cmp rax, rcx; sbb eax, eax; sbb eax, -1; ret` tail
+    return fn[0] == 0x48u && fn[1] == 0x2Bu && fn[2] == 0xD1u &&
+           fn[3] == 0x49u && fn[4] == 0x83u && fn[5] == 0xF8u && fn[6] == 0x08u &&
+           fn[0xB8] == 0x48u && fn[0xB9] == 0x0Fu && fn[0xBA] == 0xC8u &&
+           fn[0xC1] == 0x1Bu && fn[0xC2] == 0xC0u && fn[0xC3] == 0x83u &&
+           fn[0xC4] == 0xD8u && fn[0xC5] == 0xFFu && fn[0xC6] == 0xC3u;
+}
+
+bool ValidateAndBindE5SupRouteMinVals(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_sup_route_minvals || s.near_sup_route_minvals < 5u) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_route_minvals);
+    bool has_80 = false, has_218 = false, has_224 = false, has_neg_call = false;
+    size_t off = 0u;
+    while (off < 0x90u) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x90u - off);
+        if (ins.len == 0u) break;
+        if (ins.disp_size == 4u && ins.disp32 == 0x80)  has_80 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x218) has_218 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x224) has_224 = true;
+        if (ins.is_direct_call_rel32) {
+            const uint8_t* const tgt = fn + off + ins.len + ins.rel32;
+            if (tgt[0] == 0x48u && tgt[1] == 0xF7u && tgt[2] == 0xDAu && tgt[9] == 0xC3u) {
+                has_neg_call = true;
+            }
+        }
+        off += ins.len;
+    }
+    return has_80 && has_218 && has_224 && has_neg_call;
+}
+
+bool ValidateAndBindE5UnitStrCap(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_unit_str_cap || s.near_unit_str_cap < 5u) return false;
+    if (!ValidateAndBindResolveHandleE5(host_base, s)) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_unit_str_cap);
+    bool has_308 = false, has_700 = false, has_magic = false;
+    size_t off = 0u;
+    while (off < 0x94u) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x94u - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+        if (ins.disp_size == 4u && ins.disp32 == 0x308) has_308 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x700) has_700 = true;
+        if (ins.len == 10u && p[0] == 0x48u && p[1] == 0xB8u) {
+            uint64_t imm = 0u;
+            std::memcpy(&imm, p + 2u, 8u);
+            if (imm == 0x29F16B11C6D1E109ULL) has_magic = true;
+        }
+        off += ins.len;
+    }
+    return has_308 && has_700 && has_magic;
+}
+
+// Validates leaf airbase-slot getter (e.g. 0x00CB4690) uses +0x30 slot array and +0xB8 wing-group offset.
+bool VerifyE5AirBaseSlotGetter(uintptr_t fn_addr) noexcept {
+    if (!fn_addr) return false;
+    const uint8_t* const p0 = reinterpret_cast<const uint8_t*>(fn_addr);
+    bool has_30 = false, has_b8 = false;
+    size_t off = 0u;
+    while (off < 0x100u) {
+        // Stop on inter-function padding (2+ consecutive 0xCC); skip single assert int3 inside body.
+        if (p0[off] == 0xCCu && (off + 1u >= 0x100u || p0[off + 1u] == 0xCCu)) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p0 + off, 0x100u - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = p0 + off;
+        if (ins.disp_size == 1u && ins.disp32 == 0x30) has_30 = true;
+        if (ins.imm_size == 4u && sig_x64::ReadS32(p + ins.imm_off) == 0xB8) has_b8 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0xB8) has_b8 = true;
+        off += ins.len;
+        if (p[0] == 0xC3u) break;
+    }
+    return has_30 && has_b8;
+}
+
+bool ValidateAndBindE5AirBaseMetric(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_airbase_metric_vfunc || s.near_airbase_metric_vfunc < 5u) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_airbase_metric_vfunc);
+    uintptr_t mul_slot = 0u;
+    uintptr_t call_flag0 = 0u, call_flag1 = 0u;
+    uint32_t call_idx = 0u;
+    bool has_1e0 = false, has_1b0 = false, has_magic = false;
+    size_t off = 0u;
+    while (off < 0xE8u) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0xE8u - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+        if (ins.is_direct_call_rel32) {
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(p + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+            if (call_idx == 0u) call_flag0 = tgt;
+            else if (call_idx == 1u) call_flag1 = tgt;
+            ++call_idx;
+        }
+        if (ins.disp_size == 4u && ins.disp32 == 0x1E0) has_1e0 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x1B0) has_1b0 = true;
+        if (ins.len == 10u && p[0] == 0x48u && p[1] == 0xB8u) {
+            uint64_t imm = 0u;
+            std::memcpy(&imm, p + 2u, 8u);
+            if (imm == 0x29F16B11C6D1E109ULL) has_magic = true;
+        }
+        // `imul rdx, qword ptr [rip + disp32]` (48 0F AF 15 <disp32>)
+        if (ins.len == 8u && p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x15u) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 4u, 4u);
+            mul_slot = reinterpret_cast<uintptr_t>(p + 8u) + static_cast<ptrdiff_t>(disp);
+        }
+        off += ins.len;
+    }
+    if (!has_1e0 || !has_1b0 || !has_magic || !mul_slot || !call_flag0 || !call_flag1) return false;
+
+    // Decode 1-insn leaf flag getters (0x00C5ACF0 -> +0x24C, 0x00C5B270 -> +0x24D) to fail-closed on struct shift.
+    auto check_leaf_disp4 = [](uintptr_t callee, int32_t want_disp) noexcept -> bool {
+        const uint8_t* const cf = reinterpret_cast<const uint8_t*>(callee);
+        size_t o = 0u;
+        bool matched = false;
+        while (o < 0x18u) {
+            if (cf[o] == 0xCCu) break;
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(cf + o, 0x18u - o);
+            if (ins.len == 0u) break;
+            if (ins.disp_size == 4u && ins.disp32 == want_disp) matched = true;
+            const uint8_t op = cf[o];
+            o += ins.len;
+            if (op == 0xC3u) break;
+        }
+        return matched;
+    };
+    if (!check_leaf_disp4(call_flag0, 0x24C) || !check_leaf_disp4(call_flag1, 0x24D)) return false;
+
+    g_e5_airbase_metric_mul = reinterpret_cast<const int64_t*>(mul_slot);
+    return true;
+}
+
+bool ValidateAndBindE5CalcAirScore(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_calc_air_score || s.near_calc_air_score < 5u || !s.rva_tag_get_index) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_calc_air_score);
+    uintptr_t call0 = 0u, call1 = 0u, mul_slot = 0u;
+    uintptr_t call_slot_get = 0u, call_wing_stat = 0u;
+    uintptr_t last_direct_call = 0u;
+    uint32_t call_idx = 0u;
+    bool has_magic = false;
+    size_t off = 0u;
+    while (off < 0x3B8u) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x3B8u - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+        if (ins.is_direct_call_rel32) {
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(p + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+            if (call_idx == 0u) call0 = tgt;
+            else if (call_idx == 1u) call1 = tgt;
+            if (!call_slot_get && call_idx >= 2u && VerifyE5AirBaseSlotGetter(tgt)) {
+                call_slot_get = tgt;
+            }
+            last_direct_call = tgt;
+            ++call_idx;
+        }
+        // `imul rcx, rcx, 0x186A0` immediately follows `call GetWingMissionStat` (0x00FEA9A0)
+        if (!call_wing_stat && last_direct_call && ins.imm_size == 4u &&
+            sig_x64::ReadS32(p + ins.imm_off) == 100000) {
+            call_wing_stat = last_direct_call;
+        }
+        if (ins.len == 10u && p[0] == 0x49u && p[1] == 0xBCu) {
+            uint64_t imm = 0u;
+            std::memcpy(&imm, p + 2u, 8u);
+            if (imm == 0x29F16B11C6D1E109ULL) has_magic = true;
+        }
+        // `imul rbx, qword ptr [rip + disp32]` (48 0F AF 1D <disp32>)
+        if (ins.len == 8u && p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x1Du) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 4u, 4u);
+            mul_slot = reinterpret_cast<uintptr_t>(p + 8u) + static_cast<ptrdiff_t>(disp);
+        }
+        off += ins.len;
+    }
+    if (!call0 || call0 != call1 || !mul_slot || !has_magic || !call_slot_get || !call_wing_stat) {
+        return false;
+    }
+
+    // Validate 4-hop wing stat chain (0x00FEA9A0 -> 0x00FEAA50 -> 0x00FE84C0 -> 0x0109FB90)
+    // verifying offsets +0x970, +0x390, +0x18, stride 0x278, and bit-index ctz leaf.
+    uintptr_t hop2 = 0u;
+    {
+        const uint8_t* const h1 = reinterpret_cast<const uint8_t*>(call_wing_stat);
+        size_t o = 0u;
+        while (o < 0xB0u) {
+            if (h1[o] == 0xCCu && (o + 1u >= 0xB0u || h1[o + 1u] == 0xCCu)) break;
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(h1 + o, 0xB0u - o);
+            if (ins.len == 0u) break;
+            if (ins.is_direct_call_rel32) {
+                hop2 = reinterpret_cast<uintptr_t>(h1 + o + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+            }
+            const uint8_t op = h1[o];
+            o += ins.len;
+            if (op == 0xC3u) break;
+        }
+    }
+    if (!hop2) return false;
+
+    uintptr_t hop3 = 0u;
+    bool has_970 = false, has_390 = false;
+    {
+        const uint8_t* const h2 = reinterpret_cast<const uint8_t*>(hop2);
+        size_t o = 0u;
+        while (o < 0x100u) {
+            if (h2[o] == 0xCCu && (o + 1u >= 0x100u || h2[o + 1u] == 0xCCu)) break;
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(h2 + o, 0x100u - o);
+            if (ins.len == 0u) break;
+            if (ins.disp_size == 4u && ins.disp32 == 0x970) has_970 = true;
+            if (ins.disp_size == 4u && ins.disp32 == 0x390) has_390 = true;
+            if (has_970 && !hop3 && ins.is_direct_call_rel32) {
+                hop3 = reinterpret_cast<uintptr_t>(h2 + o + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+            }
+            const uint8_t op = h2[o];
+            o += ins.len;
+            if (op == 0xC3u) break;
+        }
+    }
+    if (!has_970 || !has_390 || !hop3) return false;
+
+    uintptr_t hop4 = 0u;
+    bool has_18 = false, has_278 = false;
+    {
+        const uint8_t* const h3 = reinterpret_cast<const uint8_t*>(hop3);
+        size_t o = 0u;
+        while (o < 0xB0u) {
+            if (h3[o] == 0xCCu && (o + 1u >= 0xB0u || h3[o + 1u] == 0xCCu)) break;
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(h3 + o, 0xB0u - o);
+            if (ins.len == 0u) break;
+            const uint8_t* const p = h3 + o;
+            if (!hop4 && ins.is_direct_call_rel32) {
+                hop4 = reinterpret_cast<uintptr_t>(p + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+            }
+            if (ins.disp_size == 1u && ins.disp32 == 0x18 &&
+                ins.opcode_off >= 1u && p[ins.opcode_off - 1u] == 0x0Fu && p[ins.opcode_off] == 0xBEu) {
+                has_18 = true;
+            }
+            if (ins.imm_size == 4u && sig_x64::ReadS32(p + ins.imm_off) == 0x278) {
+                has_278 = true;
+            }
+            o += ins.len;
+        }
+    }
+    if (!hop4 || !has_18 || !has_278) return false;
+
+    // Verify hop4 (0x0109FB90) contains the `xor eax, eax; sar ebx, 1` ctz loop (f(1) == 0)
+    bool has_ctz_sar = false;
+    {
+        const uint8_t* const h4 = reinterpret_cast<const uint8_t*>(hop4);
+        size_t o = 0u;
+        while (o < 0x140u) {
+            if (h4[o] == 0xCCu && (o + 1u >= 0x140u || h4[o + 1u] == 0xCCu)) break;
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(h4 + o, 0x140u - o);
+            if (ins.len == 0u) break;
+            const uint8_t* const p = h4 + o;
+            if (ins.len == 2u && p[0] == 0xD1u && p[1] == 0xFBu) {
+                has_ctz_sar = true;
+            }
+            o += ins.len;
+            if (p[0] == 0xC3u) break;
+        }
+    }
+    if (!has_ctz_sar) return false;
+
+    g_fn_e5_get_air_data     = reinterpret_cast<FnE5GetAirData>(call0);
+    g_e5_air_score_mult_slot = reinterpret_cast<const int64_t*>(mul_slot);
+    g_fn_e5_tag_idx          = reinterpret_cast<FnE5TagGetIndex>(host_base + s.rva_tag_get_index);
+    return true;
+}
+
+bool ValidateAndBindE5CollectMissionWings(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
+    if (!s.rva_collect_mission_wings || s.near_collect_mission_wings < 5u || !s.rva_tag_get_index) return false;
+    if (!ValidateAndBindResolveHandleE5(host_base, s)) return false;
+    const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_collect_mission_wings);
+    uintptr_t grow_ptr = 0u;
+    bool has_140 = false, has_c8 = false, has_730 = false;
+    bool has_callee_1b4 = false, has_callee_slot30_b8 = false, has_callee_wing30 = false;
+    size_t off = 0u;
+    while (off < 0x32Cu) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x32Cu - off);
+        if (ins.len == 0u) break;
+        const uint8_t* const p = fn + off;
+        if (ins.is_direct_call_rel32) {
+            const uintptr_t tgt = reinterpret_cast<uintptr_t>(p + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
+            const uint8_t* const cf = reinterpret_cast<const uint8_t*>(tgt);
+            // Leaf 1 (0x00C59850): `cmp dword ptr [rcx + 0x1B4], 0; setg al; ret`
+            if (!has_callee_1b4) {
+                size_t o = 0u;
+                while (o < 0x18u) {
+                    if (cf[o] == 0xCCu) break;
+                    const sig_x64::InsnInfo ci = sig_x64::DecodeInsn(cf + o, 0x18u - o);
+                    if (ci.len == 0u) break;
+                    if (ci.disp_size == 4u && ci.disp32 == 0x1B4) has_callee_1b4 = true;
+                    const uint8_t cop = cf[o];
+                    o += ci.len;
+                    if (cop == 0xC3u) break;
+                }
+            }
+            // Leaf 2 (0x00CB4690): slot array +0x30 and wing-group array +0xB8
+            if (!has_callee_slot30_b8 && VerifyE5AirBaseSlotGetter(tgt)) {
+                has_callee_slot30_b8 = true;
+            }
+            // Leaf 3 (0x007187C0): `mov rax, qword ptr [rcx + 0x30]; ret`
+            if (!has_callee_wing30) {
+                const sig_x64::InsnInfo ci0 = sig_x64::DecodeInsn(cf, 0x10u);
+                if (ci0.len >= 4u && ci0.disp_size == 1u && ci0.disp32 == 0x30 && cf[ci0.len] == 0xC3u) {
+                    has_callee_wing30 = true;
+                }
+            }
+        }
+        if (ins.disp_size == 4u && ins.disp32 == 0x140) has_140 = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0xC8)  has_c8  = true;
+        if (ins.disp_size == 4u && ins.disp32 == 0x730) has_730 = true;
+        // `movss xmm6, dword ptr [rip + disp32]` (F3 0F 10 35 <disp32>)
+        if (ins.len == 8u && p[0] == 0xF3u && p[1] == 0x0Fu && p[2] == 0x10u && p[3] == 0x35u) {
+            int32_t disp = 0;
+            std::memcpy(&disp, p + 4u, 4u);
+            grow_ptr = reinterpret_cast<uintptr_t>(p + 8u) + static_cast<ptrdiff_t>(disp);
+        }
+        off += ins.len;
+    }
+    if (!has_140 || !has_c8 || !has_730 || !grow_ptr ||
+        !has_callee_1b4 || !has_callee_slot30_b8 || !has_callee_wing30) {
+        return false;
+    }
+    g_e5_cmw_grow_factor = reinterpret_cast<const float*>(grow_ptr);
+    g_fn_e5_tag_idx      = reinterpret_cast<FnE5TagGetIndex>(host_base + s.rva_tag_get_index);
+    return true;
 }
 
 void PrepareLateAccelContext(uintptr_t host_base, const LateAccelContext& ctx) noexcept {
@@ -1112,7 +5603,18 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    if (s.rva_land_astar_zero_loop) {
+    // Wave E1-C: Land Pathfinding A* (0x00E9F680) — full zero-alloc TLS generation-stamped A*.
+    // When hooked, skip the redundant ERMS zero-loop patch at 0x00E9F8F6!
+    bool land_astar_hooked = false;
+    if (ValidateAndBindLandAStar(host_base, s)) {
+        if (hook_late("HOI4_LandAStar", s.rva_land_astar, s.near_land_astar,
+                      reinterpret_cast<void*>(&DetourLandAStar),
+                      reinterpret_cast<void**>(&g_orig_land_astar))) {
+            land_astar_hooked = true;
+        }
+    }
+
+    if (!land_astar_hooked && s.rva_land_astar_zero_loop) {
         static constexpr uint8_t kExpZero31[31] = {
             0x8B, 0xCF, 0x49, 0x8D, 0x45, 0x10, 0x0F, 0x1F, 0x40, 0x00,
             0x48, 0x89, 0x70, 0xF0, 0x48, 0x89, 0x70, 0xF8, 0x48, 0x89, 0x30,
@@ -1170,14 +5672,334 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_railway_astar));
     }
 
+    // Wave D: UpdateSupply lambda_6 (0x0F52610, 4.66s / 94.4% pure lock-xadd self)
+    if (s.rva_sup_lambda6 && s.near_sup_lambda6 >= 5u && s.rva_sup_lambda6_callee) {
+        g_fn_sup_lambda6_callee = reinterpret_cast<FnSupLambda6Callee>(host_base + s.rva_sup_lambda6_callee);
+        // Structurally verify callee (0x12B4760) layout before enabling inline 5ns fast-path:
+        //   +0x06: 48 8B 41 78           mov rax, [rcx + 0x78]
+        //   +0x0D: 83 B8 84 04 00 00 00  cmp dword ptr [rax + 0x484], 0
+        //   +0x16: 8B 81 B8 00 00 00     mov eax, [rcx + 0xB8]
+        const uint8_t* const cp = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_lambda6_callee);
+        g_sup_l6_inline_ok =
+            (cp[0x06] == 0x48u && cp[0x07] == 0x8Bu && cp[0x08] == 0x41u && cp[0x09] == 0x78u &&
+             cp[0x0D] == 0x83u && cp[0x0E] == 0xB8u && cp[0x0F] == 0x84u && cp[0x10] == 0x04u &&
+             cp[0x11] == 0x00u && cp[0x12] == 0x00u && cp[0x13] == 0x00u &&
+             cp[0x16] == 0x8Bu && cp[0x17] == 0x81u && cp[0x18] == 0xB8u && cp[0x19] == 0x00u &&
+             cp[0x1A] == 0x00u && cp[0x1B] == 0x00u);
+        hook_late("HOI4_SupLambda6", s.rva_sup_lambda6, s.near_sup_lambda6,
+                  reinterpret_cast<void*>(&DetourSupplyLambda6),
+                  reinterpret_cast<void**>(&g_orig_sup_lambda6));
+    }
+
+    // Wave D: UpdateSupply lambda_4 (0x0F52570, 3.82s / 1.43s lock-xadd self)
+    if (s.rva_sup_lambda4 && s.near_sup_lambda4 >= 5u && s.rva_sup_lambda4_callee) {
+        g_fn_sup_lambda4_callee = reinterpret_cast<FnSupLambda4Callee>(host_base + s.rva_sup_lambda4_callee);
+        hook_late("HOI4_SupLambda4", s.rva_sup_lambda4, s.near_sup_lambda4,
+                  reinterpret_cast<void*>(&DetourSupplyLambda4),
+                  reinterpret_cast<void**>(&g_orig_sup_lambda4));
+    }
+
+    // Wave D: UpdateSupply lambda_AD0 (0x0F52AD0, 17.93s / Critical-Path Blame #6)
+    if (s.rva_sup_lambda_rst && s.near_sup_lambda_rst >= 5u && s.rva_sup_lambda_rst_callee) {
+        g_fn_sup_lambda_rst_callee = reinterpret_cast<FnSupLambdaRstCallee>(host_base + s.rva_sup_lambda_rst_callee);
+        hook_late("HOI4_SupLambdaRst", s.rva_sup_lambda_rst, s.near_sup_lambda_rst,
+                  reinterpret_cast<void*>(&DetourSupplyLambdaResetNodes),
+                  reinterpret_cast<void**>(&g_orig_sup_lambda_rst));
+    }
+
+    // Wave D: ClearScopeTreeNode (0x0655000, 2.53s / 2.37s pure self + eliminates memcpy(0))
+    if (s.rva_clear_scope_tree && s.near_clear_scope_tree >= 5u && s.rva_clear_scope_tree_append) {
+        g_fn_clear_scope_tree_append = reinterpret_cast<FnClearScopeAppend>(host_base + s.rva_clear_scope_tree_append);
+        hook_late("HOI4_ClearScopeTree", s.rva_clear_scope_tree, s.near_clear_scope_tree,
+                  reinterpret_cast<void*>(&DetourClearScopeTreeNode),
+                  reinterpret_cast<void**>(&g_orig_clear_scope_tree));
+    }
+
+    // Wave D: FindTargetEntryByCountryTag (0x105D020, 1.79s / 1.49s self inside 0x0D86AA0)
+    if (s.rva_matches_ctry_tag && s.near_matches_ctry_tag >= 5u &&
+        s.rva_mct_scope_ctor && s.rva_mct_scope_dtor &&
+        s.rva_mct_eval_dyn_tag && s.rva_mct_resolve_tag && s.rva_mct_tag_idx) {
+        g_fn_mct_scope_ctor   = reinterpret_cast<FnMctScopeCtor>(host_base + s.rva_mct_scope_ctor);
+        g_fn_mct_scope_dtor   = reinterpret_cast<FnMctScopeDtor>(host_base + s.rva_mct_scope_dtor);
+        g_fn_mct_eval_dyn_tag = reinterpret_cast<FnMctEvalDynTag>(host_base + s.rva_mct_eval_dyn_tag);
+        g_fn_mct_resolve_tag  = reinterpret_cast<FnMctResolveTag>(host_base + s.rva_mct_resolve_tag);
+        g_fn_mct_tag_idx      = reinterpret_cast<FnMctTagIdx>(host_base + s.rva_mct_tag_idx);
+        hook_late("HOI4_MatchesCtryTag", s.rva_matches_ctry_tag, s.near_matches_ctry_tag,
+                  reinterpret_cast<void*>(&DetourFindTargetEntryByCountryTag),
+                  reinterpret_cast<void**>(&g_orig_matches_ctry_tag));
+    }
+
+    // Wave D2 — H3: Case-Insensitive FNV-1a 32-bit Robin Hood Lookup (0x2547D20, Spike #7)
+    if (s.rva_ci_rh_lookup && s.near_ci_rh_lookup >= 5u && s.rva_crt_locale_changed) {
+        g_crt_locale_changed_slot = reinterpret_cast<const int32_t*>(host_base + s.rva_crt_locale_changed);
+        hook_late("HOI4_CaseInsensRHLookup", s.rva_ci_rh_lookup, s.near_ci_rh_lookup,
+                  reinterpret_cast<void*>(&DetourCaseInsensitiveRHLookup),
+                  reinterpret_cast<void**>(&g_orig_ci_rh_lookup));
+    }
+
+    // Wave D2 — H1: CGradientBorder::CFillBufferThreaded (0x163BCC0, Startup #1 = 9.66s + 1.59s)
+    if (s.rva_grad_border_fill && s.near_grad_border_fill >= 5u) {
+        hook_late("HOI4_GradBorderFill", s.rva_grad_border_fill, s.near_grad_border_fill,
+                  reinterpret_cast<void*>(&DetourGradientBorderFill),
+                  reinterpret_cast<void**>(&g_orig_grad_border_fill));
+    }
+
+    // Wave D2 — H2: Supply Distribution Loop Dead-IDIV + Fast-Div W^X Stub (0x12B1AD0 in 0x12B0FF0)
+    // Gated by s.near_sup_dist_fn >= 5u so BodyContract auto-sleeps the W^X stub if 0x12B0FF0 changes!
+    if (s.rva_sup_dist_fn && s.near_sup_dist_fn >= 5u &&
+        s.rva_sup_dist_idiv_loop && s.rva_sup_dist_nonlast && s.rva_sup_dist_last) {
+        if (InstallSupplyDistIdivStub(host_base, s.rva_sup_dist_idiv_loop,
+                                      s.rva_sup_dist_nonlast, s.rva_sup_dist_last)) {
+            ++g_wx_micro_stubs;
+            any = true;
+        }
+    }
+
+    // Wave D2 — Bonus: SupplyNode Dual std::stable_sort Worker (0x0F45A50, Blame #3 = 372ms)
+    if (g_ctx.gamestate_slot && g_ctx.off_gs_tag_to_idx &&
+        s.rva_sup_node_stable_sort && s.near_sup_node_stable_sort >= 5u) {
+        hook_late("HOI4_SupNodeStableSort", s.rva_sup_node_stable_sort, s.near_sup_node_stable_sort,
+                  reinterpret_cast<void*>(&DetourSupplyNodeStableSort),
+                  reinterpret_cast<void**>(&g_orig_sup_node_stable_sort));
+    }
+
+    // Wave E1-A: Missed lock-xadd Parallel Lambdas (0x0020D460 & 0x00CC8400)
+    if (s.rva_army_member_lambda && s.near_army_member_lambda >= 5u) {
+        hook_late("HOI4_ArmyMemberLambda", s.rva_army_member_lambda, s.near_army_member_lambda,
+                  reinterpret_cast<void*>(&DetourArmyMemberLambda),
+                  reinterpret_cast<void**>(&g_orig_army_member_lambda));
+    }
+    if (s.rva_strat_air_lambda && s.near_strat_air_lambda >= 5u && s.rva_strat_air_lambda_callee) {
+        g_fn_strat_air_callee = reinterpret_cast<FnStratAirRangeBody>(host_base + s.rva_strat_air_lambda_callee);
+        hook_late("HOI4_StratAirLambda", s.rva_strat_air_lambda, s.near_strat_air_lambda,
+                  reinterpret_cast<void*>(&DetourStratAirLambda),
+                  reinterpret_cast<void**>(&g_orig_strat_air_lambda));
+    }
+
+    // Wave E2 — P1: CArmy::CalcOrgRegain unconditional CTriggerScope skip
+    if (s.rva_army_calc_org_regain && s.near_army_calc_org_regain >= 5u &&
+        s.rva_org_scope_patch_site && s.rva_org_scope_skip_dst && s.org_dyn_mod_id) {
+        if (InstallOrgRegainScopeSkipStub(host_base, s.rva_org_scope_patch_site,
+                                          s.rva_org_scope_skip_dst, s.org_dyn_mod_id)) {
+            ++g_wx_micro_stubs;
+            any = true;
+        }
+    }
+
+    // Wave E2 — P2a: Player frontline dead debug loop skip
+    if (s.rva_frontline_dbg_fn && s.near_frontline_dbg_fn >= 5u &&
+        s.rva_frontline_dbg_start && s.rva_frontline_dbg_end && s.rva_frontline_dbg_stub) {
+        if (InstallFrontlineDbgSkipStub(host_base, s.rva_frontline_dbg_start,
+                                        s.rva_frontline_dbg_end, s.rva_frontline_dbg_stub)) {
+            ++g_wx_micro_stubs;
+            any = true;
+        }
+    }
+
+    // Wave E2 — P2b: CRefPtr::_pPtr mut & const zero-frame guarded fast patch
+    if (s.rva_assert_enabled_flag) {
+        if (s.rva_refptr_get_mut && s.near_refptr_get_mut >= 5u &&
+            InstallRefPtrFastPatch("HOI4_RefPtrMutFast", host_base, s.rva_refptr_get_mut, s.rva_assert_enabled_flag)) {
+            ++g_e2_refptr_patched;
+            ++g_wx_micro_stubs;
+            any = true;
+        }
+        if (s.rva_refptr_get_const && s.near_refptr_get_const >= 5u &&
+            InstallRefPtrFastPatch("HOI4_RefPtrConstFast", host_base, s.rva_refptr_get_const, s.rva_assert_enabled_flag)) {
+            ++g_e2_refptr_patched;
+            ++g_wx_micro_stubs;
+            any = true;
+        }
+    }
+
+    // Wave E2 — P4: Supply country consumer->province distribution (0x012B6200)
+    if (g_ctx.gamestate_slot && g_ctx.off_gs_tag_to_idx &&
+        s.rva_sup_ctry2_prov && s.near_sup_ctry2_prov >= 5u &&
+        s.rva_sup_ctry2_helper && s.rva_sup_ctry2_mul) {
+        g_fn_sup_ctry2_helper = reinterpret_cast<FnSupCtry2Helper>(host_base + s.rva_sup_ctry2_helper);
+        g_sup_ctry2_mul_slot  = reinterpret_cast<const int64_t*>(host_base + s.rva_sup_ctry2_mul);
+        hook_late("HOI4_SupCtry2Prov", s.rva_sup_ctry2_prov, s.near_sup_ctry2_prov,
+                  reinterpret_cast<void*>(&DetourSupplyCtry2Prov),
+                  reinterpret_cast<void**>(&g_orig_sup_ctry2_prov));
+    }
+
+    // Wave E2 — P5a: Equipment validity chain (0x00CF5230)
+    if (s.rva_equip_valid_chain && s.near_equip_valid_chain >= 5u &&
+        s.rva_eq_scope_ctor && s.rva_eq_scope_set_ctry && s.rva_eq_scope_dtor) {
+        g_fn_eq_scope_ctor     = reinterpret_cast<FnEqScopeCtor>(host_base + s.rva_eq_scope_ctor);
+        g_fn_eq_scope_set_ctry = reinterpret_cast<FnEqScopeSetCtry>(host_base + s.rva_eq_scope_set_ctry);
+        g_fn_eq_scope_dtor     = reinterpret_cast<FnEqScopeDtor>(host_base + s.rva_eq_scope_dtor);
+        hook_late("HOI4_EquipValidChain", s.rva_equip_valid_chain, s.near_equip_valid_chain,
+                  reinterpret_cast<void*>(&DetourEquipValidChain),
+                  reinterpret_cast<void**>(&g_orig_equip_valid_chain));
+    }
+
+    // Wave E2 — P5b: Strength ratio zero-idiv leaf (0x00FFBDE0)
+    if (s.rva_calc_strength_ratio && s.near_calc_strength_ratio >= 5u) {
+        hook_late("HOI4_CalcStrengthRatio", s.rva_calc_strength_ratio, s.near_calc_strength_ratio,
+                  reinterpret_cast<void*>(&DetourCalcStrengthRatio),
+                  reinterpret_cast<void**>(&g_orig_calc_strength_ratio));
+    }
+
+    // Wave E2 — P5c: OpenList BFS 5x idiv r15d -> branchless cmove
+    if (s.rva_openlist_bfs_fn && s.near_openlist_bfs_fn >= 5u && s.rva_openlist_idiv[0]) {
+        const uint32_t n = InstallOpenListIdivPatches(host_base, s.rva_openlist_idiv);
+        if (n > 0u) {
+            g_e2_openlist_patched = n;
+            g_erms_patches += n;
+            any = true;
+        }
+    }
+
+    // CProduction::HourlyUpdate, SupplyFlowCollect, ArenaAlloc40Zero
+    if (g_ctx.enable_prod_arena_opt) {
+        if (ValidateAndBindProdHourlyUpdate(host_base, s)) {
+            hook_late("HOI4_ProdHourlyUpdate", s.rva_prod_hourly_update, s.near_prod_hourly_update,
+                      reinterpret_cast<void*>(&DetourProdHourlyUpdate),
+                      reinterpret_cast<void**>(&g_orig_prod_hourly_update));
+        }
+        if (ValidateAndBindSupplyFlowCollect(host_base, s)) {
+            hook_late("HOI4_SupplyFlowCollect", s.rva_supply_flow_collect, s.near_supply_flow_collect,
+                      reinterpret_cast<void*>(&DetourSupplyFlowCollect),
+                      reinterpret_cast<void**>(&g_orig_supply_flow_collect));
+        }
+        if (ValidateAndBindArenaAlloc40Zero(host_base, s)) {
+            hook_late("HOI4_ArenaAlloc40Zero", s.rva_arena_alloc40_zero, s.near_arena_alloc40_zero,
+                      reinterpret_cast<void*>(&DetourArenaAlloc40Zero),
+                      reinterpret_cast<void**>(&g_orig_arena_alloc40_zero));
+        }
+    }
+
+    // 4x UpdateSupply Critical-Path lock-xadd Batched Lambdas (0x0F52CA0/D10/2C0/110)
+    if (g_ctx.enable_supply_lambdas_opt) {
+        g_e4_assert_enabled_slot = s.rva_assert_enabled_flag
+            ? reinterpret_cast<const uint8_t*>(host_base + s.rva_assert_enabled_flag)
+            : nullptr;
+        if (ValidateAndBindSupLambdaSort(host_base, s)) {
+            hook_late("HOI4_SupLambdaSort", s.rva_sup_lambda_sort, s.near_sup_lambda_sort,
+                      reinterpret_cast<void*>(&DetourSupLambdaSort),
+                      reinterpret_cast<void**>(&g_orig_sup_lambda_sort));
+        }
+        if (ValidateAndBindSupLambdaCtryProv(host_base, s)) {
+            hook_late("HOI4_SupLambdaCtryProv", s.rva_sup_lambda_ctry_prov, s.near_sup_lambda_ctry_prov,
+                      reinterpret_cast<void*>(&DetourSupLambdaCtryProv),
+                      reinterpret_cast<void**>(&g_orig_sup_lambda_ctry_prov));
+        }
+        if (ValidateAndBindSupLambdaCtryUpd(host_base, s)) {
+            hook_late("HOI4_SupLambdaCtryUpd", s.rva_sup_lambda_ctry_upd, s.near_sup_lambda_ctry_upd,
+                      reinterpret_cast<void*>(&DetourSupLambdaCtryUpd),
+                      reinterpret_cast<void**>(&g_orig_sup_lambda_ctry_upd));
+        }
+        if (ValidateAndBindSupLambdaProvMod(host_base, s)) {
+            hook_late("HOI4_SupLambdaProvMod", s.rva_sup_lambda_prov_mod, s.near_sup_lambda_prov_mod,
+                      reinterpret_cast<void*>(&DetourSupLambdaProvMod),
+                      reinterpret_cast<void**>(&g_orig_sup_lambda_prov_mod));
+        }
+    }
+
+    // CProductionLine::CanProduce (0x00C30880, 39B) zero-frame inline archetype walk
+    if (g_ctx.enable_can_produce_opt && ValidateAndBindProdLineCanProduce(host_base, s)) {
+        hook_late("HOI4_ProdLineCanProduce", s.rva_prod_line_can_produce, s.near_prod_line_can_produce,
+                  reinterpret_cast<void*>(&DetourProdLineCanProduce),
+                  reinterpret_cast<void**>(&g_orig_prod_line_can_produce));
+    }
+
+    // Static CRT memcmp (0x02611CE0) -> unaligned baseline SSE2
+    if (g_ctx.enable_crt_memcmp_sse2 && ValidateAndBindE5CrtMemcmp(host_base, s)) {
+        if (hook_late("HOI4_E5_CrtMemcmp", s.rva_crt_memcmp, s.near_crt_memcmp,
+                      reinterpret_cast<void*>(&DetourE5CrtMemcmp),
+                      reinterpret_cast<void**>(&g_orig_e5_crt_memcmp))) {
+            g_e5_crt_memcmp_hooked = true;
+            ++g_e5_hooks_installed;
+        }
+    }
+
+    // Compact simulation leaves (SupRouteMinVals + UnitStrCap + AirBaseMetricVfunc)
+    if (g_ctx.enable_sim_leaf_inlines) {
+        if (ValidateAndBindE5SupRouteMinVals(host_base, s)) {
+            if (hook_late("HOI4_E5_SupRouteMinVals", s.rva_sup_route_minvals, s.near_sup_route_minvals,
+                          reinterpret_cast<void*>(&DetourE5SupRouteMinVals),
+                          reinterpret_cast<void**>(&g_orig_e5_sup_route_minvals))) {
+                ++g_e5_hooks_installed;
+            }
+        }
+        if (ValidateAndBindE5UnitStrCap(host_base, s)) {
+            if (hook_late("HOI4_E5_UnitStrCap", s.rva_unit_str_cap, s.near_unit_str_cap,
+                          reinterpret_cast<void*>(&DetourE5UnitStrCap),
+                          reinterpret_cast<void**>(&g_orig_e5_unit_str_cap))) {
+                ++g_e5_hooks_installed;
+            }
+        }
+        if (ValidateAndBindE5AirBaseMetric(host_base, s)) {
+            if (hook_late("HOI4_E5_AirBaseMetric", s.rva_airbase_metric_vfunc, s.near_airbase_metric_vfunc,
+                          reinterpret_cast<void*>(&DetourE5AirBaseMetricVfunc),
+                          reinterpret_cast<void**>(&g_orig_e5_airbase_metric))) {
+                ++g_e5_hooks_installed;
+            }
+        }
+    }
+
+    // Air score & mission wing collection hotspots (CalcAirScore + CollectMissionWings)
+    if (g_ctx.enable_air_hotspot_opt) {
+        if (ValidateAndBindE5CalcAirScore(host_base, s)) {
+            if (hook_late("HOI4_E5_CalcAirScore", s.rva_calc_air_score, s.near_calc_air_score,
+                          reinterpret_cast<void*>(&DetourE5CalcAirScore),
+                          reinterpret_cast<void**>(&g_orig_e5_calc_air_score))) {
+                ++g_e5_hooks_installed;
+            }
+        }
+        if (ValidateAndBindE5CollectMissionWings(host_base, s)) {
+            if (hook_late("HOI4_E5_CollectMissionWings", s.rva_collect_mission_wings, s.near_collect_mission_wings,
+                          reinterpret_cast<void*>(&DetourE5CollectMissionWings),
+                          reinterpret_cast<void**>(&g_orig_e5_collect_wings))) {
+                ++g_e5_hooks_installed;
+            }
+        }
+    }
+
     return any;
+}
+
+int64_t CalcAirScoreWingTermForTest(int64_t stat, int64_t cnt) noexcept {
+    return ComputeAirScoreWingTerm(stat, cnt);
 }
 
 LateAccelStats GetLateAccelStats() noexcept {
     LateAccelStats st{};
     st.hooks_installed   = g_hooks_installed;
     st.erms_patches      = g_erms_patches;
+    st.wx_micro_stubs    = g_wx_micro_stubs;
     st.cgui_null_rescued = g_cgui_null_rescued.load(std::memory_order_relaxed);
+    st.sup_l6_batches    = g_sup_l6_batches.load(std::memory_order_relaxed);
+    st.sup_l4_batches    = g_sup_l4_batches.load(std::memory_order_relaxed);
+    st.sup_lrst_batches  = g_sup_lrst_batches.load(std::memory_order_relaxed);
+    st.scope_tree_noop   = g_scope_tree_noop.load(std::memory_order_relaxed);
+    st.mct_static_fast   = g_mct_static_fast.load(std::memory_order_relaxed);
+    st.lxd_army_batches  = g_lxd_army_batches.load(std::memory_order_relaxed);
+    st.lxd_air_batches   = g_lxd_air_batches.load(std::memory_order_relaxed);
+    st.land_astar_fast   = g_land_astar_fast.load(std::memory_order_relaxed);
+    uint64_t org_skips = 0u;
+    for (int i = 0; i < 16; ++i) org_skips += g_e2_org_skip_shards[i].count;
+    st.org_scope_skip    = org_skips;
+    st.frt_dbg_skip      = g_e2_frt_dbg_skip;
+    st.refptr_patched    = g_e2_refptr_patched;
+    st.openlist_patched  = g_e2_openlist_patched;
+    st.sup_ctry2_fast    = g_e2_sup_ctry2_fast.load(std::memory_order_relaxed);
+    st.eq_chain_fast     = g_e2_eq_chain_fast.load(std::memory_order_relaxed);
+    st.str_ratio_fast    = g_e2_str_ratio_fast.load(std::memory_order_relaxed);
+    st.prod_memo_hits    = g_e3_prod_memo_hits.load(std::memory_order_relaxed);
+    st.prod_vtc_hits     = g_e3_prod_vtc_hits.load(std::memory_order_relaxed);
+    st.supply_flow_fast  = g_e3_supply_flow_fast.load(std::memory_order_relaxed);
+    st.arena_zero_fast   = g_e3_arena_zero_fast.load(std::memory_order_relaxed);
+    st.e4_sup_lambda_batches = g_e4_sup_lambda_batches.load(std::memory_order_relaxed);
+    st.e4_can_produce_fast   = g_e4_can_produce_fast.load(std::memory_order_relaxed);
+    st.e5_hooks_installed    = g_e5_hooks_installed;
+    st.e5_crt_memcmp_hooked  = g_e5_crt_memcmp_hooked;
+    st.e5_route_minvals_fast = g_e5_route_minvals_fast.load(std::memory_order_relaxed);
+    st.e5_unit_str_cap_fast  = g_e5_unit_str_cap_fast.load(std::memory_order_relaxed);
+    st.e5_airbase_metric_fast = g_e5_airbase_metric_fast.load(std::memory_order_relaxed);
+    st.e5_calc_air_score_fast = g_e5_calc_air_score_fast.load(std::memory_order_relaxed);
+    st.e5_collect_wings_fast  = g_e5_collect_wings_fast.load(std::memory_order_relaxed);
     return st;
 }
 
@@ -1674,8 +6496,1844 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    printf("[PASS] LateAccel SDK unit tests (FormatInt/UInt, @TAG/@STATE/@NUMBER BuildVarName, EquipPool SSE2, CGui NULL Shield, OrderGetRoot/Parent LockFree + FindOwner SSE2, 78-Stat AccumSubUnitStats SSE2, TechSharingV16, RailwayAStar)\n");
+    // 9. Wave D: UpdateSupply lambda_6 / lambda_4 / lambda_rst coarsening + inline fast-path
+    {
+        constexpr int32_t kN = 300;
+        static uint32_t s_l6_slow_calls = 0u;
+        static uint32_t s_l4_calls = 0u;
+        static uint32_t s_lrst_calls = 0u;
+        static uint8_t  s_seen_l4[kN]{};
+        static uint8_t  s_seen_rst[kN]{};
+
+        auto saved_l6_fn   = g_fn_sup_lambda6_callee;
+        auto saved_l6_inl  = g_sup_l6_inline_ok;
+        auto saved_l4_fn   = g_fn_sup_lambda4_callee;
+        auto saved_rst_fn  = g_fn_sup_lambda_rst_callee;
+
+        std::memset(s_seen_l4, 0, sizeof(s_seen_l4));
+        std::memset(s_seen_rst, 0, sizeof(s_seen_rst));
+        s_l6_slow_calls = 0u; s_l4_calls = 0u; s_lrst_calls = 0u;
+
+        // Build 300 fake nodes + provs:
+        //   i%3==0 -> prov+0x484 = 5 (>0) -> fast out=0 (no callee)
+        //   i%3==1 -> prov+0x484 = 0, node+0xB8 = 0 -> fast out=1 (no callee)
+        //   i%3==2 -> prov+0x484 = 0, node+0xB8 = 2 -> calls slow callee returning 0 -> out=1
+        uint8_t* provs[kN]{};
+        uint8_t* nodes[kN]{};
+        int32_t  idx_arr[kN]{};
+        uint8_t  out_flags[kN]{};
+        auto*    data_arr = new uint8_t[kN * 0x320u]{};
+        for (int32_t i = 0; i < kN; ++i) {
+            idx_arr[i] = i;
+            provs[i] = new uint8_t[0x490u]{};
+            nodes[i] = new uint8_t[0xC0u]{};
+            *reinterpret_cast<uint8_t**>(nodes[i] + 0x78u) = provs[i];
+            if (i % 3 == 0) {
+                *reinterpret_cast<int32_t*>(provs[i] + 0x484u) = 5;
+            } else if (i % 3 == 2) {
+                *reinterpret_cast<int32_t*>(nodes[i] + 0xB8u) = 2;
+            }
+            *reinterpret_cast<int32_t*>(data_arr + static_cast<size_t>(i) * 0x320u) = i;
+        }
+        auto* sup_obj = new uint8_t[0x140u]{};
+        *reinterpret_cast<uint8_t***>(sup_obj + 0x108u) = nodes;
+        *reinterpret_cast<uint8_t**>(sup_obj + 0x120u)  = data_arr;
+
+        g_sup_l6_inline_ok = true;
+        g_fn_sup_lambda6_callee = +[](uint8_t*) noexcept -> uint8_t { ++s_l6_slow_calls; return 0u; };
+        g_fn_sup_lambda4_callee = +[](uint8_t* elem, const uint8_t*, uint8_t*) noexcept {
+            const int32_t id = *reinterpret_cast<const int32_t*>(elem);
+            if (id >= 0 && id < kN) ++s_seen_l4[id];
+            ++s_l4_calls;
+        };
+        g_fn_sup_lambda_rst_callee = +[](uint8_t* elem) noexcept {
+            const int32_t id = *reinterpret_cast<const int32_t*>(elem);
+            if (id >= 0 && id < kN) ++s_seen_rst[id];
+            ++s_lrst_calls;
+        };
+
+        int32_t* idx_arr_ptr = idx_arr;
+        uint8_t* out_flags_ptr = out_flags;
+        uint8_t* data_arr_ptr = data_arr;
+        alignas(8) uint8_t ctx[0x40]{};
+        *reinterpret_cast<int32_t*>(ctx + 0x18u) = kN;
+        *reinterpret_cast<int32_t*>(ctx + 0x20u) = 1; // vanilla stride=1 -> coarsened!
+        *reinterpret_cast<int32_t**>(ctx + 0x28u) = reinterpret_cast<int32_t*>(&idx_arr_ptr);
+        *reinterpret_cast<uint8_t**>(ctx + 0x30u) = sup_obj;
+        *reinterpret_cast<uint8_t**>(ctx + 0x38u) = reinterpret_cast<uint8_t*>(&out_flags_ptr);
+        alignas(8) uint8_t wrap[0x10]{};
+        *reinterpret_cast<uint8_t**>(wrap + 0x08u) = ctx;
+
+        DetourSupplyLambda6(wrap);
+        bool l6_ok = (s_l6_slow_calls == 100u);
+        for (int32_t i = 0; i < kN; ++i) {
+            const uint8_t exp = (i % 3 == 0) ? 0u : 1u;
+            if (out_flags[i] != exp) l6_ok = false;
+        }
+
+        *reinterpret_cast<int32_t*>(ctx + 0x00u) = 0;
+        DetourSupplyLambda4(wrap);
+        bool l4_ok = (s_l4_calls == static_cast<uint32_t>(kN));
+        for (int32_t i = 0; i < kN; ++i) if (s_seen_l4[i] != 1u) l4_ok = false;
+
+        *reinterpret_cast<int32_t*>(ctx + 0x00u) = 0;
+        *reinterpret_cast<uint8_t**>(ctx + 0x28u) = reinterpret_cast<uint8_t*>(&data_arr_ptr);
+        DetourSupplyLambdaResetNodes(wrap);
+        bool lrst_ok = (s_lrst_calls == static_cast<uint32_t>(kN));
+        for (int32_t i = 0; i < kN; ++i) if (s_seen_rst[i] != 1u) lrst_ok = false;
+
+        for (int32_t i = 0; i < kN; ++i) { delete[] provs[i]; delete[] nodes[i]; }
+        delete[] data_arr; delete[] sup_obj;
+        g_fn_sup_lambda6_callee    = saved_l6_fn;
+        g_sup_l6_inline_ok         = saved_l6_inl;
+        g_fn_sup_lambda4_callee    = saved_l4_fn;
+        g_fn_sup_lambda_rst_callee = saved_rst_fn;
+        if (!l6_ok || !l4_ok || !lrst_ok) {
+            printf("[FAIL] LateAccel Wave D SupplyLambdas l6=%d l4=%d lrst=%d\n", l6_ok, l4_ok, lrst_ok);
+            return false;
+        }
+    }
+
+    // 10. Wave D: ClearScopeTreeNode (leaf no-op + nested recycle + inline append + hard_delete pass-through)
+    {
+        static uint32_t s_append_calls = 0u;
+        static uint32_t s_hard_calls   = 0u;
+        s_append_calls = 0u; s_hard_calls = 0u;
+        auto saved_orig   = g_orig_clear_scope_tree;
+        auto saved_append = g_fn_clear_scope_tree_append;
+        g_orig_clear_scope_tree = +[](uint8_t*, uint8_t) noexcept { ++s_hard_calls; };
+        g_fn_clear_scope_tree_append = +[](uint8_t* p, int32_t pos, uint8_t* const* src, int32_t cnt) noexcept {
+            ++s_append_calls;
+            uint8_t** dst = *reinterpret_cast<uint8_t***>(p);
+            std::memcpy(dst + pos, src, static_cast<size_t>(cnt) * sizeof(void*));
+            *reinterpret_cast<int32_t*>(p + 0x0Cu) = pos + cnt;
+        };
+
+        alignas(8) uint8_t leaf_node[0x48]{};
+        DetourClearScopeTreeNode(leaf_node, 0u); // count==0 -> pure no-op!
+
+        alignas(8) uint8_t child0[0x58]{}; // leaf child (child0+0x34 == 0)
+        alignas(8) uint8_t child1[0x58]{}; // nested child with 1 grandchild
+        alignas(8) uint8_t gchild[0x58]{};
+        *reinterpret_cast<int32_t*>(child0 + 0x1Cu) = 77;
+        *reinterpret_cast<int32_t*>(child1 + 0x1Cu) = 88;
+        *reinterpret_cast<int32_t*>(gchild + 0x1Cu) = 99;
+        uint8_t* gc_arr[1] = { gchild };
+        uint8_t* c1_pool[4]{};
+        *reinterpret_cast<uint8_t***>(child1 + 0x10u + 0x18u) = gc_arr;
+        *reinterpret_cast<int32_t*>(child1 + 0x10u + 0x24u)   = 1;
+        *reinterpret_cast<uint8_t***>(child1 + 0x10u + 0x30u) = c1_pool;
+        *reinterpret_cast<int32_t*>(child1 + 0x10u + 0x38u)   = 4;
+        *reinterpret_cast<int32_t*>(child1 + 0x10u + 0x3Cu)   = 0;
+
+        uint8_t* root_ch[2] = { child0, child1 };
+        uint8_t* root_pool[4]{};
+        alignas(8) uint8_t root[0x48]{};
+        *reinterpret_cast<uint8_t***>(root + 0x18u) = root_ch;
+        *reinterpret_cast<int32_t*>(root + 0x24u)   = 2;
+        *reinterpret_cast<uint8_t***>(root + 0x30u) = root_pool;
+        *reinterpret_cast<int32_t*>(root + 0x38u)   = 4;
+        *reinterpret_cast<int32_t*>(root + 0x3Cu)   = 0;
+
+        DetourClearScopeTreeNode(root, 0u);
+        DetourClearScopeTreeNode(root, 1u); // hard_delete -> pass-through
+
+        const bool cst_ok = (s_append_calls == 0u) && (s_hard_calls == 1u) &&
+            (*reinterpret_cast<int32_t*>(root + 0x24u) == 0) &&
+            (*reinterpret_cast<int32_t*>(root + 0x3Cu) == 2) &&
+            (root_pool[0] == child0 && root_pool[1] == child1) &&
+            (*reinterpret_cast<int32_t*>(child0 + 0x1Cu) == 0) &&
+            (*reinterpret_cast<int32_t*>(child1 + 0x1Cu) == 0) &&
+            (*reinterpret_cast<int32_t*>(gchild + 0x1Cu) == 0) &&
+            (*reinterpret_cast<int32_t*>(child1 + 0x10u + 0x24u) == 0) &&
+            (*reinterpret_cast<int32_t*>(child1 + 0x10u + 0x3Cu) == 1) &&
+            (c1_pool[0] == gchild);
+
+        g_orig_clear_scope_tree      = saved_orig;
+        g_fn_clear_scope_tree_append = saved_append;
+        if (!cst_ok) {
+            printf("[FAIL] LateAccel Wave D ClearScopeTreeNode mismatch\n");
+            return false;
+        }
+    }
+
+    // 11. Wave D: FindTargetEntryByCountryTag (zero CScope ctor on static tags, dynamic fallback, miss)
+    {
+        static uint32_t s_ctor = 0u, s_dtor = 0u, s_dyn = 0u;
+        s_ctor = 0u; s_dtor = 0u; s_dyn = 0u;
+        auto sc = g_fn_mct_scope_ctor; auto sd = g_fn_mct_scope_dtor;
+        auto se = g_fn_mct_eval_dyn_tag; auto sr = g_fn_mct_resolve_tag; auto si = g_fn_mct_tag_idx;
+
+        g_fn_mct_scope_ctor = +[](void* b) noexcept -> void* { ++s_ctor; return b; };
+        g_fn_mct_scope_dtor = +[](void*) noexcept { ++s_dtor; };
+        g_fn_mct_eval_dyn_tag = +[](uint8_t*, void* out, void*, uint8_t) noexcept -> void* {
+            ++s_dyn; *reinterpret_cast<uint32_t*>(out) = 77u; return out;
+        };
+        g_fn_mct_resolve_tag = +[](uint8_t* obj, void* out, void*, uint8_t) noexcept -> void* {
+            *reinterpret_cast<uint32_t*>(out) = *reinterpret_cast<const uint32_t*>(obj);
+            return out;
+        };
+        g_fn_mct_tag_idx = +[](const uint32_t* t) noexcept -> uint32_t { return (*t == 55u) ? 9u : 0u; };
+
+        auto* entries = new uint8_t[3 * 0x220u]{};
+        *reinterpret_cast<int32_t*>(entries + 0 * 0x220u + 0x198u) = 42; // static tag 42
+        *reinterpret_cast<int32_t*>(entries + 1 * 0x220u + 0x198u) = 55; // static tag 55 (idx=9)
+        *reinterpret_cast<uint8_t*>(entries + 2 * 0x220u + 0xD0u)  = 1u; // dynamic tag -> 77
+
+        auto* owner = new uint8_t[0x4C0u]{};
+        *reinterpret_cast<uint8_t**>(owner + 0x4A8u) = entries;
+        *reinterpret_cast<int32_t*>(owner + 0x4B4u)  = 3;
+
+        const uint32_t q_static[2] = { 42u, 999u };
+        const uint32_t q_idx[2]    = { 99u, 9u }; // matches entry[1] via tag_idx==9
+        const uint32_t q_dyn[2]    = { 77u, 999u };
+        const uint32_t q_miss[2]   = { 123u, 88u };
+
+        uint8_t* r0 = DetourFindTargetEntryByCountryTag(owner, q_static);
+        const uint32_t ctor_after_static = s_ctor;
+        uint8_t* r1 = DetourFindTargetEntryByCountryTag(owner, q_idx);
+        uint8_t* r2 = DetourFindTargetEntryByCountryTag(owner, q_dyn);
+        uint8_t* r3 = DetourFindTargetEntryByCountryTag(owner, q_miss);
+
+        const bool mct_ok = (r0 == entries + 0 * 0x220u) && (ctor_after_static == 0u) &&
+                            (r1 == entries + 1 * 0x220u) &&
+                            (r2 == entries + 2 * 0x220u) && (s_dyn == 2u) &&
+                            (s_ctor == 2u) && (s_dtor == 2u) && (r3 == nullptr);
+
+        delete[] entries; delete[] owner;
+        g_fn_mct_scope_ctor = sc; g_fn_mct_scope_dtor = sd;
+        g_fn_mct_eval_dyn_tag = se; g_fn_mct_resolve_tag = sr; g_fn_mct_tag_idx = si;
+        if (!mct_ok) {
+            printf("[FAIL] LateAccel Wave D MatchesCtryTag mismatch ctor=%u dtor=%u dyn=%u\n", s_ctor, s_dtor, s_dyn);
+            return false;
+        }
+    }
+
+    // 12. Wave D2 H3: CaseInsensitiveRHLookup (SSO/heap, collisions, ASCII-only, embedded NUL, locale fallback)
+    {
+        static uint32_t s_ci_fb = 0u;
+        s_ci_fb = 0u;
+        const auto saved_orig = g_orig_ci_rh_lookup;
+        const auto saved_loc  = g_crt_locale_changed_slot;
+        int32_t loc_flag = 0;
+        g_crt_locale_changed_slot = &loc_flag;
+        g_orig_ci_rh_lookup = +[](const uint8_t*, uint8_t** out_it, const uint8_t*) noexcept -> uint8_t** {
+            ++s_ci_fb;
+            *out_it = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0x1234u));
+            return out_it;
+        };
+
+        auto ref_ci_hash = [](const char* s, size_t n) -> uint32_t {
+            uint32_t h = 0x811C9DC5u;
+            for (size_t i = 0u; i < n; ++i) {
+                uint32_t c = static_cast<uint8_t>(s[i]);
+                if (c >= 'A' && c <= 'Z') c += 0x20u;
+                h = (h ^ c) * 0x01000193u;
+            }
+            return h;
+        };
+
+        constexpr uint32_t kMask = 7u;
+        constexpr uint8_t  kMaxPsl = 4u;
+        // Total buckets = (mask + max_psl + 2) so end_idx = mask + max_psl + 1 is valid
+        std::vector<uint8_t> bmem((kMask + kMaxPsl + 2u) * 0x30u, 0u);
+        auto place_bucket = [&](uint32_t slot, uint8_t psl, const char* str, size_t len, bool heap) {
+            uint8_t* b = bmem.data() + static_cast<size_t>(slot) * 0x30u;
+            b[4] = psl;
+            *reinterpret_cast<uint64_t*>(b + 0x18) = static_cast<uint64_t>(len);
+            if (heap || len > 15u) {
+                *reinterpret_cast<const char**>(b + 0x08) = str;
+                *reinterpret_cast<uint64_t*>(b + 0x20)    = (len > 15u) ? len : 31ULL;
+            } else {
+                std::memcpy(b + 0x08, str, len);
+                *reinterpret_cast<uint64_t*>(b + 0x20) = 15ULL;
+            }
+        };
+
+        const char* const kHeapStr = "ger_infantry_equipment_1939_mk2";
+        const size_t kHeapLen      = std::strlen(kHeapStr);
+        const char kNulBucket[7]   = { 'a', 'b', 'c', '\0', 'x', 'y', 'z' };
+        const char kNulQuery[7]    = { 'A', 'B', 'C', '\0', 'q', 'r', 's' };
+        const char kNonAscii[4]    = { '\xC1', '@', '[', 'Z' };
+        const char kNonAsciiQ[4]   = { '\xC1', '@', '[', 'z' };
+        const char kNonAsciiBad[4] = { '\xE1', '@', '[', 'z' }; // 0xC1+0x20=0xE1 must NOT match in ASCII!
+
+        // Build clean single-slot and collision chains
+        uint8_t tbl[0x20]{};
+        *reinterpret_cast<uint8_t**>(tbl + 0x08) = bmem.data();
+        *reinterpret_cast<int32_t*>(tbl + 0x14)  = static_cast<int32_t>(kMask);
+        tbl[0x18] = kMaxPsl;
+        uint8_t* const expected_end = bmem.data() + static_cast<size_t>(kMask + kMaxPsl + 1u) * 0x30u;
+
+        // Place heap key at slot = hash&7, with a dummy collision ahead of it (psl=1 at slot, target psl=2 at slot+1)
+        const uint32_t h_heap = ref_ci_hash(kHeapStr, kHeapLen) & kMask;
+        place_bucket(h_heap, 1u, "dummy_collision_same_len_012345", kHeapLen, true);
+        place_bucket(h_heap + 1u, 2u, kHeapStr, kHeapLen, true);
+
+        auto lookup = [&](const char* q, size_t n) -> uint8_t* {
+            uint8_t kv[16]{};
+            *reinterpret_cast<const char**>(kv + 0) = q;
+            *reinterpret_cast<uint64_t*>(kv + 8)    = static_cast<uint64_t>(n);
+            uint8_t* out_it = nullptr;
+            uint8_t** ret = DetourCaseInsensitiveRHLookup(tbl, &out_it, kv);
+            return (ret == &out_it) ? out_it : nullptr;
+        };
+
+        bool ci_ok = (lookup("GeR_InFaNtRy_EqUiPmEnT_1939_Mk2", kHeapLen) == bmem.data() + static_cast<size_t>(h_heap + 1u) * 0x30u);
+        ci_ok = ci_ok && (lookup("GeR_InFaNtRy_EqUiPmEnT_1939_Mk3", kHeapLen) == expected_end);
+
+        // Fresh table for empty string, embedded NUL, and non-ASCII check
+        std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
+        const uint32_t h_empty = ref_ci_hash("", 0u) & kMask;
+        place_bucket(h_empty, 1u, "", 0u, false);
+        ci_ok = ci_ok && (lookup("", 0u) == bmem.data() + static_cast<size_t>(h_empty) * 0x30u);
+
+        std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
+        const uint32_t h_nul = ref_ci_hash(kNulBucket, 7u) & kMask;
+        place_bucket(h_nul, 1u, kNulBucket, 7u, false);
+        // Note: hash uses ALL 7 bytes (including after NUL), so same hash requires same tail or collision!
+        // Put kNulBucket at h_nul_q (simulating Robin Hood collision where hashes land in same probe chain):
+        std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
+        const uint32_t h_nul_q = ref_ci_hash(kNulQuery, 7u) & kMask;
+        place_bucket(h_nul_q, 1u, kNulBucket, 7u, false);
+        ci_ok = ci_ok && (lookup(kNulQuery, 7u) == bmem.data() + static_cast<size_t>(h_nul_q) * 0x30u);
+
+        std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
+        const uint32_t h_na = ref_ci_hash(kNonAscii, 4u) & kMask;
+        place_bucket(h_na, 1u, kNonAscii, 4u, false);
+        ci_ok = ci_ok && (lookup(kNonAsciiQ, 4u) == bmem.data() + static_cast<size_t>(h_na) * 0x30u);
+        // Force collision for kNonAsciiBad -> must NOT match kNonAscii!
+        std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
+        const uint32_t h_nab = ref_ci_hash(kNonAsciiBad, 4u) & kMask;
+        place_bucket(h_nab, 1u, kNonAscii, 4u, false);
+        ci_ok = ci_ok && (lookup(kNonAsciiBad, 4u) == expected_end);
+
+        // Non-zero locale flag must fall back to original
+        loc_flag = 1;
+        uint8_t* fb_res = lookup("abc", 3u);
+        ci_ok = ci_ok && (s_ci_fb == 1u) && (fb_res == reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0x1234u)));
+
+        g_orig_ci_rh_lookup       = saved_orig;
+        g_crt_locale_changed_slot = saved_loc;
+        if (!ci_ok) {
+            printf("[FAIL] LateAccel Wave D2 H3 CaseInsensRHLookup mismatch\n");
+            return false;
+        }
+    }
+
+    // 13. Wave D2 H1: CGradientBorder::CFillBufferThreaded exact bit-for-bit parity vs vanilla reference
+    {
+        auto run_grad_case = [](int32_t tile_w, int32_t tile_h) -> bool {
+            constexpr int32_t kW = 64, kH = 48;
+            const int32_t cols = (kW + tile_w - 1) / tile_w;
+            const int32_t rows = (kH + tile_h - 1) / tile_h;
+            const int32_t ncells_tot = cols * rows;
+
+            // Deterministic pseudo-random border points distributed across cells (some empty, some 13 pts!)
+            std::vector<std::vector<int16_t>> cell_pt_vecs(static_cast<size_t>(ncells_tot));
+            std::vector<uint8_t> cells_raw(static_cast<size_t>(ncells_tot) * 24u, 0u);
+            uint32_t rng = static_cast<uint32_t>(0x9E3779B9u ^ (tile_w * 31 + tile_h));
+            auto next_u = [&]() -> uint32_t { rng = rng * 1664525u + 1013904223u; return rng; };
+            for (int32_t gy = 0; gy < rows; ++gy) {
+                for (int32_t gx = 0; gx < cols; ++gx) {
+                    const int32_t idx = gy * cols + gx;
+                    if ((gx + gy) % 3 == 0) continue; // leave ~1/3 cells empty!
+                    const int32_t npts = (idx % 2 == 0) ? 13 : 5;
+                    auto& v = cell_pt_vecs[static_cast<size_t>(idx)];
+                    for (int32_t k = 0; k < npts; ++k) {
+                        const int16_t px = static_cast<int16_t>(gx * tile_w + static_cast<int32_t>(next_u() % static_cast<uint32_t>(tile_w)));
+                        const int16_t py = static_cast<int16_t>(gy * tile_h + static_cast<int32_t>(next_u() % static_cast<uint32_t>(tile_h)));
+                        v.push_back(px);
+                        v.push_back(py);
+                    }
+                    uint8_t* c = cells_raw.data() + static_cast<size_t>(idx) * 24u;
+                    *reinterpret_cast<const int16_t**>(c + 0x00) = v.data();
+                    *reinterpret_cast<int32_t*>(c + 0x0C)        = npts;
+                }
+            }
+
+            // Build 2 fake provinces covering overlapping scanlines that cross tile boundaries
+            struct Scan6 { int16_t sx; int16_t y; uint16_t len; };
+            static_assert(sizeof(Scan6) == 6u, "Scan6 must be 6B");
+            std::vector<Scan6> scans0, scans1;
+            for (int16_t y = 2; y < 28; ++y)  scans0.push_back(Scan6{ 3, y, 37 });
+            for (int16_t y = 20; y < 44; ++y) scans1.push_back(Scan6{ 15, y, 42 });
+
+            uint8_t def0[0xA0]{}, def1[0xA0]{};
+            *reinterpret_cast<const Scan6**>(def0 + 0x58) = scans0.data();
+            *reinterpret_cast<int32_t*>(def0 + 0x64)      = static_cast<int32_t>(scans0.size());
+            *reinterpret_cast<int32_t*>(def0 + 0x88)      = 3;
+            *reinterpret_cast<int32_t*>(def0 + 0x8C)      = 2;
+            *reinterpret_cast<int32_t*>(def0 + 0x90)      = 37;
+            *reinterpret_cast<int32_t*>(def0 + 0x94)      = 26;
+
+            *reinterpret_cast<const Scan6**>(def1 + 0x58) = scans1.data();
+            *reinterpret_cast<int32_t*>(def1 + 0x64)      = static_cast<int32_t>(scans1.size());
+            *reinterpret_cast<int32_t*>(def1 + 0x88)      = 15;
+            *reinterpret_cast<int32_t*>(def1 + 0x8C)      = 20;
+            *reinterpret_cast<int32_t*>(def1 + 0x90)      = 42;
+            *reinterpret_cast<int32_t*>(def1 + 0x94)      = 24;
+
+            static uint8_t s_prov0[0xC0]{}, s_prov1[0xC0]{};
+            *reinterpret_cast<uint8_t**>(s_prov0 + 0xB8) = def0;
+            *reinterpret_cast<uint8_t**>(s_prov1 + 0xB8) = def1;
+
+            FnGradGetProvVCall vtbl[1] = {
+                +[](void*, int32_t id) noexcept -> const uint8_t* { return (id == 0) ? s_prov0 : s_prov1; }
+            };
+            uint8_t fake_map[0x18]{};
+            *reinterpret_cast<FnGradGetProvVCall**>(fake_map + 8) = vtbl;
+
+            int32_t prov_ids[2] = { 0, 1 };
+            uint8_t prov_ids_arr[0x10]{};
+            *reinterpret_cast<int32_t**>(prov_ids_arr) = prov_ids;
+
+            uint8_t grid_obj[0x48]{};
+            *reinterpret_cast<int32_t*>(grid_obj + 0x30) = tile_w;
+            *reinterpret_cast<int32_t*>(grid_obj + 0x34) = tile_h;
+            *reinterpret_cast<int32_t*>(grid_obj + 0x38) = cols;
+            *reinterpret_cast<int32_t*>(grid_obj + 0x3C) = rows;
+
+            uint8_t cells_arr_obj[0x10]{};
+            *reinterpret_cast<uint8_t**>(cells_arr_obj) = cells_raw.data();
+
+            std::vector<uint8_t> pix_got(kW * kH, 0xCCu);
+            std::vector<uint8_t> pix_ref(kW * kH, 0xCCu);
+
+            uint8_t tex_obj[0x80]{};
+            *reinterpret_cast<int32_t*>(tex_obj + 0x34)  = kW;
+            *reinterpret_cast<int32_t*>(tex_obj + 0x38)  = kH;
+            *reinterpret_cast<uint8_t**>(tex_obj + 0x40) = pix_got.data();
+
+            uint8_t job[0x40]{};
+            *reinterpret_cast<uint8_t**>(job + 0x00) = prov_ids_arr;
+            *reinterpret_cast<uint8_t**>(job + 0x08) = fake_map;
+            *reinterpret_cast<uint8_t**>(job + 0x10) = grid_obj;
+            *reinterpret_cast<uint8_t**>(job + 0x18) = cells_arr_obj;
+            *reinterpret_cast<uint8_t**>(job + 0x20) = tex_obj;
+            *reinterpret_cast<float*>(job + 0x28)    = 4.0f;  // param_28
+            *reinterpret_cast<float*>(job + 0x2C)    = 12.0f; // param_2c
+            *reinterpret_cast<float*>(job + 0x30)    = 0.08f; // param_30
+
+            const int32_t rng2[2] = { 0, 2 };
+            DetourGradientBorderFill(job, rng2);
+
+            // Exact scalar reference matching hoi4+0x163BCC0 instruction-for-instruction
+            const float p28 = 4.0f, p2c = 12.0f, p30 = 0.08f;
+            const float r_sc = std::sqrt(p2c + p28) * 3.0f;
+            const int32_t rx = static_cast<int16_t>(static_cast<int32_t>(r_sc / static_cast<float>(tile_w) + 1.0f));
+            const int32_t ry = static_cast<int16_t>(static_cast<int32_t>(r_sc / static_cast<float>(tile_h) + 1.0f));
+            const float diag_sq = static_cast<float>(tile_w * tile_w) + static_cast<float>(tile_h * tile_h);
+            std::vector<uint8_t> ref_act(static_cast<size_t>(ncells_tot) + 2u, 0u);
+            std::vector<const uint8_t*> ref_ptrs(static_cast<size_t>((2 * rx + 1) * (2 * ry + 1)), nullptr);
+            const uint8_t* defs[2] = { def0, def1 };
+            for (int pi = 0; pi < 2; ++pi) {
+                const uint8_t* d = defs[pi];
+                const int32_t mx = *reinterpret_cast<const int32_t*>(d + 0x88);
+                const int32_t my = *reinterpret_cast<const int32_t*>(d + 0x8C);
+                const int32_t bw = *reinterpret_cast<const int32_t*>(d + 0x90);
+                const int32_t bh = *reinterpret_cast<const int32_t*>(d + 0x94);
+                for (int32_t gy = my / tile_h; gy <= (my + bh) / tile_h; ++gy) {
+                    for (int32_t gx = mx / tile_w; gx <= (mx + bw) / tile_w; ++gx) {
+                        if (gx < 0 || gx >= cols || gy < 0 || gy >= rows) continue;
+                        int32_t nc = 0;
+                        for (int32_t dy = -ry; dy <= ry; ++dy) {
+                            const int32_t ny = gy + dy;
+                            if (ny < 0 || ny >= rows) continue;
+                            for (int32_t dx = -rx; dx <= rx; ++dx) {
+                                const int32_t nx = gx + dx;
+                                if (nx < 0 || nx >= cols) continue;
+                                const uint8_t* c = cells_raw.data() + static_cast<size_t>(ny * cols + nx) * 24u;
+                                if (*reinterpret_cast<const int32_t*>(c + 0x0C) != 0) ref_ptrs[nc++] = c;
+                            }
+                        }
+                        float bd2 = 3.4028234663852886e+38f;
+                        if (nc > 0) {
+                            const int32_t cx = static_cast<int16_t>(gx * tile_w + tile_w / 2);
+                            const int32_t cy = static_cast<int16_t>(gy * tile_h + tile_h / 2);
+                            for (int32_t ci = 0; ci < nc; ++ci) {
+                                const int16_t* pts = *reinterpret_cast<const int16_t* const*>(ref_ptrs[ci]);
+                                const int32_t cnt  = *reinterpret_cast<const int32_t*>(ref_ptrs[ci] + 0x0C);
+                                for (int32_t j = 0; j < cnt; ++j) {
+                                    const float fdx = static_cast<float>(pts[j * 2] - cx);
+                                    const float fdy = static_cast<float>(pts[j * 2 + 1] - cy);
+                                    const float d2  = fdy * fdy + fdx * fdx;
+                                    if (d2 < bd2) { bd2 = d2; if (bd2 <= 0.5f) break; }
+                                    else if (d2 > bd2 + diag_sq) break;
+                                }
+                                if (bd2 <= 0.5f) break;
+                            }
+                        }
+                        ref_act[static_cast<size_t>(gy * cols + gx)] = (3.4028234663852886e+38f > bd2) ? 1u : 0u;
+                    }
+                }
+                int32_t cgx = -1, cgy = -1, nc = 0;
+                const int32_t sc_cnt = *reinterpret_cast<const int32_t*>(d + 0x64);
+                const Scan6* scs     = *reinterpret_cast<const Scan6* const*>(d + 0x58);
+                for (int32_t si = 0; si < sc_cnt; ++si) {
+                    const int32_t sx = scs[si].sx, py = scs[si].y;
+                    int32_t rem = sx % tile_w;
+                    uint8_t* ap = ref_act.data() + ((py / tile_h) * cols + (sx / tile_w));
+                    for (uint32_t dx_i = 0u; dx_i < scs[si].len; ++dx_i) {
+                        const int32_t px = static_cast<int16_t>(scs[si].sx + static_cast<int16_t>(dx_i));
+                        if (rem > tile_w) { rem -= tile_w; ++ap; }
+                        uint8_t out_a = 0u;
+                        if (*ap != 0u) {
+                            const int32_t gx = px / tile_w, gy = py / tile_h;
+                            if (gx != cgx || gy != cgy) {
+                                cgx = gx; cgy = gy; nc = 0;
+                                for (int32_t dy = -ry; dy <= ry; ++dy) {
+                                    const int32_t ny = gy + dy;
+                                    if (ny < 0 || ny >= rows) continue;
+                                    for (int32_t dx = -rx; dx <= rx; ++dx) {
+                                        const int32_t nx = gx + dx;
+                                        if (nx < 0 || nx >= cols) continue;
+                                        const uint8_t* c = cells_raw.data() + static_cast<size_t>(ny * cols + nx) * 24u;
+                                        if (*reinterpret_cast<const int32_t*>(c + 0x0C) != 0) ref_ptrs[nc++] = c;
+                                    }
+                                }
+                            }
+                            if (nc > 0) {
+                                float bd2 = 3.4028234663852886e+38f;
+                                for (int32_t ci = 0; ci < nc; ++ci) {
+                                    const int16_t* pts = *reinterpret_cast<const int16_t* const*>(ref_ptrs[ci]);
+                                    const int32_t cnt  = *reinterpret_cast<const int32_t*>(ref_ptrs[ci] + 0x0C);
+                                    for (int32_t j = 0; j < cnt; ++j) {
+                                        const float fdx = static_cast<float>(pts[j * 2] - px);
+                                        const float fdy = static_cast<float>(pts[j * 2 + 1] - py);
+                                        const float d2  = fdy * fdy + fdx * fdx;
+                                        if (d2 < bd2) { bd2 = d2; if (bd2 <= 0.5f) break; }
+                                        else if (d2 > bd2 + diag_sq) break;
+                                    }
+                                    if (bd2 <= 0.5f) break;
+                                }
+                                const float dist = std::sqrt(bd2);
+                                int32_t a = (p28 >= dist)
+                                    ? (255 - static_cast<int32_t>(static_cast<uint8_t>(static_cast<int32_t>(dist))))
+                                    : (255 - static_cast<int32_t>((dist - p28) * p30 * 255.0f) - static_cast<int32_t>(p28));
+                                a -= 8;
+                                if (a < 0) a = 0; else if (a > 255) a = 255;
+                                out_a = static_cast<uint8_t>(a);
+                            }
+                        }
+                        pix_ref[static_cast<size_t>((kH - py - 1) * kW + px)] = out_a;
+                        ++rem;
+                    }
+                }
+            }
+            return std::memcmp(pix_got.data(), pix_ref.data(), pix_got.size()) == 0;
+        };
+
+        if (!run_grad_case(16, 16) || !run_grad_case(12, 10)) {
+            printf("[FAIL] LateAccel Wave D2 H1 GradBorderFill pixel parity mismatch\n");
+            return false;
+        }
+    }
+
+    // 14. Wave D2 H2: SupplyDistIdivLoop W^X micro-stub LIVE x86-64 CPU execution test!
+    {
+        auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!page) {
+            printf("[FAIL] LateAccel Wave D2 H2 VirtualAlloc failed\n");
+            return false;
+        }
+        // Layout in page:
+        //   +0x000: harness fn(rcx=r11_elem, rdx=end_ptr, r8=r14_div, r9=out_tag_ptr) -> rax (rcx or r15)
+        //           Sets [rsp+0x68]=end_ptr, r11=r11_elem, r14=r14_div, rdi=0x55AA12345678ULL, jmps to +0x100!
+        //   +0x100: emitted W^X micro-stub
+        //   +0x200: nonlast landing pad -> *out_tag=0, rax=rcx, epilogue ret
+        //   +0x240: last landing pad    -> *out_tag=1, rax=r15, epilogue ret
+        const uintptr_t base_p   = reinterpret_cast<uintptr_t>(page);
+        const uintptr_t stub_p   = base_p + 0x100u;
+        const uintptr_t nonl_p   = base_p + 0x200u;
+        const uintptr_t last_p   = base_p + 0x240u;
+
+        // Harness prologue at +0x000:
+        // push rdi; push r14; push r15; push rbx; sub rsp, 0x78
+        // mov [rsp+0x68], rdx  ; end_ptr
+        // mov rbx, r9          ; out_tag_ptr
+        // mov r11, rcx         ; r11_elem
+        // mov r14, r8          ; divisor
+        // movabs rdi, 0x000055AA12345678
+        // jmp rel32 (stub_p)
+        size_t hpos = 0u;
+        auto hemit = [&](const uint8_t* src, size_t n) { std::memcpy(page + hpos, src, n); hpos += n; };
+        static constexpr uint8_t kHarness[] = {
+            0x57, 0x41, 0x56, 0x41, 0x57, 0x53,         // push rdi; push r14; push r15; push rbx
+            0x48, 0x83, 0xEC, 0x78,                     // sub rsp, 0x78
+            0x48, 0x89, 0x54, 0x24, 0x68,               // mov [rsp+0x68], rdx
+            0x4C, 0x89, 0xCB,                           // mov rbx, r9
+            0x49, 0x89, 0xCB,                           // mov r11, rcx
+            0x4D, 0x89, 0xC6,                           // mov r14, r8
+            0x48, 0xBF, 0x78, 0x56, 0x34, 0x12, 0xAA, 0x55, 0x00, 0x00 // movabs rdi, 0x55AA12345678
+        };
+        hemit(kHarness, sizeof(kHarness));
+        page[hpos] = 0xE9u;
+        const int32_t rel_to_stub = static_cast<int32_t>(stub_p - (base_p + hpos + 5u));
+        std::memcpy(page + hpos + 1u, &rel_to_stub, 4u);
+
+        // Nonlast landing at +0x200: mov dword ptr [rbx], 0; mov rax, rcx; add rsp, 0x78; pop rbx; pop r15; pop r14; pop rdi; ret
+        static constexpr uint8_t kNonlPad[] = {
+            0xC7, 0x03, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x89, 0xC8,
+            0x48, 0x83, 0xC4, 0x78,
+            0x5B, 0x41, 0x5F, 0x41, 0x5E, 0x5F, 0xC3
+        };
+        std::memcpy(page + 0x200u, kNonlPad, sizeof(kNonlPad));
+
+        // Last landing at +0x240: mov dword ptr [rbx], 1; mov rax, r15; add rsp, 0x78; pop rbx; pop r15; pop r14; pop rdi; ret
+        static constexpr uint8_t kLastPad[] = {
+            0xC7, 0x03, 0x01, 0x00, 0x00, 0x00,
+            0x4C, 0x89, 0xF8,
+            0x48, 0x83, 0xC4, 0x78,
+            0x5B, 0x41, 0x5F, 0x41, 0x5E, 0x5F, 0xC3
+        };
+        std::memcpy(page + 0x240u, kLastPad, sizeof(kLastPad));
+
+        const size_t stub_len = EmitSupplyDistIdivStubBytes(page + 0x100u, 128u, stub_p, nonl_p, last_p);
+        DWORD old_prot = 0u;
+        bool h2_ok = (stub_len > 0u) &&
+                     (VirtualProtect(page, 4096u, PAGE_EXECUTE_READ, &old_prot) != 0);
+        if (h2_ok) {
+            FlushInstructionCache(GetCurrentProcess(), page, 4096u);
+            using FnTestStub = int64_t(__fastcall*)(const void* elem, const void* end_p, int64_t div_r14, uint32_t* out_last);
+            const auto run_stub = reinterpret_cast<FnTestStub>(page);
+
+            int64_t elem[3] = { 0LL, 0LL, 0LL };
+            const void* const end_is_last = reinterpret_cast<const uint8_t*>(elem) + 0x18u;
+            const void* const end_not_last = reinterpret_cast<const uint8_t*>(elem) + 0x30u;
+
+            // Last-element bypass (even with sentinel value!)
+            uint32_t is_last = 99u;
+            elem[1] = 0x7FFFFFFFFFFFFFFFLL;
+            const int64_t r_last = run_stub(elem, end_is_last, 100000LL, &is_last);
+            if (is_last != 1u || r_last != 0x000055AA12345678LL) h2_ok = false;
+
+            struct H2Case { int64_t v; int64_t d; };
+            const H2Case cases[] = {
+                { 0LL, 100000LL },
+                { 0x7FFFFFFFFFFFFFFFLL, 100000LL },
+                { static_cast<int64_t>(0x8000000000000000ULL), 100000LL },
+                { static_cast<int64_t>(0x8000000000000001ULL), 100000LL },
+                { 0x7FFFFFFFFFFFFFFELL, 100000LL },
+                { static_cast<int64_t>(0x8000000000000002ULL), 100000LL },
+                { 12345LL, 50000LL },            // 32-bit div fast-path
+                { 42949LL, 17LL },               // 32-bit div fast-path near 2^32
+                { 1500000LL, 1LL },              // pow2=1
+                { 1500000LL, 1024LL },           // pow2=1024 (>2^32 dividend)
+                { 1500000LL, (1LL << 35) },      // pow2 > 2^32 divisor
+                { -1500000LL, 1024LL },          // negative dividend with pow2 divisor -> must use signed idiv!
+                { -12345LL, 50000LL },           // negative dividend
+                { 1500000LL, 350000LL },         // typical HOI4 64-bit supply fixed-point
+                { 9000000000000LL, 98765432101LL }
+            };
+            for (const auto& tc : cases) {
+                elem[1] = tc.v;
+                is_last = 99u;
+                const int64_t got = run_stub(elem, end_not_last, tc.d, &is_last);
+                const uint64_t u_chk = 0x7FFFFFFFFFFFFFFEULL + static_cast<uint64_t>(tc.v);
+                int64_t exp = 0LL;
+                if (u_chk > static_cast<uint64_t>(-4LL)) {
+                    exp = 0x00000000FFFFFFFFLL;
+                } else {
+                    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(tc.v) * 100000ULL);
+                    exp = prod / tc.d;
+                }
+                if (is_last != 0u || got != exp) {
+                    printf("[FAIL] LateAccel Wave D2 H2 case v=%lld d=%lld got=%lld exp=%lld last=%u\n",
+                           static_cast<long long>(tc.v), static_cast<long long>(tc.d),
+                           static_cast<long long>(got), static_cast<long long>(exp), is_last);
+                    h2_ok = false;
+                    break;
+                }
+            }
+        }
+        VirtualFree(page, 0u, MEM_RELEASE);
+        if (!h2_ok) return false;
+    }
+
+    // 15. Wave D2 Bonus: SupplyNodeStableSort (24B + 16B stability & bit-exact parity vs std::stable_sort)
+    {
+        const auto saved_ctx = g_ctx;
+        int32_t tag_to_idx[16] = { 99, 5, -3, 2, 2, 0, 10, -1, 4, 4, 8, 1, 7, 3, 6, 9 };
+        auto* gs = new uint8_t[0x360u]{};
+        *reinterpret_cast<int32_t**>(gs + 0x340u) = tag_to_idx;
+        const uint8_t* gs_ptr = gs;
+        g_ctx.gamestate_slot    = &gs_ptr;
+        g_ctx.off_gs_tag_to_idx = 0x340u;
+
+        const int32_t sizes[] = { 0, 1, 2, 17, 32, 33, 200 };
+        constexpr int32_t kNodes = 7;
+        std::vector<uint8_t> node_arr(static_cast<size_t>(kNodes) * 0xD8u, 0u);
+        std::vector<std::vector<SupSortItem24>> v24(kNodes), ref24(kNodes);
+        std::vector<std::vector<SupSortItem16>> v16(kNodes), ref16(kNodes);
+
+        uint32_t rng = 0x13579BDFu;
+        auto next_u = [&]() -> uint32_t { rng = rng * 1664525u + 1013904223u; return rng; };
+
+        for (int32_t ni = 0; ni < kNodes; ++ni) {
+            const int32_t n = sizes[ni];
+            v24[ni].resize(static_cast<size_t>(n));
+            v16[ni].resize(static_cast<size_t>(n));
+            for (int32_t k = 0; k < n; ++k) {
+                v24[ni][k] = SupSortItem24{
+                    (next_u() & 3u) ? (next_u() & 7u) : 0x80000001u,
+                    next_u() & 3u,
+                    static_cast<uint64_t>(k), // unique payload to verify stability!
+                    static_cast<int32_t>(next_u() % 16u),
+                    static_cast<uint32_t>(k ^ 0xA5A5u)
+                };
+                v16[ni][k] = SupSortItem16{
+                    static_cast<uint16_t>((next_u() & 3u) ? (next_u() & 3u) : 0x8002u),
+                    static_cast<uint16_t>((next_u() & 3u) ? (next_u() & 3u) : 0x9001u),
+                    static_cast<uint32_t>(k), // unique payload to verify stability!
+                    static_cast<int64_t>(static_cast<int32_t>(next_u() % 11u) - 5)
+                };
+            }
+            ref24[ni] = v24[ni];
+            ref16[ni] = v16[ni];
+            std::stable_sort(ref24[ni].begin(), ref24[ni].end(), [&](const SupSortItem24& a, const SupSortItem24& b) {
+                const int32_t ai = (a.tag == 0) ? 0 : tag_to_idx[a.tag];
+                const int32_t bi = (b.tag == 0) ? 0 : tag_to_idx[b.tag];
+                return LessSupItem24(a, ai, b, bi);
+            });
+            std::stable_sort(ref16[ni].begin(), ref16[ni].end(), LessSupItem16);
+
+            uint8_t* e = node_arr.data() + static_cast<size_t>(ni) * 0xD8u;
+            *reinterpret_cast<SupSortItem24**>(e + 0x18) = v24[ni].data();
+            *reinterpret_cast<int32_t*>(e + 0x24)        = n;
+            *reinterpret_cast<SupSortItem16**>(e + 0x30) = v16[ni].data();
+            *reinterpret_cast<int32_t*>(e + 0x3C)        = n;
+        }
+
+        auto* owner = new uint8_t[0x150u]{};
+        *reinterpret_cast<uint8_t**>(owner + 0x138u) = node_arr.data();
+        const uint8_t* p1 = owner;
+        const uint8_t* const* p2 = &p1;
+        const int32_t rng_all[2] = { 0, kNodes };
+
+        DetourSupplyNodeStableSort(&p2, rng_all);
+        // Second call exercises already-sorted fast-path!
+        DetourSupplyNodeStableSort(&p2, rng_all);
+
+        bool sort_ok = true;
+        for (int32_t ni = 0; ni < kNodes; ++ni) {
+            if (!v24[ni].empty() &&
+                std::memcmp(v24[ni].data(), ref24[ni].data(), v24[ni].size() * sizeof(SupSortItem24)) != 0) {
+                sort_ok = false;
+            }
+            if (!v16[ni].empty() &&
+                std::memcmp(v16[ni].data(), ref16[ni].data(), v16[ni].size() * sizeof(SupSortItem16)) != 0) {
+                sort_ok = false;
+            }
+        }
+
+        delete[] owner;
+        delete[] gs;
+        g_ctx = saved_ctx;
+        if (!sort_ok) {
+            printf("[FAIL] LateAccel Wave D2 Bonus SupplyNodeStableSort mismatch\n");
+            return false;
+        }
+    }
+
+    // 15. Wave E1-A: ArmyMemberLambda (0x0020D460) & StratAirLambda (0x00CC8400) coarsened lock-xadd parity
+    {
+        constexpr int32_t kN = 260;
+        static uint8_t s_army_seen[kN]{};
+        static uint8_t s_air_seen[kN]{};
+        std::memset(s_army_seen, 0, sizeof(s_army_seen));
+        std::memset(s_air_seen, 0, sizeof(s_air_seen));
+
+        struct MockArmyObj { uint8_t pad[0x10]; int32_t id; };
+        MockArmyObj objs[kN]{};
+        uint8_t* ptrs[kN]{};
+        for (int32_t i = 0; i < kN; ++i) {
+            objs[i].id = i;
+            ptrs[i] = reinterpret_cast<uint8_t*>(&objs[i]);
+        }
+        uint8_t** ptrs_slot = ptrs;
+
+        alignas(8) uint8_t ctx[0x48]{};
+        *reinterpret_cast<int32_t*>(ctx + 0x00)   = 0;
+        *reinterpret_cast<int32_t*>(ctx + 0x18)   = kN;
+        *reinterpret_cast<int32_t*>(ctx + 0x20)   = 1;
+        *reinterpret_cast<uint8_t***>(ctx + 0x28) = reinterpret_cast<uint8_t**>(&ptrs_slot);
+        FnVoidThis army_cb = +[](uint8_t* adj_ptr) noexcept {
+            const int32_t id = *reinterpret_cast<const int32_t*>(adj_ptr);
+            if (id >= 0 && id < kN) ++s_army_seen[id];
+        };
+        *reinterpret_cast<FnVoidThis*>(ctx + 0x30) = army_cb;
+        *reinterpret_cast<int32_t*>(ctx + 0x38)    = 0x10; // signed member-fn this adjustment
+
+        alignas(8) uint8_t wrap[0x10]{};
+        *reinterpret_cast<uint8_t**>(wrap + 0x08) = ctx;
+        DetourArmyMemberLambda(wrap);
+
+        bool army_ok = true;
+        for (int32_t i = 0; i < kN; ++i) {
+            if (s_army_seen[i] != 1u) army_ok = false;
+        }
+
+        const auto saved_air_fn = g_fn_strat_air_callee;
+        g_fn_strat_air_callee = +[](void*, const int32_t* rng) noexcept {
+            for (int32_t i = rng[0]; i < rng[1]; ++i) {
+                if (i >= 0 && i < kN) ++s_air_seen[i];
+            }
+        };
+        // Non-zero start = 1 matching hoi4+0xCB9B8F!
+        *reinterpret_cast<int32_t*>(ctx + 0x00) = 1;
+        *reinterpret_cast<int32_t*>(ctx + 0x18) = kN;
+        *reinterpret_cast<int32_t*>(ctx + 0x20) = 1;
+        DetourStratAirLambda(wrap);
+        g_fn_strat_air_callee = saved_air_fn;
+
+        bool air_ok = (s_air_seen[0] == 0u);
+        for (int32_t i = 1; i < kN; ++i) {
+            if (s_air_seen[i] != 1u) air_ok = false;
+        }
+        if (!army_ok || !air_ok) {
+            printf("[FAIL] LateAccel Wave E1-A Army/StratAir Lambda mismatch army=%d air=%d\n", army_ok, air_ok);
+            return false;
+        }
+    }
+
+    // 16. Wave E1-C: LandAStar (0x00E9F680) bit-exact tie-breaking, strat_redeploy, avoid_tag,
+    //                out_path[0]==goal false return, re-entrancy fallback, & multi-call generation reuse
+    {
+        struct MockEdge48 { uint64_t pad0; int32_t nbr_id; int32_t padC; uint64_t pad10; int64_t cost; uint64_t pad20[2]; };
+        static_assert(sizeof(MockEdge48) == 0x30u, "MockEdge48 must be 48B");
+
+        static uint8_t* s_lprovs[8]{};
+        static uint8_t* s_ldefs[8]{};
+        static MockEdge48 s_ledges[8][4]{};
+        static int32_t s_lrecon[16]{};
+        static int32_t s_lrecon_len = 0;
+        static uint32_t s_lfb_calls = 0u;
+        static bool s_lreent = false;
+
+        auto mk_prov = [&](int32_t id, int32_t x, int32_t y, uint32_t ctrl_tag, int32_t deg) {
+            auto* def = new uint8_t[0xE0]{};
+            *reinterpret_cast<MockEdge48**>(def + 0x70) = s_ledges[id];
+            *reinterpret_cast<int32_t*>(def + 0x7C)     = deg;
+            *reinterpret_cast<int32_t*>(def + 0xB0)     = x;
+            *reinterpret_cast<int32_t*>(def + 0xB4)     = y;
+            auto* p = new uint8_t[0x1A0]{};
+            *reinterpret_cast<int32_t*>(p + 0xA4)       = id;
+            *reinterpret_cast<uint8_t**>(p + 0xB8)      = def;
+            *reinterpret_cast<uint32_t*>(p + 0x188)     = ctrl_tag;
+            s_ldefs[id]  = def;
+            s_lprovs[id] = p;
+        };
+
+        // Diamond 1 -> {2, 3} -> 4 with equal cost; vanilla sift-up swaps equal f so 3 pops BEFORE 2!
+        std::memset(s_ledges, 0, sizeof(s_ledges));
+        s_ledges[1][0].nbr_id = 2; s_ledges[1][0].cost = 100000LL;
+        s_ledges[1][1].nbr_id = 3; s_ledges[1][1].cost = 100000LL;
+        s_ledges[2][0].nbr_id = 4; s_ledges[2][0].cost = 100000LL;
+        s_ledges[3][0].nbr_id = 4; s_ledges[3][0].cost = 100000LL;
+        mk_prov(1, 10, 0, 1u, 2);
+        mk_prov(2, 20, 0, 1u, 1);
+        mk_prov(3, 20, 0, 1u, 1);
+        mk_prov(4, 990, 0, 2u, 0); // wraps across map_w=1000; owned by tag 2 (non-allied -> 2x cost)
+
+        const auto saved_ctx   = g_ctx;
+        const auto saved_orig  = g_orig_land_astar;
+        const auto saved_pre   = g_fn_land_precheck;
+        const auto saved_bm5   = g_fn_land_build_mode5;
+        const auto saved_ctrl  = g_fn_land_prov_get_ctrl;
+        const auto saved_same  = g_fn_land_tag_is_same;
+        const auto saved_p0    = g_fn_land_can_pass0;
+        const auto saved_p1    = g_fn_land_can_pass1;
+        const auto saved_p2    = g_fn_land_can_pass2_extra;
+        const auto saved_c3    = g_fn_land_calc_case3;
+        const auto saved_gcr   = g_fn_land_get_ctry_raw;
+        const auto saved_gti   = g_fn_land_get_tag_idx;
+        const auto saved_war   = g_fn_land_is_at_war;
+        const auto saved_pc3   = g_fn_land_prov_case3;
+        const auto saved_spd   = g_fn_land_strat_speed;
+        const auto saved_rcu   = g_fn_land_rel_can_use;
+        const auto saved_rec   = g_fn_land_reconstruct;
+        const auto saved_smul  = g_land_strat_speed_mul;
+        const auto saved_m5m   = g_land_mode5_war_mul;
+
+        static uint8_t* s_provs_arr_wrap = reinterpret_cast<uint8_t*>(s_lprovs);
+        using FnGsSubV = void*(__fastcall*)(void*);
+        static FnGsSubV s_gs_vtbl[4] = {
+            nullptr, nullptr,
+            +[](void*) noexcept -> void* { return &s_provs_arr_wrap; },
+            nullptr
+        };
+
+        auto* dip1 = new uint8_t[0x20]{};
+        static uint8_t s_rel_dummy[4][8]{};
+        static uint8_t* s_rels_ptrs[4] = { s_rel_dummy[0], s_rel_dummy[1], s_rel_dummy[2], s_rel_dummy[3] };
+        *reinterpret_cast<uint8_t***>(dip1 + 8) = s_rels_ptrs;
+
+        auto* ctry1 = new uint8_t[0xFA0]{};
+        *reinterpret_cast<uint8_t**>(ctry1 + 0xF88) = dip1;
+        auto* ctry2 = new uint8_t[0xFA0]{};
+        *reinterpret_cast<uint8_t**>(ctry2 + 0xF88) = dip1;
+        uint8_t* all_ctrys[4] = { ctry1, ctry1, ctry2, ctry1 };
+        uint32_t t2i[4]       = { 0u, 1u, 2u, 3u };
+
+        auto* gs = new uint8_t[0x400]{};
+        *reinterpret_cast<FnGsSubV**>(gs + 0x08)  = s_gs_vtbl;
+        *reinterpret_cast<int32_t*>(gs + 0x2BC)   = 6;
+        *reinterpret_cast<uint8_t***>(gs + 0x310) = all_ctrys;
+        *reinterpret_cast<int32_t*>(gs + 0x31C)   = 4;
+        *reinterpret_cast<uint32_t**>(gs + 0x340) = t2i;
+        *reinterpret_cast<int32_t*>(gs + 0x34C)   = 4;
+        const uint8_t* gs_ptr = gs;
+
+        g_ctx.gamestate_slot    = &gs_ptr;
+        g_ctx.off_gs_countries  = 0x310u;
+        g_ctx.off_gs_tag_to_idx = 0x340u;
+
+        static int64_t s_test_smul = 100000LL;
+        static int32_t s_test_m5m  = 4;
+        g_land_strat_speed_mul = &s_test_smul;
+        g_land_mode5_war_mul   = &s_test_m5m;
+
+        g_orig_land_astar = +[](void*, void*, const uint8_t*) noexcept -> uint8_t { ++s_lfb_calls; return 1u; };
+        g_fn_land_precheck = +[](void*, const uint8_t*) noexcept -> uint8_t { return 1u; };
+        g_fn_land_prov_get_ctrl = +[](const uint8_t* p, uint32_t* o) noexcept -> uint32_t* {
+            *o = *reinterpret_cast<const uint32_t*>(p + 0x188);
+            return o;
+        };
+        g_fn_land_tag_is_same = +[](const uint32_t* a, int32_t b) noexcept -> uint8_t {
+            return (*a == static_cast<uint32_t>(b)) ? 1u : 0u;
+        };
+        g_fn_land_can_pass0 = +[](void* pf, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t* q) noexcept -> uint8_t {
+            if (s_lreent) {
+                s_lreent = false;
+                DetourLandAStar(pf, nullptr, q); // must delegate to g_orig_land_astar cleanly!
+            }
+            return 1u;
+        };
+        g_fn_land_is_at_war   = +[](const uint8_t*, const uint32_t*) noexcept -> uint8_t { return 0u; };
+        g_fn_land_rel_can_use = +[](const uint8_t*) noexcept -> uint8_t { return 0u; };
+        g_fn_land_strat_speed = +[](int64_t* o, const uint8_t*, const uint8_t*, int32_t) noexcept -> int64_t* { *o = 200000LL; return o; };
+        g_fn_land_reconstruct = +[](const void* goal_n, const void* base_n, void*) noexcept {
+            const auto* nodes = static_cast<const LandNode24*>(base_n);
+            const auto* cur   = static_cast<const LandNode24*>(goal_n);
+            int32_t rev[16]{}, n = 0;
+            while (cur && n < 16) {
+                rev[n++] = cur->prov_id;
+                if (cur->parent_id == 0u) break;
+                cur = &nodes[cur->parent_id];
+            }
+            s_lrecon_len = n;
+            for (int32_t i = 0; i < n; ++i) s_lrecon[i] = rev[n - 1 - i];
+        };
+
+        using FnUnitGetArmy = void*(__fastcall*)(const uint8_t*);
+        static FnUnitGetArmy s_unit_vtbl[12]{};
+        s_unit_vtbl[0x40u / 8u] = +[](const uint8_t* u) noexcept -> void* { return const_cast<uint8_t*>(u); };
+        auto* unit = new uint8_t[0x200]{};
+        *reinterpret_cast<FnUnitGetArmy**>(unit) = s_unit_vtbl;
+        *reinterpret_cast<uint32_t*>(unit + 0x1E0) = 1u;
+
+        uint32_t avoid_tag = 0u;
+        alignas(8) uint8_t pf[0x60]{};
+        *reinterpret_cast<int32_t*>(pf + 0x48) = 1;    // Euclidean
+        *reinterpret_cast<int32_t*>(pf + 0x4C) = 1000; // map_w
+
+        alignas(8) uint8_t qry[0x40]{};
+        *reinterpret_cast<int32_t*>(qry + 0x00)   = 0; // mode 0
+        *reinterpret_cast<uint8_t**>(qry + 0x08)  = unit;
+        *reinterpret_cast<uint8_t**>(qry + 0x10)  = s_lprovs[1];
+        *reinterpret_cast<uint8_t**>(qry + 0x18)  = s_lprovs[4];
+        *reinterpret_cast<uint32_t**>(qry + 0x20) = &avoid_tag;
+        qry[0x2D] = 1u; // strat_redeploy = 1
+
+        int32_t out_buf[4] = { 0, 0, 0, 0 };
+        alignas(8) uint8_t out_arr[0x18]{};
+        *reinterpret_cast<int32_t**>(out_arr + 0x00) = out_buf;
+        *reinterpret_cast<int32_t*>(out_arr + 0x0C)  = 0;
+
+        s_lrecon_len = 0; s_lfb_calls = 0u; s_lreent = true;
+        const uint8_t ok1 = DetourLandAStar(pf, out_arr, qry);
+        const bool p1_ok = (ok1 == 1u) && (s_lfb_calls == 1u) &&
+                           (s_lrecon_len == 3 && s_lrecon[0] == 1 && s_lrecon[1] == 3 && s_lrecon[2] == 4);
+
+        // Verify out_path->data[0] == goal_id returns 0 (exact vanilla 0xEA040C)!
+        out_buf[0] = 4;
+        *reinterpret_cast<int32_t*>(out_arr + 0x0C) = 1;
+        const uint8_t ok_dup = DetourLandAStar(pf, out_arr, qry);
+
+        // Verify avoid_tag == 1 blocks expanding start (province 1 owned by tag 1) -> returns 0!
+        avoid_tag = 1u;
+        *reinterpret_cast<int32_t*>(out_arr + 0x0C) = 0;
+        const uint8_t ok_avoid = DetourLandAStar(pf, out_arr, qry);
+
+        // Verify second clean call with generation bump (no stale closed/node state!)
+        avoid_tag = 0u;
+        s_lrecon_len = 0;
+        const uint8_t ok2 = DetourLandAStar(pf, out_arr, qry);
+        const bool land_ok = p1_ok && (ok_dup == 0u) && (ok_avoid == 0u) &&
+                             (ok2 == 1u && s_lrecon_len == 3 && s_lrecon[1] == 3);
+
+        for (int i = 1; i <= 4; ++i) { delete[] s_ldefs[i]; delete[] s_lprovs[i]; s_ldefs[i] = nullptr; s_lprovs[i] = nullptr; }
+        delete[] dip1; delete[] ctry1; delete[] ctry2; delete[] gs; delete[] unit;
+        g_ctx = saved_ctx; g_orig_land_astar = saved_orig; g_fn_land_precheck = saved_pre;
+        g_fn_land_build_mode5 = saved_bm5; g_fn_land_prov_get_ctrl = saved_ctrl; g_fn_land_tag_is_same = saved_same;
+        g_fn_land_can_pass0 = saved_p0; g_fn_land_can_pass1 = saved_p1; g_fn_land_can_pass2_extra = saved_p2;
+        g_fn_land_calc_case3 = saved_c3; g_fn_land_get_ctry_raw = saved_gcr; g_fn_land_get_tag_idx = saved_gti;
+        g_fn_land_is_at_war = saved_war; g_fn_land_prov_case3 = saved_pc3; g_fn_land_strat_speed = saved_spd;
+        g_fn_land_rel_can_use = saved_rcu; g_fn_land_reconstruct = saved_rec;
+        g_land_strat_speed_mul = saved_smul; g_land_mode5_war_mul = saved_m5m;
+
+        if (!land_ok) {
+            printf("[FAIL] LateAccel Wave E1-C LandAStar mismatch ok1=%u dup=%u av=%u ok2=%u fb=%u len=%d\n",
+                   ok1, ok_dup, ok_avoid, ok2, s_lfb_calls, s_lrecon_len);
+            return false;
+        }
+    }
+
+    // 17. Wave E2-P1: EmitOrgRegainScopeSkipStubBytes x64 decode & bounds check
+    {
+        alignas(16) uint8_t buf[160]{};
+        const uintptr_t fake_base = 0x140000000ULL;
+        const size_t n = EmitOrgRegainScopeSkipStubBytes(
+            buf, sizeof(buf), fake_base + 0x1000ULL,
+            fake_base + 0xCE4DBEULL, fake_base + 0xCE4AECULL,
+            0x4Du, reinterpret_cast<uintptr_t>(g_e2_org_skip_shards));
+        if (n < 70u || n > sizeof(buf)) {
+            printf("[FAIL] Wave E2-P1 OrgRegainScopeSkip stub size=%zu\n", n);
+            return false;
+        }
+        size_t off = 0u;
+        while (off < n) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + off, n - off);
+            if (ins.len == 0u || off + ins.len > n) {
+                printf("[FAIL] Wave E2-P1 OrgRegainScopeSkip bad x64 insn at off=%zu\n", off);
+                return false;
+            }
+            off += ins.len;
+        }
+        if (EmitOrgRegainScopeSkipStubBytes(buf, sizeof(buf), fake_base, fake_base + 0x100ULL, fake_base + 0x200ULL, 0x80u, 0u) != 0u) {
+            printf("[FAIL] Wave E2-P1 mod_id > 0x7F must fail closed\n");
+            return false;
+        }
+    }
+
+    // 18. Wave E2-P5b: CalcStrengthRatioExact bit-exact parity incl. 0x7FFFFFFFFFFFFFFE sentinel
+    {
+        auto vanilla_str_ratio = [](int64_t cur, int64_t max_v) noexcept -> int64_t {
+            if (max_v <= 0LL) return 0LL;
+            uint64_t rax;
+            if (static_cast<uint64_t>(cur) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
+                rax = 0x00000000FFFFFFFFULL; // mov eax, 0xffffffff (zero-extended!)
+            } else {
+                const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(cur) * 100000ULL);
+                rax = static_cast<uint64_t>(prod / max_v);
+            }
+            const int64_t sr = static_cast<int64_t>(rax);
+            return (sr < 100000LL) ? sr : 100000LL;
+        };
+        const int64_t curs[] = {
+            0LL, 1LL, -1LL, 50000LL, 100000LL, 250000LL, -250000LL,
+            kE2SafeMulLimit, kE2SafeMulLimit + 1LL, -kE2SafeMulLimit, -kE2SafeMulLimit - 1LL,
+            (std::numeric_limits<int64_t>::max)(),
+            (std::numeric_limits<int64_t>::min)(),
+            (std::numeric_limits<int64_t>::min)() + 1LL,
+            (std::numeric_limits<int64_t>::min)() + 2LL
+        };
+        const int64_t maxs[] = { -5LL, 0LL, 1LL, 100000LL, 250000LL, 1000000LL };
+        for (int64_t m : maxs) {
+            for (int64_t c : curs) {
+                bool fh = false;
+                const int64_t got = CalcStrengthRatioExact(c, m, fh);
+                const int64_t exp = vanilla_str_ratio(c, m);
+                if (got != exp) {
+                    printf("[FAIL] Wave E2-P5b CalcStrengthRatio mismatch cur=%lld max=%lld got=%lld exp=%lld\n",
+                           static_cast<long long>(c), static_cast<long long>(m),
+                           static_cast<long long>(got), static_cast<long long>(exp));
+                    return false;
+                }
+            }
+        }
+        alignas(16) uint8_t obj[0x160]{};
+        *reinterpret_cast<int64_t*>(obj + 0x150) = 200000LL;
+        *reinterpret_cast<int64_t*>(obj + 0x38)  = 200000LL;
+        int64_t out_v = -1LL;
+        if (DetourCalcStrengthRatio(obj, &out_v) != &out_v || out_v != 100000LL) {
+            printf("[FAIL] Wave E2-P5b DetourCalcStrengthRatio full-strength failed\n");
+            return false;
+        }
+    }
+
+    // 19. Wave E2-P4: SupplyCtry2Prov bit-exact ratio + exact tail order + tag_to_idx alias + allocator balance
+    {
+        auto vanilla_c2_ratio = [](int64_t rcx, int64_t r8) noexcept -> int64_t {
+            uint64_t rdi;
+            if (static_cast<uint64_t>(rcx) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
+                rdi = 0x00000000FFFFFFFFULL;
+            } else {
+                const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(rcx) * 100000ULL);
+                rdi = static_cast<uint64_t>(prod / r8);
+            }
+            const int64_t sr = static_cast<int64_t>(rdi);
+            return (sr > 100000LL) ? 100000LL : sr;
+        };
+        const int64_t rcx_cases[] = {
+            0LL, 1LL, -1LL, 50000LL, 100000LL, -100000LL,
+            kE2SafeMulLimit, kE2SafeMulLimit + 1LL, -kE2SafeMulLimit, -kE2SafeMulLimit - 1LL,
+            (std::numeric_limits<int64_t>::max)(), (std::numeric_limits<int64_t>::min)(),
+            (std::numeric_limits<int64_t>::min)() + 1LL, (std::numeric_limits<int64_t>::min)() + 2LL
+        };
+        const int64_t sub_cases[] = { 0LL, 25000LL, -25000LL, 100000LL };
+        for (int64_t rcx : rcx_cases) {
+            for (int64_t sv : sub_cases) {
+                const int64_t r8 = static_cast<int64_t>(static_cast<uint64_t>(rcx) - static_cast<uint64_t>(sv));
+                if (r8 == 0LL) continue;
+                bool fd = false;
+                const int64_t got = ComputeSupCtry2RatioExact(rcx, r8, sv, fd);
+                const int64_t exp = vanilla_c2_ratio(rcx, r8);
+                if (got != exp) {
+                    printf("[FAIL] Wave E2-P4 ratio mismatch rcx=%lld sv=%lld got=%lld exp=%lld\n",
+                           static_cast<long long>(rcx), static_cast<long long>(sv),
+                           static_cast<long long>(got), static_cast<long long>(exp));
+                    return false;
+                }
+            }
+        }
+
+        // End-to-end DetourSupplyCtry2Prov mock with IPdxAllocator + aliased tags + tail order verification
+        const auto saved_ctx = g_ctx;
+        const auto saved_hlp = g_fn_sup_ctry2_helper;
+        const auto saved_mul = g_sup_ctry2_mul_slot;
+
+        static int32_t s_alloc_live = 0;
+        s_alloc_live = 0;
+        struct MockAllocVtbl {
+            void* v0;
+            void* (__fastcall* alloc)(void*, size_t, size_t);
+            void  (__fastcall* dealloc)(void*, void*);
+        };
+        static MockAllocVtbl s_avtbl{
+            nullptr,
+            +[](void*, size_t bytes, size_t) noexcept -> void* {
+                ++s_alloc_live;
+                return std::malloc(bytes ? bytes : 1u);
+            },
+            +[](void*, void* p) noexcept {
+                if (p) { --s_alloc_live; std::free(p); }
+            }
+        };
+        struct MockAlloc { const MockAllocVtbl* vtbl; };
+        MockAlloc mock_alloc{ &s_avtbl };
+
+        static int32_t s_c2_calls = 0;
+        static int64_t s_c2_last_factor = 0;
+        static uint32_t s_c2_seen_tags[8]{};
+        static int64_t  s_c2_seen_vals[8]{};
+        s_c2_calls = 0;
+        s_c2_last_factor = 0;
+        g_fn_sup_ctry2_helper = +[](void* ctx_v, uint8_t* slot) noexcept {
+            const auto* ctx = reinterpret_cast<const SupCtry2HelperCtx*>(ctx_v);
+            s_c2_last_factor = *ctx->local_factor_ptr;
+            if (s_c2_calls < 8) {
+                s_c2_seen_tags[s_c2_calls] = *reinterpret_cast<const uint32_t*>(slot + 0x00);
+                s_c2_seen_vals[s_c2_calls] = *reinterpret_cast<const int64_t*>(slot + 0x08);
+            }
+            ++s_c2_calls;
+        };
+        static const int64_t s_test_mul = 50000LL; // 0.5
+        g_sup_ctry2_mul_slot = &s_test_mul;
+
+        // tag_to_idx: raw 1 -> idx 7, raw 2 -> idx 7 (ALIAS of raw 1!), raw 3 -> idx 9, raw 0 -> distinct
+        int32_t tag_map[8] = { 0, 7, 7, 9, 11, 12, 13, 14 };
+        alignas(16) uint8_t fake_gs[0x400]{};
+        *reinterpret_cast<int32_t**>(fake_gs + 0x340) = tag_map;
+        static const uint8_t* s_gs_ptr = nullptr;
+        s_gs_ptr = fake_gs;
+        g_ctx.gamestate_slot    = &s_gs_ptr;
+        g_ctx.off_gs_tag_to_idx = 0x340u;
+
+        // 4 consumers: raw_tag = 3 (+10000), raw_tag = 1 (+20000), raw_tag = 2 (alias of 1 -> +5000), raw_tag = 0 (+3000)
+        alignas(16) uint8_t cons[4 * 0x28]{};
+        *reinterpret_cast<uint32_t*>(cons + 0 * 0x28 + 0x04) = 3u;
+        *reinterpret_cast<int64_t*>(cons  + 0 * 0x28 + 0x18) = 10000LL;
+        *reinterpret_cast<uint32_t*>(cons + 1 * 0x28 + 0x04) = 1u;
+        *reinterpret_cast<int64_t*>(cons  + 1 * 0x28 + 0x18) = 20000LL;
+        *reinterpret_cast<uint32_t*>(cons + 2 * 0x28 + 0x04) = 2u; // aliases 1!
+        *reinterpret_cast<int64_t*>(cons  + 2 * 0x28 + 0x18) = 5000LL;
+        *reinterpret_cast<uint32_t*>(cons + 3 * 0x28 + 0x04) = 0u;
+        *reinterpret_cast<int64_t*>(cons  + 3 * 0x28 + 0x18) = 3000LL;
+
+        alignas(16) uint8_t elem[0xE8]{};
+        *reinterpret_cast<int64_t*>(elem + 0x38) = 100000LL; // rcx
+        *reinterpret_cast<int64_t*>(elem + 0x40) = 0LL;      // sub_val -> ratio = 100000 (zero-idiv!)
+        *reinterpret_cast<int32_t*>(elem + 0x90) = 2;        // base_v = 2 -> 2 * 50000 + 100000 = 200000
+        *reinterpret_cast<void**>(elem   + 0xC8) = &mock_alloc;
+        *reinterpret_cast<uint8_t**>(elem + 0xD0) = cons;
+        *reinterpret_cast<int32_t*>(elem + 0xDC) = 4;
+
+        alignas(16) uint8_t sup_obj[0xE0]{};
+        *reinterpret_cast<uint8_t**>(sup_obj + 0xB8) = elem;
+        *reinterpret_cast<int32_t*>(sup_obj  + 0xC4) = 1;
+
+        alignas(16) uint8_t tag_holder[0x20]{};
+        alignas(16) uint8_t self[0xA0]{};
+        *reinterpret_cast<uint32_t*>(self + 0x2C) = 0xDEADBEEFu;
+        *reinterpret_cast<uint8_t**>(self + 0x78) = tag_holder;
+        *reinterpret_cast<uint8_t**>(self + 0x80) = sup_obj;
+
+        DetourSupplyCtry2Prov(self);
+
+        void* final_buf = *reinterpret_cast<void**>(elem + 0xB8);
+        const bool c2_ok =
+            (*reinterpret_cast<uint32_t*>(self + 0x2C) == 0u) &&
+            (s_c2_calls == 3) &&
+            (s_c2_seen_tags[0] == 3u && s_c2_seen_vals[0] == 10000LL) &&
+            (s_c2_seen_tags[1] == 1u && s_c2_seen_vals[1] == 25000LL) && // 20000 + 5000 merged!
+            (s_c2_seen_tags[2] == 0u && s_c2_seen_vals[2] == 3000LL) &&
+            (s_c2_last_factor == 200000LL) &&
+            (s_alloc_live == 1); // exactly the final live buffer!
+        if (final_buf) s_avtbl.dealloc(&mock_alloc, final_buf);
+
+        g_ctx = saved_ctx;
+        g_fn_sup_ctry2_helper = saved_hlp;
+        g_sup_ctry2_mul_slot  = saved_mul;
+        if (!c2_ok || s_alloc_live != 0) {
+            printf("[FAIL] Wave E2-P4 DetourSupplyCtry2Prov mismatch calls=%d fac=%lld live=%d\n",
+                   s_c2_calls, static_cast<long long>(s_c2_last_factor), s_alloc_live);
+            return false;
+        }
+    }
+
+    // 20. Wave E2-P5a: EquipValidChain zero-scope fast walk + single reused scope + cycle guard
+    {
+        const auto saved_ct = g_fn_eq_scope_ctor;
+        const auto saved_sc = g_fn_eq_scope_set_ctry;
+        const auto saved_dt = g_fn_eq_scope_dtor;
+
+        static int32_t s_eq_ctors = 0, s_eq_setc = 0, s_eq_dtors = 0, s_eq_evals = 0;
+        s_eq_ctors = s_eq_setc = s_eq_dtors = s_eq_evals = 0;
+        g_fn_eq_scope_ctor     = +[](void* sc) noexcept -> void* { ++s_eq_ctors; return sc; };
+        g_fn_eq_scope_set_ctry = +[](void*, void*, uint8_t) noexcept { ++s_eq_setc; };
+        g_fn_eq_scope_dtor     = +[](void*) noexcept { ++s_eq_dtors; };
+
+        auto* eqA = new uint8_t[0x600]{};
+        auto* eqB = new uint8_t[0x600]{};
+        auto* eqC = new uint8_t[0x600]{};
+        *reinterpret_cast<uint8_t**>(eqA + 0x548) = eqB;
+        *reinterpret_cast<uint8_t**>(eqB + 0x540) = eqC;
+        *reinterpret_cast<uint8_t**>(eqC + 0x548) = eqC; // self-loop guard
+
+        // Case 1: no triggers -> 0 ctor/dtor, returns 1
+        const uint8_t r1 = DetourEquipValidChain(eqA, nullptr);
+        const bool ok1 = (r1 == 1u && s_eq_ctors == 0 && s_eq_dtors == 0);
+
+        // Case 2: 2-node cycle A -> B -> A with no triggers -> terminates safely, returns 1
+        *reinterpret_cast<uint8_t**>(eqC + 0x548) = eqA;
+        const uint8_t r_cyc = DetourEquipValidChain(eqA, nullptr);
+        *reinterpret_cast<uint8_t**>(eqC + 0x548) = nullptr;
+
+        // Case 3: triggers on eqA (pass) and eqC (fail) -> 1 reused scope ctor/setc/dtor, returns 0!
+        struct MockTrigVtbl { void* v0; void* v1; void* v2; uint8_t (__fastcall* eval)(const uint8_t*, void*); };
+        static MockTrigVtbl s_vt_pass{ nullptr, nullptr, nullptr, +[](const uint8_t*, void*) noexcept -> uint8_t { ++s_eq_evals; return 1u; } };
+        static MockTrigVtbl s_vt_fail{ nullptr, nullptr, nullptr, +[](const uint8_t*, void*) noexcept -> uint8_t { ++s_eq_evals; return 0u; } };
+        alignas(8) uint8_t trig_pass[0x20]{};
+        alignas(8) uint8_t trig_fail[0x20]{};
+        *reinterpret_cast<const MockTrigVtbl**>(trig_pass) = &s_vt_pass;
+        *reinterpret_cast<int32_t*>(trig_pass + 0x14) = 1;
+        *reinterpret_cast<const MockTrigVtbl**>(trig_fail) = &s_vt_fail;
+        *reinterpret_cast<int32_t*>(trig_fail + 0x14) = 1;
+        *reinterpret_cast<uint8_t**>(eqA + 0x5E0) = trig_pass;
+        *reinterpret_cast<uint8_t**>(eqC + 0x5E0) = trig_fail;
+
+        const uint8_t r2 = DetourEquipValidChain(eqA, nullptr);
+        const bool ok2 = (r2 == 0u && s_eq_ctors == 1 && s_eq_setc == 1 && s_eq_dtors == 1 && s_eq_evals == 2);
+
+        delete[] eqA; delete[] eqB; delete[] eqC;
+        g_fn_eq_scope_ctor     = saved_ct;
+        g_fn_eq_scope_set_ctry = saved_sc;
+        g_fn_eq_scope_dtor     = saved_dt;
+        if (!ok1 || r_cyc != 1u || !ok2) {
+            printf("[FAIL] Wave E2-P5a EquipValidChain ok1=%d r_cyc=%u ok2=%d (ct=%d sc=%d dt=%d ev=%d)\n",
+                   ok1 ? 1 : 0, r_cyc, ok2 ? 1 : 0, s_eq_ctors, s_eq_setc, s_eq_dtors, s_eq_evals);
+            return false;
+        }
+    }
+
+    // 21. Wave E3-7b: DetourSupplyFlowCollect (deduped 0x7429B0 + hoisted tag_idx + exact FixedDiv100k + allocator)
+    {
+        const auto saved_gl  = g_fn_sfc_get_lists;
+        const auto saved_ti  = g_fn_sfc_tag_idx;
+        const auto saved_mul = g_sfc_mul_slot;
+        const auto saved_gf  = g_sfc_grow_factor;
+
+        static int32_t s_sfc_gl_calls = 0;
+        static int32_t s_sfc_ti_calls = 0;
+        static int32_t s_sfc_alloc_live = 0;
+        s_sfc_gl_calls = s_sfc_ti_calls = s_sfc_alloc_live = 0;
+
+        struct MockSfcAllocVtbl {
+            void* v0;
+            void* (__fastcall* alloc)(void*, size_t, size_t);
+            void  (__fastcall* dealloc)(void*, void*);
+        };
+        static MockSfcAllocVtbl s_avtbl{
+            nullptr,
+            +[](void*, size_t bytes, size_t) noexcept -> void* {
+                ++s_sfc_alloc_live;
+                return std::malloc(bytes ? bytes : 1u);
+            },
+            +[](void*, void* p) noexcept {
+                if (p) { --s_sfc_alloc_live; std::free(p); }
+            }
+        };
+        struct MockSfcAlloc { const MockSfcAllocVtbl* vtbl; };
+        MockSfcAlloc mock_alloc{ &s_avtbl };
+
+        alignas(16) uint8_t entry1[0x100]{};
+        entry1[0x1E] = 1u;
+        *reinterpret_cast<int64_t*>(entry1 + 0x30) = 50000LL;  // 0.5
+        *reinterpret_cast<int64_t*>(entry1 + 0xE0) = 90000LL;  // cap = 0.9
+        *reinterpret_cast<int64_t*>(entry1 + 0xE8) = 400000LL; // 4.0 -> *0.8 = 3.2 -> *0.5 = 1.6 -> clamped to 90000!
+
+        alignas(16) uint8_t entry2[0x100]{};
+        entry2[0x1E] = 1u;
+        *reinterpret_cast<int64_t*>(entry2 + 0x30) = 25000LL;  // 0.25
+        *reinterpret_cast<int64_t*>(entry2 + 0xE0) = 500000LL; // cap = 5.0
+        *reinterpret_cast<int64_t*>(entry2 + 0xE8) = 200000LL; // 2.0 -> *0.8 = 1.6 -> *0.25 = 40000!
+
+        alignas(16) uint8_t entry_off[0x100]{};
+        entry_off[0x1E] = 0u; // inactive -> skipped
+
+        const uint8_t* tbl1[4] = { nullptr, nullptr, entry1, nullptr };
+        const uint8_t* tbl2[4] = { nullptr, nullptr, entry2, nullptr };
+        const uint8_t* tbl3[4] = { nullptr, nullptr, entry_off, nullptr };
+
+        alignas(16) uint8_t n1[0x40]{}, n2[0x40]{}, n3[0x40]{};
+        *reinterpret_cast<const uint8_t***>(n1 + 0x30) = tbl1;
+        *reinterpret_cast<const uint8_t***>(n2 + 0x30) = tbl2;
+        *reinterpret_cast<const uint8_t***>(n3 + 0x30) = tbl3;
+
+        uint8_t* list1[2] = { n1, n3 };
+        uint8_t* list2[1] = { n2 };
+        static uint8_t s_lists_obj[0x40]{};
+        std::memset(s_lists_obj, 0, sizeof(s_lists_obj));
+        *reinterpret_cast<uint8_t***>(s_lists_obj + 0x10) = list1;
+        *reinterpret_cast<int32_t*>(s_lists_obj + 0x1C)   = 2;
+        *reinterpret_cast<uint8_t***>(s_lists_obj + 0x28) = list2;
+        *reinterpret_cast<int32_t*>(s_lists_obj + 0x34)   = 1;
+
+        static const int64_t s_mul = 80000LL; // 0.8
+        static const float s_gf = 1.5f;
+        g_fn_sfc_get_lists = +[](void*) noexcept -> uint8_t* { ++s_sfc_gl_calls; return s_lists_obj; };
+        g_fn_sfc_tag_idx   = +[](const void*) noexcept -> int32_t { ++s_sfc_ti_calls; return 2; };
+        g_sfc_mul_slot     = &s_mul;
+        g_sfc_grow_factor  = &s_gf;
+
+        alignas(16) uint8_t fake_ctry[0x20]{};
+        *reinterpret_cast<uint32_t*>(fake_ctry + 8) = 7u;
+
+        alignas(16) uint8_t out_arr[0x20]{};
+        *reinterpret_cast<void**>(out_arr + 0x10) = &mock_alloc;
+
+        int64_t out_sum = -1LL;
+        int64_t* ret = DetourSupplyFlowCollect(&out_sum, nullptr, fake_ctry, out_arr);
+        auto* items = *reinterpret_cast<SfcOutItem16**>(out_arr + 0x00);
+        const int32_t cnt = *reinterpret_cast<int32_t*>(out_arr + 0x0C);
+        const bool sfc_ok = (ret == &out_sum) && (out_sum == 130000LL) &&
+                            (cnt == 2) && (items != nullptr) &&
+                            (items[0].node_ptr == n1 && items[0].val == 90000LL) &&
+                            (items[1].node_ptr == n2 && items[1].val == 40000LL) &&
+                            (s_sfc_gl_calls == 1) && (s_sfc_ti_calls == 1) &&
+                            (s_sfc_alloc_live == 1);
+        if (items) s_avtbl.dealloc(&mock_alloc, items);
+
+        g_fn_sfc_get_lists = saved_gl;
+        g_fn_sfc_tag_idx   = saved_ti;
+        g_sfc_mul_slot     = saved_mul;
+        g_sfc_grow_factor  = saved_gf;
+        if (!sfc_ok || s_sfc_alloc_live != 0) {
+            printf("[FAIL] Wave E3-7b DetourSupplyFlowCollect mismatch sum=%lld cnt=%d gl=%d ti=%d live=%d\n",
+                   static_cast<long long>(out_sum), cnt, s_sfc_gl_calls, s_sfc_ti_calls, s_sfc_alloc_live);
+            return false;
+        }
+    }
+
+    // 22. Wave E3-8: DetourArenaAlloc40Zero exact span, offset bump, and zero-fill
+    {
+        const auto saved_assert = g_arena_assert_enabled;
+        static const uint8_t s_assert_off = 0u;
+        g_arena_assert_enabled = &s_assert_off;
+
+        alignas(16) uint8_t backing[512];
+        std::memset(backing, 0xCC, sizeof(backing));
+        struct MockArena { uint8_t* base; int32_t off; };
+        MockArena arena{ backing, 16 };
+        uint8_t* arena_ptr = reinterpret_cast<uint8_t*>(&arena);
+
+        void* out_span[2]{};
+        void* ret = DetourArenaAlloc40Zero(&arena_ptr, out_span, 5);
+        bool arena_ok = (ret == out_span) &&
+                        (out_span[0] == backing + 16) &&
+                        (out_span[1] == backing + 16 + 200) &&
+                        (arena.off == 216);
+        for (size_t i = 0u; i < 16u; ++i) if (backing[i] != 0xCCu) arena_ok = false;
+        for (size_t i = 16u; i < 216u; ++i) if (backing[i] != 0u) arena_ok = false;
+        for (size_t i = 216u; i < 256u; ++i) if (backing[i] != 0xCCu) arena_ok = false;
+
+        // Zero-count call must still return valid empty span without writing
+        void* out_zero[2]{};
+        DetourArenaAlloc40Zero(&arena_ptr, out_zero, 0);
+        if (out_zero[0] != backing + 216 || out_zero[1] != backing + 216 || arena.off != 216) arena_ok = false;
+
+        g_arena_assert_enabled = saved_assert;
+        if (!arena_ok) {
+            printf("[FAIL] Wave E3-8 DetourArenaAlloc40Zero mismatch off=%d\n", arena.off);
+            return false;
+        }
+    }
+
+    // Wave E4-4 & E4-10 unit tests: 4x UpdateSupply batched lambdas + CanProduce inline archetype walk
+    {
+        // E4-4a: DetourSupLambdaSort batches [0..256) into step=4 chunks
+        auto saved_orig_sort = g_orig_sup_node_stable_sort;
+        auto saved_fn_sort   = g_fn_e4_sup_sort_callee;
+        g_orig_sup_node_stable_sort = nullptr;
+        static int32_t s_e4_sort_calls = 0;
+        static int32_t s_e4_sort_elems = 0;
+        s_e4_sort_calls = 0;
+        s_e4_sort_elems = 0;
+        g_fn_e4_sup_sort_callee = +[](const uint8_t* const* const*, const int32_t* rng) noexcept {
+            ++s_e4_sort_calls;
+            s_e4_sort_elems += (rng[1] - rng[0]);
+        };
+        alignas(16) uint8_t ctx_s[0x40]{};
+        *reinterpret_cast<int32_t*>(ctx_s + 0x00) = 0;
+        *reinterpret_cast<int32_t*>(ctx_s + 0x18) = 256;
+        *reinterpret_cast<int32_t*>(ctx_s + 0x20) = 1;
+        void* wrap_s[2]{ nullptr, ctx_s };
+        DetourSupLambdaSort(wrap_s);
+        g_orig_sup_node_stable_sort = saved_orig_sort;
+        g_fn_e4_sup_sort_callee     = saved_fn_sort;
+        if (s_e4_sort_elems != 256 || s_e4_sort_calls != 64) {
+            printf("[FAIL] Wave E4-4a SupLambdaSort elems=%d calls=%d\n", s_e4_sort_elems, s_e4_sort_calls);
+            return false;
+        }
+
+        // E4-4d: DetourSupLambdaProvMod computes clamp(100000 + m1 + m2 + m3, 10000) into dst_base[pid*32]
+        auto saved_c1  = g_fn_e4_sup_pm_c1;
+        auto saved_mod = g_fn_e4_sup_pm_mod;
+        auto saved_c2  = g_fn_e4_sup_pm_c2;
+        auto saved_c3  = g_fn_e4_sup_pm_c3;
+        auto saved_mid = g_e4_sup_pm_mod_id;
+        static alignas(16) uint8_t s_pm_p1[0x20]{};
+        static alignas(16) uint8_t s_pm_p2[0x20]{};
+        g_e4_sup_pm_mod_id = 0x236u;
+        g_fn_e4_sup_pm_c1 = +[](void*, int64_t pid) noexcept -> uint8_t* {
+            return (pid == 1) ? s_pm_p1 : nullptr;
+        };
+        g_fn_e4_sup_pm_mod = +[](const void* mod, int64_t* out, uint32_t mid) noexcept -> int64_t* {
+            *out = (mid == 0x236u) ? ((mod == s_pm_p1 + 0x10) ? 20000LL : -150000LL) : 0LL;
+            return out;
+        };
+        g_fn_e4_sup_pm_c2 = +[](const void*, int64_t* out, const void*, uint32_t, uint64_t, uint32_t, uint64_t) noexcept -> int64_t* {
+            *out = 5000LL;
+            return out;
+        };
+        g_fn_e4_sup_pm_c3 = +[](void*, int32_t rid) noexcept -> uint8_t* {
+            return (rid == 7) ? s_pm_p2 : nullptr;
+        };
+        int32_t pids[2]{ 1, 2 };
+        int32_t* pids_ptr = pids;
+        alignas(16) uint8_t dst_buf[4 * 32]{};
+        alignas(16) uint8_t dst_hdr[0x20]{};
+        *reinterpret_cast<uint8_t**>(dst_hdr + 0x10) = dst_buf;
+        alignas(16) uint8_t prov1[0x1A0]{}, prov2[0x1A0]{}, reg2[0x80]{}, st1[0x10]{};
+        *reinterpret_cast<void**>(prov1 + 0xC0) = st1;
+        *reinterpret_cast<int32_t*>(reg2 + 0x60) = 7;
+        *reinterpret_cast<uint8_t**>(prov2 + 0xC8) = reg2;
+        const uint8_t* prov_arr[4]{ nullptr, prov1, prov2, nullptr };
+        const uint8_t* const* prov_arr_ptr = prov_arr;
+        void* dummy_wmgr = reinterpret_cast<void*>(0x1000u);
+        alignas(16) uint8_t ctx_pm[0x50]{};
+        *reinterpret_cast<int32_t*>(ctx_pm + 0x18)  = 2;
+        *reinterpret_cast<int32_t*>(ctx_pm + 0x20)  = 1;
+        *reinterpret_cast<void**>(ctx_pm + 0x28)    = &pids_ptr;
+        *reinterpret_cast<void**>(ctx_pm + 0x30)    = dst_hdr;
+        *reinterpret_cast<void**>(ctx_pm + 0x38)    = &prov_arr_ptr;
+        *reinterpret_cast<void**>(ctx_pm + 0x40)    = &dummy_wmgr;
+        void* wrap_pm[2]{ nullptr, ctx_pm };
+        DetourSupLambdaProvMod(wrap_pm);
+        g_fn_e4_sup_pm_c1  = saved_c1;
+        g_fn_e4_sup_pm_mod = saved_mod;
+        g_fn_e4_sup_pm_c2  = saved_c2;
+        g_fn_e4_sup_pm_c3  = saved_c3;
+        g_e4_sup_pm_mod_id = saved_mid;
+        const int64_t r_p1 = *reinterpret_cast<const int64_t*>(dst_buf + 32);
+        const int64_t r_p2 = *reinterpret_cast<const int64_t*>(dst_buf + 64);
+        if (r_p1 != 125000LL || r_p2 != 10000LL) {
+            printf("[FAIL] Wave E4-4d SupLambdaProvMod r_p1=%lld r_p2=%lld\n",
+                   static_cast<long long>(r_p1), static_cast<long long>(r_p2));
+            return false;
+        }
+
+        // E4-10: DetourProdLineCanProduce (null eq -> 0, triggerless chain -> 1 with 0 calls, triggered -> delegates!)
+        auto saved_eq_fn = g_fn_e4_equip_valid_chain;
+        static int32_t s_e4_eq_calls = 0;
+        static const uint8_t* s_e4_eq_arg = nullptr;
+        s_e4_eq_calls = 0;
+        s_e4_eq_arg   = nullptr;
+        g_fn_e4_equip_valid_chain = +[](const uint8_t* node, void*) noexcept -> uint8_t {
+            ++s_e4_eq_calls;
+            s_e4_eq_arg = node;
+            return 0u;
+        };
+        auto* pline = new uint8_t[0x410]{};
+        auto* nd_child = new uint8_t[0x600]{};
+        auto* nd_arch  = new uint8_t[0x600]{};
+        alignas(16) uint8_t trig_empty[0x20]{};
+        alignas(16) uint8_t trig_live[0x20]{};
+        *reinterpret_cast<int32_t*>(trig_live + 0x14) = 1;
+
+        // 1. null eq -> 0
+        const uint8_t cp0 = DetourProdLineCanProduce(pline, nullptr);
+        // 2. child -> arch (both empty/null triggers) -> 1 with 0 fallback calls
+        *reinterpret_cast<uint8_t**>(pline + 0x3F8)    = nd_child;
+        *reinterpret_cast<uint8_t**>(nd_child + 0x5E0) = trig_empty;
+        *reinterpret_cast<uint8_t**>(nd_child + 0x548) = nd_arch;
+        const uint8_t cp1 = DetourProdLineCanProduce(pline, nullptr);
+        // 3. arch gets live trigger -> delegates directly at nd_arch, returns 0
+        *reinterpret_cast<uint8_t**>(nd_arch + 0x5E0)  = trig_live;
+        const uint8_t cp2 = DetourProdLineCanProduce(pline, nullptr);
+        const bool cp_ok = (cp0 == 0u && cp1 == 1u && cp2 == 0u &&
+                            s_e4_eq_calls == 1 && s_e4_eq_arg == nd_arch);
+        delete[] pline;
+        delete[] nd_child;
+        delete[] nd_arch;
+        g_fn_e4_equip_valid_chain = saved_eq_fn;
+        if (!cp_ok) {
+            printf("[FAIL] Wave E4-10 DetourProdLineCanProduce cp=[%u,%u,%u] calls=%d\n",
+                   cp0, cp1, cp2, s_e4_eq_calls);
+            return false;
+        }
+    }
+
+    // Wave E5 Unit Tests: E5-2 CRT memcmp, E5-3a/b/c leaves, E5-4a/b air hotspots
+    {
+        // E5-2: DetourE5CrtMemcmp exhaustive sizes 0..192 + 512, all alignments 0..15, unsigned byte edge cases
+        alignas(64) uint8_t buf_a[560]{};
+        alignas(64) uint8_t buf_b[560]{};
+        for (size_t i = 0u; i < sizeof(buf_a); ++i) {
+            buf_a[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
+            buf_b[i] = buf_a[i];
+        }
+        // Null/zero-length safety
+        if (DetourE5CrtMemcmp(nullptr, nullptr, 0u) != 0) {
+            printf("[FAIL] Wave E5-2 memcmp(null,null,0) != 0\n");
+            return false;
+        }
+        for (size_t off_a = 0u; off_a < 16u; ++off_a) {
+            for (size_t off_b = 0u; off_b < 16u; off_b += 3u) {
+                // Equal check for sizes 0..140 and 512
+                static constexpr size_t kTestSizes[] = {
+                    0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 12u, 15u, 16u, 17u,
+                    24u, 31u, 32u, 33u, 47u, 48u, 63u, 64u, 65u, 79u, 80u, 81u,
+                    127u, 128u, 129u, 191u, 512u
+                };
+                for (size_t sz : kTestSizes) {
+                    if (off_a + sz > sizeof(buf_a) || off_b + sz > sizeof(buf_b)) continue;
+                    std::memcpy(buf_b + off_b, buf_a + off_a, sz);
+                    if (DetourE5CrtMemcmp(buf_a + off_a, buf_b + off_b, sz) != 0) {
+                        printf("[FAIL] Wave E5-2 memcmp equal mismatch sz=%zu oa=%zu ob=%zu\n", sz, off_a, off_b);
+                        return false;
+                    }
+                    if (sz > 0u) {
+                        // Test mismatch at first, mid, last, and unsigned sign-bit boundary (0x7F vs 0x80, 0x00 vs 0xFF)
+                        const size_t pos_list[4] = { 0u, sz / 2u, sz - 1u, (sz > 17u ? 17u : sz - 1u) };
+                        for (size_t pos : pos_list) {
+                            const uint8_t orig_a = buf_a[off_a + pos];
+                            const uint8_t orig_b = buf_b[off_b + pos];
+                            buf_a[off_a + pos] = 0x7Fu;
+                            buf_b[off_b + pos] = 0x80u;
+                            const int r1 = DetourE5CrtMemcmp(buf_a + off_a, buf_b + off_b, sz);
+                            buf_a[off_a + pos] = 0xFFu;
+                            buf_b[off_b + pos] = 0x00u;
+                            const int r2 = DetourE5CrtMemcmp(buf_a + off_a, buf_b + off_b, sz);
+                            buf_a[off_a + pos] = orig_a;
+                            buf_b[off_b + pos] = orig_b;
+                            if (r1 != -1 || r2 != 1) {
+                                printf("[FAIL] Wave E5-2 memcmp diff mismatch sz=%zu pos=%zu r1=%d r2=%d\n",
+                                       sz, pos, r1, r2);
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // E5-3a: DetourE5SupRouteMinVals
+        alignas(16) uint8_t rmv_obj[0x90]{};
+        alignas(16) uint8_t rmv_sub[0x240]{};
+        alignas(16) uint8_t rmv_nodes[3][0x48]{};
+        *reinterpret_cast<int64_t*>(rmv_nodes[0] + 0x38) = -100000LL; // sentinel -> replaced by 500000
+        *reinterpret_cast<int64_t*>(rmv_nodes[1] + 0x38) = 200000LL;  // > 150000 -> replaced
+        *reinterpret_cast<int64_t*>(rmv_nodes[2] + 0x38) = 100000LL;  // <= 300000 -> kept
+        alignas(16) uint8_t rmv_items[3 * 24]{};
+        *reinterpret_cast<uint8_t**>(rmv_items + 0 * 24 + 0x08) = rmv_nodes[0];
+        *reinterpret_cast<int64_t*>(rmv_items + 0 * 24 + 0x10)  = 500000LL;
+        *reinterpret_cast<uint8_t**>(rmv_items + 1 * 24 + 0x08) = rmv_nodes[1];
+        *reinterpret_cast<int64_t*>(rmv_items + 1 * 24 + 0x10)  = 150000LL;
+        *reinterpret_cast<uint8_t**>(rmv_items + 2 * 24 + 0x08) = rmv_nodes[2];
+        *reinterpret_cast<int64_t*>(rmv_items + 2 * 24 + 0x10)  = 300000LL;
+        *reinterpret_cast<uint8_t**>(rmv_sub + 0x218) = rmv_items;
+        *reinterpret_cast<int32_t*>(rmv_sub + 0x224)  = 3;
+        *reinterpret_cast<uint8_t**>(rmv_obj + 0x80)  = rmv_sub;
+        DetourE5SupRouteMinVals(rmv_obj);
+        if (rmv_nodes[0][0x1E] != 1u || *reinterpret_cast<int64_t*>(rmv_nodes[0] + 0x38) != 500000LL ||
+            rmv_nodes[1][0x1E] != 1u || *reinterpret_cast<int64_t*>(rmv_nodes[1] + 0x38) != 150000LL ||
+            rmv_nodes[2][0x1E] != 1u || *reinterpret_cast<int64_t*>(rmv_nodes[2] + 0x38) != 100000LL) {
+            printf("[FAIL] Wave E5-3a DetourE5SupRouteMinVals mismatch\n");
+            return false;
+        }
+
+        // E5-3b: DetourE5UnitStrCap + InlineResolveHandleE5
+        const auto saved_hi  = g_e5_hmgr_high;
+        const auto saved_mid = g_e5_hmgr_mid;
+        const auto saved_low = g_e5_hmgr_low;
+        alignas(16) uint8_t fake_mgr[0x20]{};
+        alignas(16) uint8_t fake_bkts[16 * 24]{};
+        auto* fake_target = new uint8_t[0x180]{};
+        *reinterpret_cast<uint8_t**>(fake_mgr + 0x08) = fake_bkts;
+        *reinterpret_cast<int32_t*>(fake_mgr + 0x14)  = 7; // mask = 7 (8 buckets)
+        fake_mgr[0x18] = 2u;
+        // Insert handle (type=5, inst=42) into exact RobinHood slot!
+        const uint32_t th0 = 5u, th1 = 42u;
+        const uint64_t tk64 = (static_cast<uint64_t>(th0) << 32u) + th1;
+        const uint64_t tprod = tk64 * 0x49631A45ULL;
+        const int64_t tidx = (static_cast<int64_t>(static_cast<int32_t>(tprod >> 32u)) ^
+                              static_cast<int64_t>(static_cast<int32_t>(tprod))) & 7LL;
+        fake_bkts[tidx * 24 + 4] = 1u;
+        *reinterpret_cast<uint32_t*>(fake_bkts + tidx * 24 + 0x08) = th0;
+        *reinterpret_cast<uint32_t*>(fake_bkts + tidx * 24 + 0x0C) = th1;
+        *reinterpret_cast<uint8_t**>(fake_bkts + tidx * 24 + 0x10) = fake_target;
+        const uint8_t* low_tbl[100]{};
+        low_tbl[5] = fake_mgr;
+        g_e5_hmgr_low = low_tbl;
+
+        auto* fake_unit = new uint8_t[0x760]{};
+        *reinterpret_cast<uint32_t*>(fake_unit + 0x740) = th0;
+        *reinterpret_cast<uint32_t*>(fake_unit + 0x744) = th1;
+        *reinterpret_cast<int64_t*>(fake_unit + 0x308)  = 50000LL;
+        // Case 1: cur=75000, max=100000 -> ratio=75000 -> 50000 * 75000 / 100000 = 37500
+        *reinterpret_cast<int64_t*>(fake_target + 0x38)  = 75000LL;
+        *reinterpret_cast<int64_t*>(fake_target + 0x150) = 100000LL;
+        DetourE5UnitStrCap(fake_unit);
+        const int64_t cap1 = *reinterpret_cast<int64_t*>(fake_unit + 0x700);
+        // Case 2: cur >= max -> fastpath cap_base (50000)
+        *reinterpret_cast<int64_t*>(fake_target + 0x38)  = 120000LL;
+        DetourE5UnitStrCap(fake_unit);
+        const int64_t cap2 = *reinterpret_cast<int64_t*>(fake_unit + 0x700);
+        // Case 3: cur <= 0 -> 0
+        *reinterpret_cast<int64_t*>(fake_target + 0x38)  = -5000LL;
+        DetourE5UnitStrCap(fake_unit);
+        const int64_t cap3 = *reinterpret_cast<int64_t*>(fake_unit + 0x700);
+        // Case 4: raw_cap < 100 -> floored to 100
+        *reinterpret_cast<int64_t*>(fake_unit + 0x308)   = 50LL;
+        *reinterpret_cast<int64_t*>(fake_target + 0x38)  = 100000LL;
+        DetourE5UnitStrCap(fake_unit);
+        const int64_t cap4 = *reinterpret_cast<int64_t*>(fake_unit + 0x700);
+
+        delete[] fake_unit;
+        delete[] fake_target;
+        g_e5_hmgr_high = saved_hi;
+        g_e5_hmgr_mid  = saved_mid;
+        g_e5_hmgr_low  = saved_low;
+        if (cap1 != 37500LL || cap2 != 50000LL || cap3 != 0LL || cap4 != 100LL) {
+            printf("[FAIL] Wave E5-3b DetourE5UnitStrCap caps=[%lld,%lld,%lld,%lld]\n",
+                   static_cast<long long>(cap1), static_cast<long long>(cap2),
+                   static_cast<long long>(cap3), static_cast<long long>(cap4));
+            return false;
+        }
+
+        // E5-3c: DetourE5AirBaseMetricVfunc
+        const auto saved_abm_mul = g_e5_airbase_metric_mul;
+        static int64_t s_test_abm_mul = 25000LL; // 0.25
+        g_e5_airbase_metric_mul = &s_test_abm_mul;
+        static auto fake_v1b0 = +[](uint8_t*, int64_t* out) noexcept { *out = 400000LL; };
+        void* fake_vt[64]{};
+        fake_vt[0x1B0u / 8u] = reinterpret_cast<void*>(fake_v1b0);
+        auto* abm_block = new uint8_t[0x280]{};
+        *reinterpret_cast<void**>(abm_block) = fake_vt;
+        uint8_t* const abm_self = abm_block + 0x10;
+        alignas(16) uint8_t abm_p[0xC8]{};
+        alignas(16) uint8_t abm_sub[0xE0]{};
+        *reinterpret_cast<uint8_t**>(abm_p + 0xB8) = abm_sub;
+        *reinterpret_cast<uint8_t**>(abm_self + 0x1E0) = abm_p;
+        int64_t out_v = -1LL, out_sc = -1LL;
+        // Flag bit 0 off -> 0
+        DetourE5AirBaseMetricVfunc(abm_self, &out_v, &out_sc);
+        const bool abm0 = (out_v == 0LL);
+        // Flag bit 0 on, byte[+0x23D]=1 -> 0 (inlined 0xC5B270!)
+        abm_sub[0xD2] = 1u;
+        abm_self[0x23D] = 1u;
+        DetourE5AirBaseMetricVfunc(abm_self, &out_v, &out_sc);
+        const bool abm1 = (out_v == 0LL);
+        // Both flags clear -> calls v1b0 -> 400000, scaled = 100000
+        abm_self[0x23D] = 0u;
+        DetourE5AirBaseMetricVfunc(abm_self, &out_v, &out_sc);
+        const bool abm2 = (out_v == 400000LL && out_sc == 100000LL &&
+                           *reinterpret_cast<int32_t*>(abm_self + 0x70) == 1 &&
+                           *reinterpret_cast<int64_t*>(abm_self + 0x78) == 400000LL);
+        delete[] abm_block;
+        g_e5_airbase_metric_mul = saved_abm_mul;
+        if (!abm0 || !abm1 || !abm2) {
+            printf("[FAIL] Wave E5-3c DetourE5AirBaseMetricVfunc ok=[%d,%d,%d]\n",
+                   abm0 ? 1 : 0, abm1 ? 1 : 0, abm2 ? 1 : 0);
+            return false;
+        }
+
+        // E5-4a: DetourE5CalcAirScore (tooltip==null inline 3-insn wing stat + mult)
+        const auto saved_air_fn   = g_fn_e5_get_air_data;
+        const auto saved_air_mul  = g_e5_air_score_mult_slot;
+        const auto saved_e5_tag   = g_fn_e5_tag_idx;
+        static int64_t s_air_mul  = 200000LL; // 2.0
+        g_e5_air_score_mult_slot  = &s_air_mul;
+        g_fn_e5_tag_idx = +[](const void* p) noexcept -> int32_t {
+            return *reinterpret_cast<const int32_t*>(p);
+        };
+        auto* wing0 = new uint8_t[0xA00]{};
+        auto* wing1 = new uint8_t[0xA00]{};
+        auto* tbl0  = new uint8_t[0x500]{};
+        // wing0: mission_slot = 1 -> tbl0[1*0x278 + 0x33*8] = 50000, cnt = 10 -> 500000
+        *reinterpret_cast<uint8_t**>(wing0 + 0x970) = tbl0;
+        *reinterpret_cast<int8_t*>(wing0 + 0x988)   = 1;
+        *reinterpret_cast<int64_t*>(tbl0 + 0x278 + 0x33 * 8) = 50000LL;
+        *reinterpret_cast<int32_t*>(wing0 + 0x7C)   = 10;
+        // wing1: mission_slot = -1 -> fallback wing1[0x390 + 0x33*8] = 30000, cnt = 5 -> 150000
+        *reinterpret_cast<int8_t*>(wing1 + 0x988)   = -1;
+        *reinterpret_cast<int64_t*>(wing1 + 0x390 + 0x33 * 8) = 30000LL;
+        *reinterpret_cast<int32_t*>(wing1 + 0x7C)   = 5;
+        uint8_t* wing_ptrs[2] = { wing0, wing1 };
+        alignas(16) uint8_t grp0[0x40]{};
+        *reinterpret_cast<uint8_t***>(grp0 + 0x28) = wing_ptrs;
+        *reinterpret_cast<int32_t*>(grp0 + 0x34)   = 2;
+        uint8_t* grp_ptrs[1] = { grp0 };
+        alignas(16) uint8_t slot_obj[0xD0]{};
+        *reinterpret_cast<uint8_t***>(slot_obj + 0xB8) = grp_ptrs;
+        *reinterpret_cast<int32_t*>(slot_obj + 0xB8 + 0x0C) = 1;
+        uint8_t* slot_arr[4]{ nullptr, slot_obj, nullptr, nullptr };
+        alignas(16) uint8_t base_obj[0x48]{};
+        *reinterpret_cast<uint8_t***>(base_obj + 0x30) = slot_arr;
+        *reinterpret_cast<int32_t*>(base_obj + 0x3C)   = 4;
+        uint8_t* base_ptrs[1] = { base_obj };
+        alignas(16) uint8_t air_data[0x28]{};
+        *reinterpret_cast<uint8_t***>(air_data + 0x10) = base_ptrs;
+        *reinterpret_cast<int32_t*>(air_data + 0x1C)   = 1;
+        static const uint8_t* s_test_air_data = nullptr;
+        s_test_air_data = air_data;
+        g_fn_e5_get_air_data = +[](const uint8_t*) noexcept -> const uint8_t* { return s_test_air_data; };
+        alignas(16) uint8_t fake_ctry[0x20]{};
+        *reinterpret_cast<uint32_t*>(fake_ctry + 8) = 1u;
+        int64_t air_score = 0LL;
+        DetourE5CalcAirScore(fake_ctry, &air_score, nullptr);
+        // total = 500000 + 150000 = 650000; * 200000 / 100000 = 1300000
+        delete[] wing0;
+        delete[] wing1;
+        delete[] tbl0;
+        g_fn_e5_get_air_data     = saved_air_fn;
+        g_e5_air_score_mult_slot = saved_air_mul;
+        g_fn_e5_tag_idx          = saved_e5_tag;
+        if (air_score != 1300000LL) {
+            printf("[FAIL] Wave E5-4a DetourE5CalcAirScore got=%lld exp=1300000\n",
+                   static_cast<long long>(air_score));
+            return false;
+        }
+
+        // E5-4b: E5InsertUniqueSortedI32 (hoisted unique sorted set insert)
+        struct TestAlloc { void* const* vt; };
+        static auto t_alloc = +[](void*, size_t bytes, size_t) noexcept -> void* { return new uint8_t[bytes]; };
+        static auto t_free  = +[](void*, void* p) noexcept { delete[] reinterpret_cast<uint8_t*>(p); };
+        static void* const kTAllocVt[3] = { nullptr, reinterpret_cast<void*>(t_alloc), reinterpret_cast<void*>(t_free) };
+        TestAlloc talloc{ kTAllocVt };
+        alignas(16) uint8_t set_arr[0x18]{};
+        *reinterpret_cast<void**>(set_arr + 0x10) = &talloc;
+        const int32_t keys[] = { 30, 10, 20, 10, 30, 5, 25, 20 };
+        for (int32_t k : keys) {
+            E5InsertUniqueSortedI32(set_arr, k, 1.5f);
+        }
+        const int32_t* sdata = *reinterpret_cast<const int32_t* const*>(set_arr + 0x00);
+        const int32_t  ssize = *reinterpret_cast<const int32_t*>(set_arr + 0x0C);
+        const bool set_ok = (ssize == 5 &&
+                             sdata[0] == 5 && sdata[1] == 10 && sdata[2] == 20 &&
+                             sdata[3] == 25 && sdata[4] == 30);
+        t_free(&talloc, *reinterpret_cast<void**>(set_arr + 0x00));
+        if (!set_ok) {
+            printf("[FAIL] Wave E5-4b E5InsertUniqueSortedI32 mismatch size=%d\n", ssize);
+            return false;
+        }
+    }
+
+    printf("[PASS] LateAccel SDK unit tests (FormatInt/UInt, @TAG/@STATE/@NUMBER BuildVarName, EquipPool SSE2, CGui NULL Shield, OrderGetRoot/Parent LockFree + FindOwner SSE2, 78-Stat AccumSubUnitStats SSE2, TechSharingV16, RailwayAStar, WaveD SupplyLambdas/ClearScopeTree/MatchesCtryTag, WaveD2 CaseInsensRH/GradBorderSSE2/SupDistWX/SupStableSort, WaveE1 ArmyAirLambdas/LandAStar, WaveE2 OrgScopeWX/SupCtry2Prov/EquipValidChain/StrengthRatio, WaveE3 SupplyFlowCollect/ArenaAlloc40Zero, WaveE4 SupLambdas4x/CanProduce, WaveE5 CrtMemcmpSSE2/SupRouteMinVals/UnitStrCap/AirBaseMetric/CalcAirScore/CollectWings)\n");
     return true;
+}
+
+bool VerifyWaveE4BindingsOffline(uintptr_t mapped_base,
+                                 const hoi4_sigs::ResolvedSigs& s) noexcept {
+    const bool ok_sort = ValidateAndBindSupLambdaSort(mapped_base, s);
+    const bool ok_cp   = ValidateAndBindSupLambdaCtryProv(mapped_base, s);
+    const bool ok_cu   = ValidateAndBindSupLambdaCtryUpd(mapped_base, s);
+    const bool ok_pm   = ValidateAndBindSupLambdaProvMod(mapped_base, s);
+    const bool ok_prod = ValidateAndBindProdLineCanProduce(mapped_base, s);
+    return ok_sort && ok_cp && ok_cu && ok_pm && ok_prod;
+}
+
+bool VerifyWaveE5BindingsOffline(uintptr_t mapped_base,
+                                 const hoi4_sigs::ResolvedSigs& s) noexcept {
+    const bool ok_mc  = ValidateAndBindE5CrtMemcmp(mapped_base, s);
+    const bool ok_rmv = ValidateAndBindE5SupRouteMinVals(mapped_base, s);
+    const bool ok_usc = ValidateAndBindE5UnitStrCap(mapped_base, s);
+    const bool ok_abm = ValidateAndBindE5AirBaseMetric(mapped_base, s);
+    const bool ok_cas = ValidateAndBindE5CalcAirScore(mapped_base, s);
+    const bool ok_cmw = ValidateAndBindE5CollectMissionWings(mapped_base, s);
+    return ok_mc && ok_rmv && ok_usc && ok_abm && ok_cas && ok_cmw;
+}
+
+bool VerifyLandAStarBindingOffline(uintptr_t mapped_base,
+                                   uint32_t rva_land_astar,
+                                   uint8_t near_land_astar) noexcept {
+    const auto saved_ctx = g_ctx;
+    static const uint8_t* s_dummy_gs = nullptr;
+    g_ctx.gamestate_slot    = &s_dummy_gs;
+    g_ctx.off_gs_tag_to_idx = 0x340u;
+    g_ctx.off_gs_countries  = 0x310u;
+    hoi4_sigs::ResolvedSigs s{};
+    s.rva_land_astar  = rva_land_astar;
+    s.near_land_astar = near_land_astar;
+    const bool ok = ValidateAndBindLandAStar(mapped_base, s);
+    g_ctx = saved_ctx;
+    return ok;
+}
+
+bool VerifyWaveE3BindingsOffline(uintptr_t mapped_base,
+                                 uint32_t rva_prod_hourly_update,
+                                 uint8_t near_prod_hourly_update,
+                                 uint32_t rva_supply_flow_collect,
+                                 uint8_t near_supply_flow_collect,
+                                 uint32_t rva_arena_alloc40_zero,
+                                 uint8_t near_arena_alloc40_zero,
+                                 uint32_t rva_assert_enabled_flag) noexcept {
+    hoi4_sigs::ResolvedSigs s{};
+    s.rva_prod_hourly_update   = rva_prod_hourly_update;
+    s.near_prod_hourly_update  = near_prod_hourly_update;
+    s.rva_supply_flow_collect  = rva_supply_flow_collect;
+    s.near_supply_flow_collect = near_supply_flow_collect;
+    s.rva_arena_alloc40_zero   = rva_arena_alloc40_zero;
+    s.near_arena_alloc40_zero  = near_arena_alloc40_zero;
+    s.rva_assert_enabled_flag  = rva_assert_enabled_flag;
+    const bool ok_prod  = ValidateAndBindProdHourlyUpdate(mapped_base, s);
+    const bool ok_sfc   = ValidateAndBindSupplyFlowCollect(mapped_base, s);
+    const bool ok_arena = ValidateAndBindArenaAlloc40Zero(mapped_base, s);
+    return ok_prod && ok_sfc && ok_arena;
 }
 
 } // namespace hoi4_sim

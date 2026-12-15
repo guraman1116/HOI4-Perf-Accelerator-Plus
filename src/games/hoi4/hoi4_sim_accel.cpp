@@ -17,6 +17,7 @@
 #include "hook_util.h"
 #include "x64_len_dec.h"
 #include "jit_x64.h"
+#include "dbsp_zero_alloc.h"
 #include "zlib_ng_bridge.h"
 #include "pdx_crypto_fast.h"
 #include "pdx_seqlock_table.h"
@@ -73,6 +74,8 @@ std::atomic<const uint8_t*>  g_cached_db_ptr{nullptr};
 std::atomic<uint32_t>        g_cached_dlc_mask{0xFFFFFFFFu};
 ckit::lifecycle::SessionLifecycleBus<16u> g_session_bus;
 std::atomic<uint64_t>                     g_lifecycle_world_resets{0};
+std::atomic<uintptr_t>                    g_last_gs_countries_ptr{0u};
+std::atomic<uintptr_t>                    g_last_gs_tag_idx_ptr{0u};
 
 bool g_mod_hooked = false;
 
@@ -1034,6 +1037,125 @@ __forceinline const uint8_t* GetTempVarMapFast() noexcept {
 }
 
 int64_t* __fastcall DetourScriptValEval(
+    const uint8_t* sv, int64_t* out, void* a3, void* a4, uint8_t a5) noexcept;
+
+__declspec(noinline) int64_t* DetourScriptValEvalFallback(
+    const uint8_t* sv, int64_t* out, void* a3, void* a4, uint8_t a5) noexcept {
+    // Fallback zero-malloc path when JZMC TryFastScriptValEvalExt did not bind or bailed
+    if (a5 == 0u && sv[0x0A] == 0u &&
+        *reinterpret_cast<const uint64_t*>(sv + 0x48) == 0ULL &&
+        *reinterpret_cast<const uint32_t*>(sv + 0x34) == 0x4C17u &&
+        *reinterpret_cast<const uint32_t*>(sv + 0x38) == 0x4C17u) {
+        const uint64_t base_len = *reinterpret_cast<const uint64_t*>(sv + 0x80);
+        if (base_len != 0ULL && base_len <= 108ULL) {
+            const bool is_temp_only = (sv[0x0E] != 0u);
+            const bool check_temp   = is_temp_only || (*reinterpret_cast<const int32_t*>(sv + 0x64) == 0);
+            const bool can_scope    = (!is_temp_only && g_fn_resolve_varmap != nullptr);
+            if (check_temp || can_scope) {
+                const uint64_t base_cap = *reinterpret_cast<const uint64_t*>(sv + 0x88);
+                const char* const base_ptr = (base_cap > 0xFu)
+                    ? *reinterpret_cast<const char* const*>(sv + 0x70)
+                    : reinterpret_cast<const char*>(sv + 0x70);
+                const uint8_t* const prefix_sv = *reinterpret_cast<const uint8_t* const*>(sv + 0x90);
+                const uint8_t* const idx_sv = a4
+                    ? reinterpret_cast<const uint8_t*>(a4)
+                    : *reinterpret_cast<const uint8_t* const*>(sv + 0xA0);
+
+                char name_buf[160];
+                const char* nptr = base_ptr;
+                uint64_t    nlen = base_len;
+                bool name_ok = true;
+                if (prefix_sv != nullptr || idx_sv != nullptr) {
+                    size_t pos = static_cast<size_t>(base_len);
+                    std::memcpy(name_buf, base_ptr, pos);
+                    if (prefix_sv != nullptr) {
+                        size_t pfx_len = 0u;
+                        if (!TryFormatDynamicVarPrefix(prefix_sv, a3, name_buf + pos, sizeof(name_buf) - pos - 24u, pfx_len)) {
+                            name_ok = false;
+                        } else {
+                            pos += pfx_len;
+                        }
+                    }
+                    if (name_ok && idx_sv != nullptr) {
+                        name_buf[pos++] = '^';
+                        if (idx_sv[0x98] != 0u) {
+                            name_buf[pos++] = 'n';
+                            name_buf[pos++] = 'u';
+                            name_buf[pos++] = 'm';
+                        } else {
+                            int64_t idx_fp = 0LL;
+                            if (idx_sv[9] != 0u) {
+                                idx_fp = *reinterpret_cast<const int64_t*>(idx_sv + 0x40);
+                            } else {
+                                DetourScriptValEval(idx_sv, &idx_fp, a3, nullptr, 0u);
+                            }
+                            pos += algo::FormatInt32Decimal(name_buf + pos, static_cast<int32_t>(idx_fp / 100000LL));
+                        }
+                    }
+                    nptr = name_buf;
+                    nlen = static_cast<uint64_t>(pos);
+                }
+
+                if (name_ok) {
+                    uint32_t hash_val = 0u;
+                    bool has_hash = false;
+                    bool temp_ok = true;
+                    if (check_temp) {
+                        const uint8_t* const tmap = GetTempVarMapFast();
+                        if (tmap == nullptr) {
+                            temp_ok = false;
+                        } else {
+                            if (*reinterpret_cast<const int32_t*>(tmap + 0x20) > 0) {
+                                hash_val = Fnv1a32Exact(nptr, static_cast<int32_t>(nlen));
+                                has_hash = true;
+                                const uint8_t* const hit = VarMapProbeWithHash(
+                                    reinterpret_cast<const RobinHoodMap*>(tmap + 0x10), nptr, nlen, hash_val);
+                                if (hit != nullptr) {
+                                    *out = *reinterpret_cast<const int64_t*>(hit + 0x28);
+                                    return out;
+                                }
+                            }
+                            if (is_temp_only) {
+                                *out = 0LL;
+                                return out;
+                            }
+                        }
+                    }
+
+                    if (temp_ok && can_scope) {
+                        int32_t out_a = 0, out_b = 0;
+                        uint64_t p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0;
+                        const uint8_t* const vm = g_fn_resolve_varmap(
+                            sv, a3, &out_a, &out_b, &p1, &p2, &p3, &p4, &p5, &p6);
+                        if (vm == nullptr) {
+                            *out = 0LL;
+                            return out;
+                        }
+                        const uint8_t* const dyn_map = *reinterpret_cast<const uint8_t* const*>(vm + 0x30);
+                        if (algo::MsvcUnorderedMapFindFnv1a(dyn_map, base_ptr, base_len) == nullptr) {
+                            if (*reinterpret_cast<const int32_t*>(vm + 0x20) > 0) {
+                                if (!has_hash) {
+                                    hash_val = Fnv1a32Exact(nptr, static_cast<int32_t>(nlen));
+                                }
+                                const uint8_t* const hit = VarMapProbeWithHash(
+                                    reinterpret_cast<const RobinHoodMap*>(vm + 0x10), nptr, nlen, hash_val);
+                                if (hit != nullptr) {
+                                    *out = *reinterpret_cast<const int64_t*>(hit + 0x28);
+                                    return out;
+                                }
+                            }
+                            *out = 0LL;
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return g_orig_script_val_eval(sv, out, a3, a4, a5);
+}
+
+int64_t* __fastcall DetourScriptValEval(
     const uint8_t* sv, int64_t* out, void* a3, void* a4, uint8_t a5) noexcept {
     if (sv[9] != 0) {
         *out = *reinterpret_cast<const int64_t*>(sv + 0x40);
@@ -1053,119 +1175,7 @@ int64_t* __fastcall DetourScriptValEval(
         if (hoi4_accel::TryFastScriptValEvalExt(sv, out, a3, a4, a5)) {
             return out;
         }
-        // Zero-malloc fastpath for ALL simple variables, @TAG/@STATE/@NUMBER dynamic-prefix
-        // variables, and ^num/^i array reads across Temp, Country, State, Global, and Character scopes!
-        if (a5 == 0u && sv[0x0A] == 0u &&
-            *reinterpret_cast<const uint64_t*>(sv + 0x48) == 0ULL &&
-            *reinterpret_cast<const uint32_t*>(sv + 0x34) == 0x4C17u &&
-            *reinterpret_cast<const uint32_t*>(sv + 0x38) == 0x4C17u) {
-            const uint64_t base_len = *reinterpret_cast<const uint64_t*>(sv + 0x80);
-            if (base_len != 0ULL && base_len <= 108ULL) {
-                const bool is_temp_only = (sv[0x0E] != 0u);
-                const bool check_temp   = is_temp_only || (*reinterpret_cast<const int32_t*>(sv + 0x64) == 0);
-                const bool can_scope    = (!is_temp_only && g_fn_resolve_varmap != nullptr);
-                if (check_temp || can_scope) {
-                    const uint64_t base_cap = *reinterpret_cast<const uint64_t*>(sv + 0x88);
-                    const char* const base_ptr = (base_cap > 0xFu)
-                        ? *reinterpret_cast<const char* const*>(sv + 0x70)
-                        : reinterpret_cast<const char*>(sv + 0x70);
-                    const uint8_t* const prefix_sv = *reinterpret_cast<const uint8_t* const*>(sv + 0x90);
-                    const uint8_t* const idx_sv = a4
-                        ? reinterpret_cast<const uint8_t*>(a4)
-                        : *reinterpret_cast<const uint8_t* const*>(sv + 0xA0);
-
-                    char name_buf[160];
-                    const char* nptr = base_ptr;
-                    uint64_t    nlen = base_len;
-                    bool name_ok = true;
-                    if (prefix_sv != nullptr || idx_sv != nullptr) {
-                        size_t pos = static_cast<size_t>(base_len);
-                        std::memcpy(name_buf, base_ptr, pos);
-                        if (prefix_sv != nullptr) {
-                            size_t pfx_len = 0u;
-                            if (!TryFormatDynamicVarPrefix(prefix_sv, a3, name_buf + pos, sizeof(name_buf) - pos - 24u, pfx_len)) {
-                                name_ok = false;
-                            } else {
-                                pos += pfx_len;
-                            }
-                        }
-                        if (name_ok && idx_sv != nullptr) {
-                            name_buf[pos++] = '^';
-                            if (idx_sv[0x98] != 0u) {
-                                name_buf[pos++] = 'n';
-                                name_buf[pos++] = 'u';
-                                name_buf[pos++] = 'm';
-                            } else {
-                                int64_t idx_fp = 0LL;
-                                if (idx_sv[9] != 0u) {
-                                    idx_fp = *reinterpret_cast<const int64_t*>(idx_sv + 0x40);
-                                } else {
-                                    DetourScriptValEval(idx_sv, &idx_fp, a3, nullptr, 0u);
-                                }
-                                pos += algo::FormatInt32Decimal(name_buf + pos, static_cast<int32_t>(idx_fp / 100000LL));
-                            }
-                        }
-                        nptr = name_buf;
-                        nlen = static_cast<uint64_t>(pos);
-                    }
-
-                    if (name_ok) {
-                        uint32_t hash_val = 0u;
-                        bool has_hash = false;
-                        bool temp_ok = true;
-                        if (check_temp) {
-                            const uint8_t* const tmap = GetTempVarMapFast();
-                            if (tmap == nullptr) {
-                                temp_ok = false; // never silently skip temp vars when tmap unavailable!
-                            } else {
-                                if (*reinterpret_cast<const int32_t*>(tmap + 0x20) > 0) {
-                                    hash_val = Fnv1a32Exact(nptr, static_cast<int32_t>(nlen));
-                                    has_hash = true;
-                                    const uint8_t* const hit = VarMapProbeWithHash(
-                                        reinterpret_cast<const RobinHoodMap*>(tmap + 0x10), nptr, nlen, hash_val);
-                                    if (hit != nullptr) {
-                                        *out = *reinterpret_cast<const int64_t*>(hit + 0x28);
-                                        return out;
-                                    }
-                                }
-                                if (is_temp_only) {
-                                    *out = 0LL;
-                                    return out;
-                                }
-                            }
-                        }
-
-                        if (temp_ok && can_scope) {
-                            int32_t out_a = 0, out_b = 0;
-                            uint64_t p1 = 0, p2 = 0, p3 = 0, p4 = 0, p5 = 0, p6 = 0;
-                            const uint8_t* const vm = g_fn_resolve_varmap(
-                                sv, a3, &out_a, &out_b, &p1, &p2, &p3, &p4, &p5, &p6);
-                            if (vm == nullptr) {
-                                *out = 0LL;
-                                return out;
-                            }
-                            const uint8_t* const dyn_map = *reinterpret_cast<const uint8_t* const*>(vm + 0x30);
-                            // Disassembly-verified (hoi4+0x0058D693): vanilla probes dyn_map with [sv+0x70] base_ptr/base_len.
-                            if (algo::MsvcUnorderedMapFindFnv1a(dyn_map, base_ptr, base_len) == nullptr) {
-                                if (*reinterpret_cast<const int32_t*>(vm + 0x20) > 0) {
-                                    if (!has_hash) {
-                                        hash_val = Fnv1a32Exact(nptr, static_cast<int32_t>(nlen));
-                                    }
-                                    const uint8_t* const hit = VarMapProbeWithHash(
-                                        reinterpret_cast<const RobinHoodMap*>(vm + 0x10), nptr, nlen, hash_val);
-                                    if (hit != nullptr) {
-                                        *out = *reinterpret_cast<const int64_t*>(hit + 0x28);
-                                        return out;
-                                    }
-                                }
-                                *out = 0LL;
-                                return out;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        return DetourScriptValEvalFallback(sv, out, a3, a4, a5);
     }
     return g_orig_script_val_eval(sv, out, a3, a4, a5);
 }
@@ -1655,7 +1665,26 @@ __declspec(noinline) void Tree48ClearNonEmptySlow(Tree48* tree, Tree48Node* head
     tree->size   = 0;
 }
 
+bool g_e4_tree48_empty_fast = true;
+alignas(64) std::atomic<uint64_t> g_e4_t48_empty_hits{0};
+
+__forceinline void IncTree48EmptyFast() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_e4_t48_empty_hits.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 257u) {
+        g_e4_t48_empty_hits.fetch_add(256u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
 void __fastcall DetourTree48Clear(Tree48* tree) noexcept {
+    // Wave E4-2: Empty-tree fast-return skips cold heap head->parent deref + 3 dirty writes on ~290M empty clears!
+    if (g_e4_tree48_empty_fast && tree->size == 0) {
+        IncTree48EmptyFast();
+        return;
+    }
     Tree48Node* const head = tree->head;
     Tree48Node* const cur  = head->parent;
     if (cur->isnil == 0) {
@@ -3132,13 +3161,23 @@ FnNavalCanalOk    g_naval_canal_ok       = nullptr;
 FnNavalHasPort    g_naval_has_port       = nullptr;
 uint32_t          g_wave9_hooked         = 0;
 
+// Wave E4-7: Compact 8B A* node state (3x smaller working set than 24B NavalNode24!).
+// Materializes NavalNode24 chain only when u == goal_id (zero f/g needed by ReconstructPath).
+struct NavalNode8 {
+    uint32_t g;
+    uint32_t parent;
+};
+static_assert(sizeof(NavalNode8) == 8);
+
 struct NavalAStarScratch {
-    uint32_t*    stamp    = nullptr; // bits 2..31 = gen; bit 0 = open; bit 1 = closed
-    NavalNode24* nodes    = nullptr;
-    int32_t*     heap_pos = nullptr;
-    uint64_t*    heap     = nullptr; // (uint64_t(f) << 32) | uint32_t(id), 8B -> 8 entries/cacheline!
-    int32_t      cap      = 0;
-    uint32_t     gen      = 0;
+    uint32_t*               stamp    = nullptr; // bits 2..31 = gen; bit 0 = open; bit 1 = closed
+    NavalNode8*             nodes    = nullptr;
+    int32_t*                heap_pos = nullptr;
+    uint64_t*               heap     = nullptr; // (uint64_t(f) << 32) | uint32_t(id), 8B -> 8 entries/cacheline!
+    int32_t                 cap      = 0;
+    uint32_t                gen      = 0;
+    std::vector<int32_t>    path_rev;
+    std::vector<NavalNode24> recon_buf;
 
     ~NavalAStarScratch() noexcept {
         std::free(stamp);
@@ -3151,7 +3190,7 @@ struct NavalAStarScratch {
         int32_t ncap = (cap > 0) ? cap : 16384;
         while (ncap < need) ncap *= 2;
         auto* ns  = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(ncap), sizeof(uint32_t)));
-        auto* nn  = static_cast<NavalNode24*>(std::malloc(static_cast<size_t>(ncap) * sizeof(NavalNode24)));
+        auto* nn  = static_cast<NavalNode8*>(std::malloc(static_cast<size_t>(ncap) * sizeof(NavalNode8)));
         auto* nhp = static_cast<int32_t*>(std::malloc(static_cast<size_t>(ncap) * sizeof(int32_t)));
         auto* nh  = static_cast<uint64_t*>(std::malloc(static_cast<size_t>(ncap) * sizeof(uint64_t)));
         if (!ns || !nn || !nhp || !nh) {
@@ -3234,30 +3273,114 @@ struct NavalProvStatic {
     uint8_t        pad;
     const uint8_t* reg;
     int32_t        reg_id;
-    int32_t        pad2;
+    int32_t        port_sea_id; // for land provinces: *(geo + 0xC8) unique port sea province id
 };
 static_assert(sizeof(NavalProvStatic) == 32);
 
 struct NavalEdgeStatic {
-    int32_t     to_v;
+    uint32_t    to_and_canal; // bits 0..23 = to_v, bits 24..31 = canal_idx (0..31, 0xFF=none, 0xFE=overflow)
     int32_t     step;
     const void* canal;
 };
 static_assert(sizeof(NavalEdgeStatic) == 16);
+
+constexpr uint32_t kNavalMaxRegBfs  = 1024u;
+constexpr uint32_t kNavalRegWords   = kNavalMaxRegBfs / 64u;
+constexpr uint32_t kNavalMemoMaxReg = 512u; // 512 regions * 2 bits = 128 bytes (covers HOI4 1.15+ 304 regions + mods!)
+constexpr uint32_t kNavalMemoWords  = kNavalMemoMaxReg / 32u;
+constexpr uint32_t kNavalMemoSlots  = 2048u;
+constexpr uint32_t kNavalMemoMask   = kNavalMemoSlots - 1u;
+constexpr uint32_t kNavalMemoMaxLen = 128u;
+
+alignas(64) std::atomic<uint64_t> g_naval_hour_epoch{1u};
+
+struct NavalMemoEntry {
+    uint64_t       epoch      = 0ULL;
+    int32_t        start_id   = 0;
+    int32_t        goal_id    = 0;
+    uint32_t       canal_mask = 0u;
+    uint8_t        flags      = 0u; // bit 0 = check_reg, bit 1 = avoid_yellow
+    uint8_t        found      = 0u;
+    uint16_t       path_len   = 0u;
+    const uint8_t* allow_reg1 = nullptr;
+    const uint8_t* allow_reg2 = nullptr;
+    uint64_t       reg_acc[kNavalMemoWords]{}; // exact 2-bit-per-region access snapshot (<=512 regions)
+    uint16_t       path_ids[kNavalMemoMaxLen]{};
+};
 
 struct NavalCompactGraph {
     const uint8_t* const* provs_key  = nullptr;
     const uint8_t*        prov0_key  = nullptr;
     const uint8_t*        sea_key    = nullptr;
     int32_t               num_provs  = 0;
+    bool                  graph_symmetric = false;
+    uint64_t              rebuild_gen = 0ULL;
     std::vector<NavalProvStatic> provs;
     std::vector<NavalEdgeStatic> edges;
+    std::vector<uint32_t>        sea_comp;
+
+    // Wave E4-7: Per-edge canal index table (up to 32 unique canals)
+    const void*           canals[32]{};
+    uint32_t              num_canals      = 0u;
+    bool                  canals_overflow = false;
+
+    // Wave E4-7: 250-node static sea-region adjacency bitsets (for check_reg == 1 BFS pre-check)
+    bool                  reg_graph_valid = false;
+    int32_t               max_reg_id      = -1;
+    int32_t               null_reg_id     = -1;
+    uint32_t              reg_words       = 0u;
+    std::vector<uint64_t> reg_adj; // [num_reg_nodes * kNavalRegWords]
+
+    // Wave E4-7: L1 port_bits bitset (2 KB for 16K provinces, rebuilt lazily on port_mgr/hour change)
+    const uint8_t*        port_mgr_key   = nullptr;
+    const uint8_t*        port_b_key     = nullptr;
+    int32_t               port_sz_key    = -1;
+    int64_t               port_msk_key   = -1;
+    uint8_t               port_psl_key   = 0u;
+    uint64_t              port_hour_key  = 0ULL;
+    uint64_t              port_bits_gen  = 0ULL;
+    std::vector<uint64_t> port_bits;
+
+    // Wave E4-7: Per-hour 2048-slot exact naval path memo (allocated lazily on first use)
+    std::vector<NavalMemoEntry> memo;
+
+    __declspec(noinline) void RebuildPortBits(
+        const uint8_t* port_mgr, const uint8_t* port_b, int32_t port_sz,
+        int64_t port_msk, uint8_t port_psl, uint64_t cur_hour) noexcept {
+        const size_t nwords = static_cast<size_t>((num_provs + 63) >> 6);
+        port_bits.assign(nwords, 0ULL);
+        if (port_b && port_msk >= 0) {
+            const int64_t total_b = port_msk + 1 + static_cast<int64_t>(port_psl);
+            const uint8_t* b = port_b;
+            const uint8_t* const end_b = port_b + total_b * 0x18;
+            for (; b < end_b; b += 0x18) {
+                if (b[4] != 0u && *reinterpret_cast<const uint64_t*>(b + 0x10) != 0ULL) {
+                    const int32_t pid = *reinterpret_cast<const int32_t*>(b + 8);
+                    if (static_cast<uint32_t>(pid) < static_cast<uint32_t>(num_provs)) {
+                        port_bits[static_cast<size_t>(pid) >> 6u] |= (1ULL << (static_cast<uint32_t>(pid) & 63u));
+                    }
+                }
+            }
+        }
+        port_mgr_key  = port_mgr;
+        port_b_key    = port_b;
+        port_sz_key   = port_sz;
+        port_msk_key  = port_msk;
+        port_psl_key  = port_psl;
+        port_hour_key = cur_hour;
+        ++port_bits_gen;
+    }
 
     __declspec(noinline) void Rebuild(
         const uint8_t* const* provs_arr, int32_t n_provs, const uint8_t* sea_obj) noexcept {
         provs.assign(static_cast<size_t>(n_provs), NavalProvStatic{});
         edges.clear();
         edges.reserve(static_cast<size_t>(n_provs) * 4u);
+        num_canals      = 0u;
+        canals_overflow = false;
+
+        int32_t max_rid = -1;
+        bool rid_valid  = true;
 
         for (int32_t u = 0; u < n_provs; ++u) {
             const uint8_t* const p = provs_arr[u];
@@ -3266,11 +3389,19 @@ struct NavalCompactGraph {
             if (!geo) continue;
             const uint8_t* const reg = *reinterpret_cast<const uint8_t* const*>(p + 0xC8);
             NavalProvStatic& ps = provs[static_cast<size_t>(u)];
-            ps.x       = *reinterpret_cast<const int32_t*>(geo + 0xB8);
-            ps.y       = *reinterpret_cast<const int32_t*>(geo + 0xBC);
-            ps.is_land = static_cast<uint8_t>(geo[0xD2] & 1u);
-            ps.reg     = reg;
-            ps.reg_id  = reg ? *reinterpret_cast<const int32_t*>(reg + 0x58) : 0;
+            ps.x           = *reinterpret_cast<const int32_t*>(geo + 0xB8);
+            ps.y           = *reinterpret_cast<const int32_t*>(geo + 0xBC);
+            ps.is_land     = static_cast<uint8_t>(geo[0xD2] & 1u);
+            ps.reg         = reg;
+            ps.reg_id      = reg ? *reinterpret_cast<const int32_t*>(reg + 0x58) : -1;
+            ps.port_sea_id = ps.is_land ? *reinterpret_cast<const int32_t*>(geo + 0xC8) : u;
+            if (reg) {
+                if (ps.reg_id < 0 || ps.reg_id >= static_cast<int32_t>(kNavalMaxRegBfs - 1u)) {
+                    rid_valid = false;
+                } else if (ps.reg_id > max_rid) {
+                    max_rid = ps.reg_id;
+                }
+            }
         }
 
         for (int32_t u = 0; u < n_provs; ++u) {
@@ -3305,7 +3436,27 @@ struct NavalCompactGraph {
                     const int32_t step    = (rem > 0 ? 2 : 1) + cur_pen + static_cast<int32_t>(q);
                     if (step < 0) continue;
 
-                    edges.push_back(NavalEdgeStatic{v, step, *reinterpret_cast<const void* const*>(e)});
+                    const void* const canal = *reinterpret_cast<const void* const*>(e);
+                    uint8_t cidx = 0xFFu;
+                    if (canal != nullptr) {
+                        uint32_t ci = 0u;
+                        for (; ci < num_canals; ++ci) {
+                            if (canals[ci] == canal) break;
+                        }
+                        if (ci < num_canals) {
+                            cidx = static_cast<uint8_t>(ci);
+                        } else if (num_canals < 32u) {
+                            canals[num_canals] = canal;
+                            cidx = static_cast<uint8_t>(num_canals++);
+                        } else {
+                            canals_overflow = true;
+                            cidx = 0xFEu;
+                        }
+                    }
+
+                    const uint32_t packed = (static_cast<uint32_t>(v) & 0x00FFFFFFu) |
+                                            (static_cast<uint32_t>(cidx) << 24u);
+                    edges.push_back(NavalEdgeStatic{packed, step, canal});
                 }
             }
             const uint32_t cnt = static_cast<uint32_t>(edges.size()) - beg;
@@ -3313,14 +3464,163 @@ struct NavalCompactGraph {
             provs[static_cast<size_t>(u)].edge_cnt   = static_cast<uint16_t>(cnt <= 65535u ? cnt : 65535u);
         }
 
-        provs_key = provs_arr;
-        prov0_key = (n_provs > 0) ? provs_arr[0] : nullptr;
-        sea_key   = sea_obj;
-        num_provs = n_provs;
+        // Wave E3-5: Undirected Union-Find sea components + exact edge/canal symmetry audit
+        sea_comp.resize(static_cast<size_t>(n_provs));
+        for (int32_t i = 0; i < n_provs; ++i) {
+            sea_comp[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+        }
+        auto uf_find = [&](uint32_t x) noexcept -> uint32_t {
+            while (sea_comp[x] != x) {
+                sea_comp[x] = sea_comp[sea_comp[x]];
+                x = sea_comp[x];
+            }
+            return x;
+        };
+        bool sym = true;
+        const NavalProvStatic* const sp = provs.data();
+        const NavalEdgeStatic* const se = edges.data();
+
+        // Wave E4-7: Build static sea-region adjacency bitset over ALL transitions in s_edges
+        // (including null-reg synthetic node so port/land/unregioned transitions NEVER false-reject!).
+        reg_graph_valid = (rid_valid && max_rid >= 0);
+        max_reg_id      = max_rid;
+        null_reg_id     = max_rid + 1;
+        reg_words       = reg_graph_valid ? static_cast<uint32_t>((null_reg_id + 64) >> 6) : 0u;
+        if (reg_graph_valid) {
+            reg_adj.assign(static_cast<size_t>(null_reg_id + 1) * kNavalRegWords, 0ULL);
+        } else {
+            reg_adj.clear();
+        }
+
+        for (int32_t u = 0; u < n_provs; ++u) {
+            const uint32_t eb = sp[u].edge_begin;
+            const uint32_t ec = sp[u].edge_cnt;
+            const bool u_sea  = (sp[u].is_land == 0u);
+            const int32_t  ru = sp[u].reg ? sp[u].reg_id : null_reg_id;
+            for (uint32_t k = 0u; k < ec; ++k) {
+                const int32_t v = static_cast<int32_t>(se[eb + k].to_and_canal & 0x00FFFFFFu);
+                const uint32_t ru_c = uf_find(static_cast<uint32_t>(u));
+                const uint32_t rv_c = uf_find(static_cast<uint32_t>(v));
+                if (ru_c != rv_c) sea_comp[rv_c] = ru_c;
+                // Wave E4+: Sea-to-sea edges ONLY! Land provinces are dead-end leaves (cannot transit overland);
+                // adding sea<->land edges created land-region wormholes bridging opposite seas (e.g. Med<->Atlantic).
+                if (reg_graph_valid && u_sea && sp[v].is_land == 0u) {
+                    const int32_t rv = sp[v].reg ? sp[v].reg_id : null_reg_id;
+                    reg_adj[static_cast<size_t>(ru) * kNavalRegWords + (static_cast<uint32_t>(rv) >> 6u)] |=
+                        (1ULL << (static_cast<uint32_t>(rv) & 63u));
+                }
+                if (sym) {
+                    const void* const want_canal = se[eb + k].canal;
+                    const uint32_t vb = sp[v].edge_begin;
+                    const uint32_t vc = sp[v].edge_cnt;
+                    bool found_rev = false;
+                    for (uint32_t j = 0u; j < vc; ++j) {
+                        if (static_cast<int32_t>(se[vb + j].to_and_canal & 0x00FFFFFFu) == u &&
+                            se[vb + j].canal == want_canal) {
+                            found_rev = true;
+                            break;
+                        }
+                    }
+                    if (!found_rev) sym = false;
+                }
+            }
+        }
+        for (int32_t i = 0; i < n_provs; ++i) {
+            sea_comp[static_cast<size_t>(i)] = uf_find(static_cast<uint32_t>(i));
+        }
+        graph_symmetric = sym;
+
+        provs_key     = provs_arr;
+        prov0_key     = (n_provs > 0) ? provs_arr[0] : nullptr;
+        sea_key       = sea_obj;
+        num_provs     = n_provs;
+        port_mgr_key  = nullptr;
+        port_b_key    = nullptr;
+        port_sz_key   = -1;
+        port_msk_key  = -1;
+        port_hour_key = 0ULL;
+        ++rebuild_gen;
     }
 };
 
 thread_local NavalCompactGraph t_naval_graph;
+
+alignas(64) bool g_e3_state_path_opt  = true;
+bool             g_e3_naval_path_opt  = true;
+bool             g_e3_state_trade_opt = true;
+bool             g_e4_naval_opt       = true;
+
+template <typename T>
+struct alignas(64) PaddedAtomicSim {
+    std::atomic<T> val;
+    constexpr explicit PaddedAtomicSim(T init = T{}) noexcept : val(init) {}
+    T load(std::memory_order mo = std::memory_order_seq_cst) const noexcept { return val.load(mo); }
+    T fetch_add(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_add(x, mo); }
+};
+static_assert(sizeof(PaddedAtomicSim<uint64_t>) == 64u, "PaddedAtomicSim must be 64B");
+
+PaddedAtomicSim<uint64_t> g_e3_sp_comp_rejects{0};
+PaddedAtomicSim<uint64_t> g_e3_sp_tgt_rejects{0};
+PaddedAtomicSim<uint64_t> g_e3_sp_memo_hits{0};
+PaddedAtomicSim<uint64_t> g_e3_np_pre_rejects{0};
+PaddedAtomicSim<uint64_t> g_e3_sts_fast_hits{0};
+PaddedAtomicSim<uint64_t> g_e4_nav_memo_hits{0};
+PaddedAtomicSim<uint64_t> g_e4_nav_reg_rejects{0};
+
+__forceinline void IncE3SpCompRejects() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_e3_sp_comp_rejects.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_e3_sp_comp_rejects.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncE3SpTgtRejects() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_e3_sp_tgt_rejects.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_e3_sp_tgt_rejects.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncE3NpPreRejects() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n <= 4u) {
+        g_e3_np_pre_rejects.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 68u) {
+        g_e3_np_pre_rejects.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 4u;
+    }
+}
+
+__forceinline void IncE4NavMemoHits() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n <= 4u) {
+        g_e4_nav_memo_hits.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 68u) {
+        g_e4_nav_memo_hits.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 4u;
+    }
+}
+
+__forceinline void IncE4NavRegRejects() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n <= 4u) {
+        g_e4_nav_reg_rejects.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 68u) {
+        g_e4_nav_reg_rejects.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 4u;
+    }
+}
 
 // Probes the RH24 port map at `*(g_GameState + 0x698)` (+0x28 buckets, +0x34 mask, +0x38 max_psl)
 __forceinline bool InlineProvinceHasPort(
@@ -3414,17 +3714,276 @@ void __fastcall DetourFindNavalPath(
         : nullptr;
     const uint8_t* const port_mgr     = *reinterpret_cast<const uint8_t* const*>(gs + 0x698);
     const uint8_t* const port_b       = port_mgr ? *reinterpret_cast<const uint8_t* const*>(port_mgr + 0x28) : nullptr;
+    const int32_t        port_sz      = port_mgr ? *reinterpret_cast<const int32_t*>(port_mgr + 0x30) : -1;
     const int64_t        port_msk     = port_mgr ? static_cast<int64_t>(*reinterpret_cast<const int32_t*>(port_mgr + 0x34)) : 0;
     const uint8_t        port_psl     = port_mgr ? port_mgr[0x38] : 0u;
     const uint8_t* const port_end     = port_b ? (port_b + (port_msk + 1 + static_cast<int64_t>(port_psl)) * 0x18) : nullptr;
+    const uint64_t       cur_hour     = g_naval_hour_epoch.load(std::memory_order_acquire);
 
-    uint32_t* const    stamp    = sc.stamp;
-    NavalNode24* const nodes    = sc.nodes;
-    int32_t* const     heap_pos = sc.heap_pos;
-    uint64_t* const    heap     = sc.heap;
+    // L1 port_bits bitset (2 KB for 16K provs) rebuilt lazily on port_mgr/hour change
+    const bool use_port_bits = g_e4_naval_opt && (port_b != nullptr);
+    if (use_port_bits) {
+        if (ng.port_mgr_key != port_mgr || ng.port_b_key != port_b ||
+            ng.port_sz_key != port_sz || ng.port_msk_key != port_msk ||
+            ng.port_psl_key != port_psl || ng.port_hour_key != cur_hour) {
+            ng.RebuildPortBits(port_mgr, port_b, port_sz, port_msk, port_psl, cur_hour);
+        }
+    }
+    const uint64_t* const port_bits_ptr = use_port_bits ? ng.port_bits.data() : nullptr;
+
+    auto prov_has_port_live = [&](int32_t v) noexcept -> bool {
+        return port_b
+            ? InlineProvinceHasPort(port_b, port_msk, port_end, v)
+            : (g_naval_has_port(provs[v]) != 0u);
+    };
+
+    auto prov_has_port = [&](int32_t v) noexcept -> bool {
+        if (port_bits_ptr) {
+            return (port_bits_ptr[static_cast<size_t>(v) >> 6u] &
+                    (1ULL << (static_cast<uint32_t>(v) & 63u))) != 0ULL;
+        }
+        return prov_has_port_live(v);
+    };
+
+    // Compute per-query canal_mask ONCE (<=32 canals, typically ~6 in HOI4!)
+    const bool use_canal_mask = g_e4_naval_opt && !ng.canals_overflow;
+    uint32_t canal_mask = 0u;
+    if (use_canal_mask) {
+        for (uint32_t ci = 0u; ci < ng.num_canals; ++ci) {
+            if (g_naval_canal_ok(ng.canals[ci], canal_ctx)) {
+                canal_mask |= (1u << ci);
+            }
+        }
+    }
+
+    auto edge_canal_ok = [&](const NavalEdgeStatic& e) noexcept -> bool {
+        const uint8_t cidx = static_cast<uint8_t>(e.to_and_canal >> 24u);
+        if (cidx == 0xFFu) return true;
+        if (use_canal_mask && cidx < 32u) {
+            return ((canal_mask >> cidx) & 1u) != 0u;
+        }
+        return !e.canal || (g_naval_canal_ok(e.canal, canal_ctx) != 0u);
+    };
+
+    // Static Sea-Component O(1) Reject + Unreachable-Goal & 1-Hop Incoming Edge Pre-Check
+    if (g_e3_naval_path_opt) {
+        if (ng.sea_comp[static_cast<size_t>(start_id)] != ng.sea_comp[static_cast<size_t>(goal_id)]) {
+            IncE3NpPreRejects();
+            return;
+        }
+        auto is_prov_enterable = [&](int32_t v) noexcept -> bool {
+            const NavalProvStatic& pv = s_provs[v];
+            if (check_reg) {
+                const uint8_t* const reg = pv.reg;
+                if (reg && reg != allow_reg1 && reg != allow_reg2) {
+                    const uint8_t acc = acc_arr[pv.reg_id];
+                    if (acc == 2u || (avoid_yellow && acc == 1u)) return false;
+                }
+            }
+            // Bypass port_bits on land goal_id so intra-hour / Day-0 paused naval base or
+            // floating harbor build/bomb/destroy changes are observed live before memo lookup.
+            if (pv.is_land && !((v == goal_id) ? prov_has_port_live(v) : prov_has_port(v))) return false;
+            return true;
+        };
+        if (!is_prov_enterable(goal_id)) {
+            IncE3NpPreRejects();
+            return;
+        }
+        if (ng.graph_symmetric) {
+            const NavalProvStatic& pg = s_provs[goal_id];
+            const NavalEdgeStatic* ge = s_edges + pg.edge_begin;
+            const NavalEdgeStatic* const ge_end = ge + pg.edge_cnt;
+            bool has_valid_in = false;
+            for (; ge < ge_end; ++ge) {
+                const int32_t w = static_cast<int32_t>(ge->to_and_canal & 0x00FFFFFFu);
+                if (!edge_canal_ok(*ge)) continue;
+                if (w == start_id || is_prov_enterable(w)) {
+                    has_valid_in = true;
+                    break;
+                }
+            }
+            if (!has_valid_in) {
+                IncE3NpPreRejects();
+                return;
+            }
+        }
+    } else if (s_provs[goal_id].is_land != 0u && !prov_has_port_live(goal_id)) {
+        return;
+    }
+
+    // Wave E4-7 / E4+: Exact Per-Hour Naval Path Memo (2048-slot direct-mapped, exact 2-bit reg_acc for <=512 regions)
+    const bool memo_eligible =
+        g_e4_naval_opt && use_canal_mask && (port_b != nullptr) &&
+        (!check_reg || (ng.reg_graph_valid && ng.max_reg_id < static_cast<int32_t>(kNavalMemoMaxReg)));
+    uint64_t reg_acc_snap[kNavalMemoWords]{};
+    uint64_t memo_epoch = 0ULL;
+    uint32_t memo_slot  = 0u;
+    const uint8_t q_flags = static_cast<uint8_t>((check_reg ? 1u : 0u) | (avoid_yellow ? 2u : 0u));
+
+    if (memo_eligible) {
+        if (ng.memo.empty()) {
+            ng.memo.resize(kNavalMemoSlots);
+        }
+        memo_epoch = (cur_hour * 0x9E3779B97F4A7C15ULL) ^
+                     (ng.rebuild_gen * 0xBF58476D1CE4E5B9ULL) ^
+                     (ng.port_bits_gen * 0x94D049BB133111EBULL);
+        if (memo_epoch == 0ULL) memo_epoch = 1ULL;
+
+        uint64_t h = (static_cast<uint64_t>(static_cast<uint32_t>(start_id)) << 32u) |
+                     static_cast<uint64_t>(static_cast<uint32_t>(goal_id));
+        h ^= (static_cast<uint64_t>(canal_mask) * 0x9E3779B97F4A7C15ULL);
+        h ^= static_cast<uint64_t>(q_flags) * 0xBF58476D1CE4E5B9ULL;
+        h ^= reinterpret_cast<uintptr_t>(allow_reg1) ^ (reinterpret_cast<uintptr_t>(allow_reg2) << 1u);
+        if (check_reg) {
+            for (int32_t r = 0; r <= ng.max_reg_id; ++r) {
+                const uint8_t a = acc_arr[r];
+                const uint64_t code = (a == 2u) ? 2ULL : ((a == 1u) ? 1ULL : 0ULL);
+                reg_acc_snap[static_cast<uint32_t>(r) >> 5u] |=
+                    (code << ((static_cast<uint32_t>(r) & 31u) * 2u));
+            }
+            const uint32_t acc_words = (static_cast<uint32_t>(ng.max_reg_id) >> 5u) + 1u;
+            for (uint32_t w = 0u; w < acc_words; ++w) {
+                h ^= reg_acc_snap[w] * 0x9E3779B97F4A7C15ULL;
+                h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+            }
+        } else {
+            h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        }
+        memo_slot = static_cast<uint32_t>(h ^ (h >> 32u)) & kNavalMemoMask;
+
+        const NavalMemoEntry& me = ng.memo[memo_slot];
+        if (me.epoch == memo_epoch &&
+            me.start_id == start_id &&
+            me.goal_id == goal_id &&
+            me.canal_mask == canal_mask &&
+            me.flags == q_flags &&
+            me.allow_reg1 == allow_reg1 &&
+            me.allow_reg2 == allow_reg2 &&
+            (!check_reg || std::memcmp(me.reg_acc, reg_acc_snap, sizeof(reg_acc_snap)) == 0)) {
+            IncE4NavMemoHits();
+            if (me.found && me.path_len > 0u) {
+                NavalNode24 chain[kNavalMemoMaxLen];
+                const uint16_t plen = me.path_len;
+                for (uint16_t i = 0u; i < plen; ++i) {
+                    chain[i] = NavalNode24{ provs[me.path_ids[i]], (i > 0u) ? &chain[i - 1u] : nullptr, 0u, 0u };
+                }
+                g_naval_reconstruct(&chain[plen - 1u], out_path, 1);
+            }
+            return;
+        }
+    }
+
+    // Wave E4-7 / E4+: Sea-Only Region Reachability Bitset BFS Pre-Check (check_reg == 1)
+    // Projects land start/goal ports onto their unique port_sea_id so overland land-region wormholes are impossible.
+    if (g_e4_naval_opt && check_reg && ng.reg_graph_valid) {
+        const bool start_land = (s_provs[start_id].is_land != 0u);
+        const bool goal_land  = (s_provs[goal_id].is_land != 0u);
+        const int32_t sea_start = start_land ? s_provs[start_id].port_sea_id : start_id;
+        const int32_t sea_goal  = goal_land  ? s_provs[goal_id].port_sea_id  : goal_id;
+        if (static_cast<uint32_t>(sea_start) < static_cast<uint32_t>(num_provs) &&
+            static_cast<uint32_t>(sea_goal)  < static_cast<uint32_t>(num_provs) &&
+            s_provs[sea_start].is_land == 0u && s_provs[sea_goal].is_land == 0u &&
+            !(goal_land && sea_goal == start_id)) {
+            const uint32_t rw = ng.reg_words;
+            uint64_t allowed[kNavalRegWords]{};
+            for (int32_t r = 0; r <= ng.max_reg_id; ++r) {
+                const uint8_t acc = acc_arr[r];
+                if (acc == 0u || (!avoid_yellow && acc == 1u)) {
+                    allowed[static_cast<uint32_t>(r) >> 6u] |= (1ULL << (static_cast<uint32_t>(r) & 63u));
+                }
+            }
+            // Null-region synthetic node + allow_reg1 / allow_reg2 are always allowed
+            allowed[static_cast<uint32_t>(ng.null_reg_id) >> 6u] |=
+                (1ULL << (static_cast<uint32_t>(ng.null_reg_id) & 63u));
+            if (allow_reg1) {
+                const int32_t r1 = *reinterpret_cast<const int32_t*>(allow_reg1 + 0x58);
+                if (static_cast<uint32_t>(r1) <= static_cast<uint32_t>(ng.max_reg_id)) {
+                    allowed[static_cast<uint32_t>(r1) >> 6u] |= (1ULL << (static_cast<uint32_t>(r1) & 63u));
+                }
+            }
+            if (allow_reg2) {
+                const int32_t r2 = *reinterpret_cast<const int32_t*>(allow_reg2 + 0x58);
+                if (static_cast<uint32_t>(r2) <= static_cast<uint32_t>(ng.max_reg_id)) {
+                    allowed[static_cast<uint32_t>(r2) >> 6u] |= (1ULL << (static_cast<uint32_t>(r2) & 63u));
+                }
+            }
+
+            const int32_t start_reg = s_provs[sea_start].reg ? s_provs[sea_start].reg_id : ng.null_reg_id;
+            const int32_t goal_reg  = s_provs[sea_goal].reg  ? s_provs[sea_goal].reg_id  : ng.null_reg_id;
+            const uint32_t sw   = static_cast<uint32_t>(start_reg) >> 6u;
+            const uint64_t sbit = 1ULL << (static_cast<uint32_t>(start_reg) & 63u);
+            const uint32_t gw   = static_cast<uint32_t>(goal_reg) >> 6u;
+            const uint64_t gbit = 1ULL << (static_cast<uint32_t>(goal_reg) & 63u);
+
+            bool reg_reached = true;
+            if ((start_land && (allowed[sw] & sbit) == 0ULL) ||
+                (goal_land  && (allowed[gw] & gbit) == 0ULL)) {
+                reg_reached = false;
+            } else if (start_reg != goal_reg) {
+                reg_reached = false;
+                uint64_t visited[kNavalRegWords]{};
+                uint64_t frontier[kNavalRegWords]{};
+                visited[sw]  |= sbit;
+                frontier[sw] |= sbit;
+                const uint64_t* const adj_base = ng.reg_adj.data();
+
+                for (;;) {
+                    uint64_t next_f[kNavalRegWords]{};
+                    uint64_t any_next = 0ULL;
+                    for (uint32_t w = 0u; w < rw; ++w) {
+                        uint64_t bits = frontier[w];
+                        while (bits != 0ULL) {
+                            unsigned long bpos = 0u;
+                            _BitScanForward64(&bpos, bits);
+                            bits &= (bits - 1ULL);
+                            const uint32_t r = (w << 6u) + static_cast<uint32_t>(bpos);
+                            const uint64_t* const row = adj_base + static_cast<size_t>(r) * kNavalRegWords;
+                            for (uint32_t j = 0u; j < rw; ++j) {
+                                const uint64_t add = row[j] & allowed[j] & ~visited[j];
+                                if (add != 0ULL) {
+                                    next_f[j]  |= add;
+                                    visited[j] |= add;
+                                    any_next   |= add;
+                                }
+                            }
+                        }
+                    }
+                    if ((visited[gw] & gbit) != 0ULL) {
+                        reg_reached = true;
+                        break;
+                    }
+                    if (any_next == 0ULL) break;
+                    for (uint32_t w = 0u; w < rw; ++w) frontier[w] = next_f[w];
+                }
+            }
+
+            if (!reg_reached) {
+                IncE4NavRegRejects();
+                if (memo_eligible) {
+                    NavalMemoEntry& me = ng.memo[memo_slot];
+                    me.epoch      = memo_epoch;
+                    me.start_id   = start_id;
+                    me.goal_id    = goal_id;
+                    me.canal_mask = canal_mask;
+                    me.flags      = q_flags;
+                    me.found      = 0u;
+                    me.path_len   = 0u;
+                    me.allow_reg1 = allow_reg1;
+                    me.allow_reg2 = allow_reg2;
+                    std::memcpy(me.reg_acc, reg_acc_snap, sizeof(reg_acc_snap));
+                }
+                return;
+            }
+        }
+    }
+
+    uint32_t* const   stamp    = sc.stamp;
+    NavalNode8* const nodes    = sc.nodes;
+    int32_t* const    heap_pos = sc.heap_pos;
+    uint64_t* const   heap     = sc.heap;
 
     stamp[start_id]    = tag_closed;
-    nodes[start_id]    = NavalNode24{start_prov, nullptr, 0u, 0u};
+    nodes[start_id]    = NavalNode8{ 0u, 0xFFFFFFFFu };
     heap[0]            = static_cast<uint64_t>(static_cast<uint32_t>(start_id)); // f=0, id=start_id
     heap_pos[start_id] = 0;
     int32_t heap_sz    = 1;
@@ -3459,9 +4018,49 @@ void __fastcall DetourFindNavalPath(
             heap_pos[static_cast<uint32_t>(hole)] = ci;
         }
 
-        NavalNode24* const u_node = &nodes[u];
         if (u == goal_id) {
-            g_naval_reconstruct(u_node, out_path, 1);
+            // Reconstruct compact 8B parent chain -> NavalNode24 chain for vanilla ReconstructPath
+            sc.path_rev.clear();
+            int32_t cur = goal_id;
+            bool ids_fit_u16 = true;
+            while (cur != -1) {
+                sc.path_rev.push_back(cur);
+                if (static_cast<uint32_t>(cur) > 0xFFFFu) ids_fit_u16 = false;
+                const uint32_t par = nodes[cur].parent;
+                cur = (par == 0xFFFFFFFFu) ? -1 : static_cast<int32_t>(par);
+            }
+            const size_t plen = sc.path_rev.size();
+            if (plen <= kNavalMemoMaxLen) {
+                NavalNode24 chain[kNavalMemoMaxLen];
+                for (size_t i = 0u; i < plen; ++i) {
+                    const int32_t pid = sc.path_rev[plen - 1u - i];
+                    chain[i] = NavalNode24{ provs[pid], (i > 0u) ? &chain[i - 1u] : nullptr, 0u, 0u };
+                }
+                if (memo_eligible && ids_fit_u16) {
+                    NavalMemoEntry& me = ng.memo[memo_slot];
+                    me.epoch      = memo_epoch;
+                    me.start_id   = start_id;
+                    me.goal_id    = goal_id;
+                    me.canal_mask = canal_mask;
+                    me.flags      = q_flags;
+                    me.found      = 1u;
+                    me.path_len   = static_cast<uint16_t>(plen);
+                    me.allow_reg1 = allow_reg1;
+                    me.allow_reg2 = allow_reg2;
+                    if (check_reg) std::memcpy(me.reg_acc, reg_acc_snap, sizeof(reg_acc_snap));
+                    for (size_t i = 0u; i < plen; ++i) {
+                        me.path_ids[i] = static_cast<uint16_t>(sc.path_rev[plen - 1u - i]);
+                    }
+                }
+                g_naval_reconstruct(&chain[plen - 1u], out_path, 1);
+            } else {
+                sc.recon_buf.resize(plen);
+                for (size_t i = 0u; i < plen; ++i) {
+                    const int32_t pid = sc.path_rev[plen - 1u - i];
+                    sc.recon_buf[i] = NavalNode24{ provs[pid], (i > 0u) ? &sc.recon_buf[i - 1u] : nullptr, 0u, 0u };
+                }
+                g_naval_reconstruct(&sc.recon_buf[plen - 1u], out_path, 1);
+            }
             return;
         }
 
@@ -3470,12 +4069,12 @@ void __fastcall DetourFindNavalPath(
         const uint16_t ecnt = pu.edge_cnt;
         if (ecnt == 0u) continue;
 
-        const uint32_t u_g = u_node->g;
+        const uint32_t u_g = nodes[u].g;
         const NavalEdgeStatic* e = s_edges + pu.edge_begin;
         const NavalEdgeStatic* const e_end = e + ecnt;
 
         for (; e < e_end; ++e) {
-            const int32_t v = e->to_v;
+            const int32_t v = static_cast<int32_t>(e->to_and_canal & 0x00FFFFFFu);
             const uint32_t st_v = stamp[v];
             if (st_v == tag_closed) continue;
 
@@ -3484,7 +4083,7 @@ void __fastcall DetourFindNavalPath(
             const uint32_t g_old  = v_open ? nodes[v].g : 0x7FFFFFFFu;
             if (g_new >= g_old) continue;
 
-            if (e->canal && !g_naval_canal_ok(e->canal, canal_ctx)) continue;
+            if (!edge_canal_ok(*e)) continue;
 
             const NavalProvStatic& pv = s_provs[v];
             if (check_reg) {
@@ -3494,12 +4093,7 @@ void __fastcall DetourFindNavalPath(
                     if (acc == 2u || (avoid_yellow && acc == 1u)) continue;
                 }
             }
-            if (pv.is_land) {
-                const bool has_p = port_b
-                    ? InlineProvinceHasPort(port_b, port_msk, port_end, v)
-                    : (g_naval_has_port(provs[v]) != 0u);
-                if (!has_p) continue;
-            }
+            if (pv.is_land && !((v == goal_id) ? prov_has_port_live(v) : prov_has_port(v))) continue;
 
             uint32_t h;
             if (!v_open) {
@@ -3511,11 +4105,12 @@ void __fastcall DetourFindNavalPath(
                 const double  sd = static_cast<double>(static_cast<int64_t>(d2));
                 h = static_cast<uint32_t>(_mm_cvttsd_si64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(sd))));
             } else {
-                h = nodes[v].f - g_old;
+                const uint32_t f_old = static_cast<uint32_t>(heap[heap_pos[v]] >> 32u);
+                h = f_old - g_old;
             }
 
             const uint32_t f_new = h + g_new;
-            nodes[v] = NavalNode24{provs[v], u_node, f_new, g_new};
+            nodes[v] = NavalNode8{ g_new, static_cast<uint32_t>(u) };
 
             // In-place 4-ary heap push / decrease-key (ZERO stale duplicates!)
             const uint64_t item = (static_cast<uint64_t>(f_new) << 32) | static_cast<uint32_t>(v);
@@ -3537,6 +4132,21 @@ void __fastcall DetourFindNavalPath(
             heap[pos]   = item;
             heap_pos[v] = pos;
         }
+    }
+
+    // Cache negative reachability result in per-hour exact memo
+    if (memo_eligible) {
+        NavalMemoEntry& me = ng.memo[memo_slot];
+        me.epoch      = memo_epoch;
+        me.start_id   = start_id;
+        me.goal_id    = goal_id;
+        me.canal_mask = canal_mask;
+        me.flags      = q_flags;
+        me.found      = 0u;
+        me.path_len   = 0u;
+        me.allow_reg1 = allow_reg1;
+        me.allow_reg2 = allow_reg2;
+        if (check_reg) std::memcpy(me.reg_acc, reg_acc_snap, sizeof(reg_acc_snap));
     }
 }
 
@@ -3656,7 +4266,10 @@ using FnFindStatePath  = uint8_t(__fastcall*)(
 
 FnFindStatePath  g_orig_find_state_path = nullptr;
 FnStatePathRecon g_state_path_recon     = nullptr;
+FnStateEdgePred  g_rva_can_pass_state_own_addr = nullptr;
 uint32_t         g_wave10_hooked        = 0;
+
+uint8_t __fastcall DetourCanPassStateOwner(void* /*self*/, const uint8_t* state, const uint8_t* ctx) noexcept;
 
 struct StatePathTls {
     StatePathNode40*  nodes       = nullptr;
@@ -3666,6 +4279,17 @@ struct StatePathTls {
     uint32_t          gen         = 0;
     StateHeapEntry16* heap        = nullptr;
     int32_t           heap_cap    = 0;
+
+    // Wave E3-3: Static undirected land components + gen-stamped CanPassStateOwner memo
+    std::vector<uint32_t> land_comp;
+    const uint8_t* const* land_key_pt = nullptr;
+    int32_t               land_key_cnt = 0;
+    const uint8_t*        land_key_s1 = nullptr;
+    const uint8_t*        land_key_d1 = nullptr;
+    bool                  land_comp_valid = false;
+    static constexpr uint32_t kCtrlStampCap = 4096u;
+    uint32_t              ctrl_stamp[kCtrlStampCap]{};
+    uint32_t              ctrl_gen = 0u;
 
     ~StatePathTls() {
         std::free(nodes);
@@ -3716,6 +4340,61 @@ struct StatePathTls {
         }
         return gen;
     }
+
+    __forceinline uint32_t NextCtrlGen() noexcept {
+        ctrl_gen += 4u;
+        if (ctrl_gen == 0u) {
+            std::memset(ctrl_stamp, 0, sizeof(ctrl_stamp));
+            ctrl_gen = 4u;
+        }
+        return ctrl_gen;
+    }
+
+    __declspec(noinline) void RebuildLandComp(const uint8_t* const* states_pt, int32_t states_cnt) noexcept {
+        land_key_pt  = states_pt;
+        land_key_cnt = states_cnt;
+        land_key_s1  = (states_pt && states_cnt > 1) ? states_pt[1] : nullptr;
+        land_key_d1  = land_key_s1 ? *reinterpret_cast<const uint8_t* const*>(land_key_s1 + 0x30) : nullptr;
+        land_comp_valid = false;
+        if (!states_pt || states_cnt <= 1 || states_cnt > 65536) return;
+
+        land_comp.resize(static_cast<size_t>(states_cnt));
+        for (int32_t i = 0; i < states_cnt; ++i) {
+            land_comp[static_cast<size_t>(i)] = static_cast<uint32_t>(i);
+        }
+        auto uf_find = [&](uint32_t x) noexcept -> uint32_t {
+            while (land_comp[x] != x) {
+                land_comp[x] = land_comp[land_comp[x]];
+                x = land_comp[x];
+            }
+            return x;
+        };
+        for (int32_t u = 1; u < states_cnt; ++u) {
+            const uint8_t* const st = states_pt[u];
+            if (!st) continue;
+            if (*reinterpret_cast<const int32_t*>(st + 0x58) != u) {
+                return; // Non-canonical state ID mapping -> disable component filter safely
+            }
+            const uint8_t* const def = *reinterpret_cast<const uint8_t* const*>(st + 0x30);
+            if (!def) continue;
+            const int32_t deg = *reinterpret_cast<const int32_t*>(def + 0x11C);
+            if (deg <= 0) continue;
+            const int32_t* const nids = *reinterpret_cast<const int32_t* const*>(def + 0x110);
+            if (!nids) continue;
+            for (int32_t e = 0; e < deg; ++e) {
+                const int32_t nid = nids[e];
+                if (nid >= 1 && nid < states_cnt && states_pt[nid] != nullptr) {
+                    const uint32_t ru = uf_find(static_cast<uint32_t>(u));
+                    const uint32_t rv = uf_find(static_cast<uint32_t>(nid));
+                    if (ru != rv) land_comp[rv] = ru;
+                }
+            }
+        }
+        for (int32_t i = 0; i < states_cnt; ++i) {
+            land_comp[static_cast<size_t>(i)] = uf_find(static_cast<uint32_t>(i));
+        }
+        land_comp_valid = true;
+    }
 };
 
 thread_local StatePathTls t_state_path_tls;
@@ -3731,7 +4410,120 @@ uint8_t __fastcall DetourFindStatePath(
     const int32_t n_starts = *reinterpret_cast<const int32_t*>(starts_arr + 0x0C);
     if (n_starts == 0 || !target_state) return 0u;
 
+    const uint8_t* const gs         = *g_gamestate_slot;
+    const int32_t states_cnt        = *reinterpret_cast<const int32_t*>(gs + 0x2D4);
+    const uint8_t* const* states_pt = *reinterpret_cast<const uint8_t* const* const*>(gs + 0x2C8);
+
     StatePathTls& tls = t_state_path_tls;
+
+    // Wave E3-3a: Lazily build static undirected land components and O(1) reject unreachable starts
+    const uint8_t* const s1 = (states_pt && states_cnt > 1) ? states_pt[1] : nullptr;
+    const uint8_t* const d1 = s1 ? *reinterpret_cast<const uint8_t* const*>(s1 + 0x30) : nullptr;
+    if (g_e3_state_path_opt &&
+        (tls.land_key_pt != states_pt || tls.land_key_cnt != states_cnt ||
+         tls.land_key_s1 != s1 || tls.land_key_d1 != d1)) {
+        tls.RebuildLandComp(states_pt, states_cnt);
+    }
+
+    const int32_t tgt_sid = *reinterpret_cast<const int32_t*>(target_state + 0x58);
+    const bool use_comp = g_e3_state_path_opt && tls.land_comp_valid &&
+                          tgt_sid >= 0 && tgt_sid < states_cnt;
+    const uint32_t tgt_comp = use_comp ? tls.land_comp[static_cast<size_t>(tgt_sid)] : 0u;
+
+    const uint8_t* const* const st_begin = *reinterpret_cast<const uint8_t* const* const*>(starts_arr);
+    bool target_in_starts = false;
+    int32_t matching_starts = 0;
+    for (int32_t i = 0; i < n_starts; ++i) {
+        const uint8_t* const s = st_begin[i];
+        if (s == target_state) target_in_starts = true;
+        if (use_comp) {
+            const int32_t sid = *reinterpret_cast<const int32_t*>(s + 0x58);
+            if (sid < 0 || sid >= states_cnt || tls.land_comp[static_cast<size_t>(sid)] == tgt_comp) {
+                ++matching_starts;
+            }
+        }
+    }
+    if (use_comp && matching_starts == 0) {
+        IncE3SpCompRejects();
+        return 0u;
+    }
+
+    // Wave E3-3b: Hoisted + TLS-gen-memoized CanPassStateOwner when edge_pred == CanPassStateOwner
+    const bool use_inline_can_pass =
+        g_e3_state_path_opt && pred_ctx != nullptr &&
+        g_off_gs_tag_to_idx != 0u && g_off_gs_countries != 0u &&
+        ((g_rva_can_pass_state_own_addr != nullptr && edge_pred == g_rva_can_pass_state_own_addr) ||
+         edge_pred == reinterpret_cast<FnStateEdgePred>(&DetourCanPassStateOwner));
+
+    uint32_t cp_t1 = 0u, cp_t2 = 0u;
+    int32_t cp_idx_t1 = 0, cp_idx_t2 = 0;
+    const int32_t* cp_tag_to_idx = nullptr;
+    const uint8_t* const* cp_rels1 = nullptr;
+    const uint8_t* const* cp_rels2 = nullptr;
+    uint32_t cp_gen = 0u;
+    uint32_t local_memo_hits = 0u;
+
+    auto inline_can_pass = [&](const uint8_t* st) noexcept -> uint8_t {
+        const uint32_t sc = *reinterpret_cast<const uint32_t*>(st + 0xCC);
+        if (cp_t1 == sc || cp_t2 == sc) return 1u;
+        const int32_t idx_sc = (sc != 0u) ? cp_tag_to_idx[sc] : 0;
+        if (sc != 0u) {
+            if ((cp_t1 != 0u && cp_idx_t1 == idx_sc) || (cp_t2 != 0u && cp_idx_t2 == idx_sc)) {
+                return 1u;
+            }
+            if (static_cast<uint32_t>(idx_sc) < StatePathTls::kCtrlStampCap) {
+                const uint32_t ent = tls.ctrl_stamp[static_cast<uint32_t>(idx_sc)];
+                if ((ent & ~3u) == cp_gen) {
+                    ++local_memo_hits;
+                    return static_cast<uint8_t>(ent & 1u);
+                }
+            }
+        }
+        uint8_t pass = 1u;
+        const uint8_t* const r1 = cp_rels1[idx_sc];
+        const uint8_t* const r2 = cp_rels2[idx_sc];
+        if (!r1 || !r2) {
+            pass = 0u;
+        } else {
+            const uint8_t* const w1 = *reinterpret_cast<const uint8_t* const*>(r1 + 0x2E8);
+            if (w1 && w1[0x49] == 0u) {
+                pass = 0u;
+            } else {
+                const uint8_t* const w2 = *reinterpret_cast<const uint8_t* const*>(r2 + 0x2E8);
+                if ((w2 && w2[0x49] == 0u) || *reinterpret_cast<const uint64_t*>(r2 + 0x2F8) != 0ULL) {
+                    pass = 0u;
+                }
+            }
+        }
+        if (sc != 0u && static_cast<uint32_t>(idx_sc) < StatePathTls::kCtrlStampCap) {
+            tls.ctrl_stamp[static_cast<uint32_t>(idx_sc)] = cp_gen | static_cast<uint32_t>(pass);
+        }
+        return pass;
+    };
+
+    if (use_inline_can_pass) {
+        const auto* const ctx_b = reinterpret_cast<const uint8_t*>(pred_ctx);
+        cp_t1 = *reinterpret_cast<const uint32_t*>(ctx_b + 0x30);
+        cp_t2 = *reinterpret_cast<const uint32_t*>(ctx_b + 0x34);
+        cp_tag_to_idx = *reinterpret_cast<const int32_t* const*>(gs + g_off_gs_tag_to_idx);
+        const uint8_t* const* const countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_off_gs_countries);
+        cp_idx_t1 = (cp_t1 != 0u) ? cp_tag_to_idx[cp_t1] : 0;
+        cp_idx_t2 = (cp_t2 != 0u) ? cp_tag_to_idx[cp_t2] : 0;
+        const uint8_t* const c1 = countries[cp_idx_t1];
+        const uint8_t* const c2 = countries[cp_idx_t2];
+        cp_rels1 = *reinterpret_cast<const uint8_t* const* const*>((*reinterpret_cast<const uint8_t* const*>(c1 + 0xF88)) + 8);
+        cp_rels2 = *reinterpret_cast<const uint8_t* const* const*>((*reinterpret_cast<const uint8_t* const*>(c2 + 0xF88)) + 8);
+        cp_gen   = tls.NextCtrlGen();
+
+        // Disassembly-verified (0x00CFF599..0x00CFF5A8): vanilla ALWAYS tests edge_pred(cur, next, ctx)
+        // before entering any non-start state, including target_state. If target_state is not in starts_arr
+        // and cannot be entered, no path can exist!
+        if (!target_in_starts && !inline_can_pass(target_state)) {
+            IncE3SpTgtRejects();
+            return 0u;
+        }
+    }
+
     if (max_state_id > tls.node_cap) {
         if (!tls.GrowNodes(max_state_id)) {
             return g_orig_find_state_path(nullptr, starts_arr, target_state, out_path, max_state_id, max_depth, pred_ctx, edge_pred);
@@ -3748,9 +4540,6 @@ uint8_t __fastcall DetourFindStatePath(
     uint32_t* const node_gen     = tls.node_gen;
     uint32_t* const vis_gen      = tls.vis_gen;
 
-    const uint8_t* const gs         = *g_gamestate_slot;
-    const int32_t states_cnt        = *reinterpret_cast<const int32_t*>(gs + 0x2D4);
-    const uint8_t* const* states_pt = *reinterpret_cast<const uint8_t* const* const*>(gs + 0x2C8);
     const int32_t map_w             = *reinterpret_cast<const int32_t*>((*g_dijk_sea_dist_ptr) + 0x40);
     const int32_t half_w            = map_w / 2;
     const int32_t neg_half_w        = -half_w;
@@ -3761,10 +4550,13 @@ uint8_t __fastcall DetourFindStatePath(
     const int32_t depth_lim      = (max_depth > 0) ? max_depth : 0x7FFFFFFF;
 
     int32_t heap_sz = 0;
-    const uint8_t* const* const st_begin = *reinterpret_cast<const uint8_t* const* const*>(starts_arr);
     for (int32_t i = 0; i < n_starts; ++i) {
         const uint8_t* const s = st_begin[i];
         const int32_t sid = *reinterpret_cast<const int32_t*>(s + 0x58);
+        if (use_comp && sid >= 0 && sid < states_cnt &&
+            tls.land_comp[static_cast<size_t>(sid)] != tgt_comp) {
+            continue;
+        }
         vis_gen[sid]  = cur_gen;
         node_gen[sid] = cur_gen;
         nodes[sid].f      = 0;
@@ -3824,6 +4616,7 @@ uint8_t __fastcall DetourFindStatePath(
         const uint8_t* const cur_state  = cur_node->state;
         if (!cur_state) continue;
         if (cur_state == target_state) {
+            if (local_memo_hits) g_e3_sp_memo_hits.fetch_add(local_memo_hits, std::memory_order_relaxed);
             if (out_path) g_state_path_recon(cur_node, out_path, 1);
             return 1u;
         }
@@ -3842,7 +4635,11 @@ uint8_t __fastcall DetourFindStatePath(
             if (!next_st) continue;
             const int32_t vid = *reinterpret_cast<const int32_t*>(next_st + 0x58);
             if (vis_gen[vid] == cur_gen) continue;
-            if (!edge_pred(cur_state, next_st, pred_ctx)) continue;
+            if (use_inline_can_pass) {
+                if (!inline_can_pass(next_st)) continue;
+            } else {
+                if (!edge_pred(cur_state, next_st, pred_ctx)) continue;
+            }
 
             StatePathNode40* const vn = &nodes[vid];
             const bool is_new = (node_gen[vid] != cur_gen) || (vn->state == nullptr);
@@ -3885,6 +4682,7 @@ uint8_t __fastcall DetourFindStatePath(
             }
         }
     }
+    if (local_memo_hits) g_e3_sp_memo_hits.fetch_add(local_memo_hits, std::memory_order_relaxed);
     return 0u;
 }
 
@@ -4235,6 +5033,149 @@ FnTradeItemCtor  g_trade_item_ctor       = nullptr;
 FnTradeEntryDtor g_trade_entry_dtor      = nullptr;
 FnTradeArrErase  g_trade_arr_erase       = nullptr;
 
+// Wave E3-6: TLS gen-stamped state_id set (zero 8KB stack memset, no O(S^2) cliff at >640 states!)
+struct StateTradeSyncTls {
+    uint32_t*       seen_gen = nullptr;
+    const uint8_t** seen_ptr = nullptr;
+    int32_t         cap      = 0;
+    uint32_t        gen      = 0;
+
+    ~StateTradeSyncTls() {
+        std::free(seen_gen);
+        std::free(seen_ptr);
+    }
+
+    __declspec(noinline) bool EnsureCap(int32_t need) noexcept {
+        if (need <= cap) return true;
+        if (need > 65536) return false;
+        int32_t nc = (cap > 0) ? cap : 2048;
+        while (nc < need) nc <<= 1;
+        if (nc > 65536) nc = 65536;
+        auto* ng = static_cast<uint32_t*>(std::calloc(static_cast<size_t>(nc), sizeof(uint32_t)));
+        auto* np = static_cast<const uint8_t**>(std::malloc(static_cast<size_t>(nc) * sizeof(const uint8_t*)));
+        if (!ng || !np) {
+            std::free(ng);
+            std::free(np);
+            return false;
+        }
+        if (cap > 0) {
+            std::memcpy(ng, seen_gen, static_cast<size_t>(cap) * sizeof(uint32_t));
+            std::memcpy(np, seen_ptr, static_cast<size_t>(cap) * sizeof(const uint8_t*));
+        }
+        std::free(seen_gen);
+        std::free(seen_ptr);
+        seen_gen = ng;
+        seen_ptr = np;
+        cap      = nc;
+        return true;
+    }
+
+    __forceinline uint32_t NextGen() noexcept {
+        if (++gen == 0u) {
+            if (cap > 0) std::memset(seen_gen, 0, static_cast<size_t>(cap) * sizeof(uint32_t));
+            gen = 1u;
+        }
+        return gen;
+    }
+};
+
+thread_local StateTradeSyncTls t_state_trade_tls;
+
+static __forceinline bool IsStateTradeEligible(const uint8_t* st) noexcept {
+    const uint8_t* const st_def = *reinterpret_cast<const uint8_t* const*>(st + 0x30);
+    if (*reinterpret_cast<const int32_t*>(st_def + 0x104) > 0 || st[0x1B4] != 0u) {
+        return true;
+    }
+    const int32_t rcnt = *reinterpret_cast<const int32_t*>(st + 0x1CC);
+    if (rcnt > 0) {
+        const uint8_t* const rptr = *reinterpret_cast<const uint8_t* const*>(st + 0x1C0);
+        for (int32_t r = 0; r < rcnt; ++r) {
+            if (*reinterpret_cast<const int64_t*>(rptr + static_cast<ptrdiff_t>(r) * 16) > 0) {
+                return true;
+            }
+        }
+    }
+    return (DetourHasActiveResItem(st) != 0u);
+}
+
+static __forceinline void AppendStateTradeItem710(uint8_t* self, const uint8_t* st) noexcept {
+    void* const mem = g_hoi4_op_new(0x3F8u);
+    uint8_t* const new_item = mem
+        ? g_trade_item_ctor(mem, reinterpret_cast<const uint32_t*>(self + 0x20), st)
+        : nullptr;
+
+    int32_t sz71c  = *reinterpret_cast<int32_t*>(self + 0x71C);
+    int32_t cap718 = *reinterpret_cast<int32_t*>(self + 0x718);
+    if (sz71c == cap718) {
+        int32_t ncap = static_cast<int32_t>(static_cast<float>(cap718) * 1.5f);
+        if (sz71c + 1 > ncap) ncap = sz71c + 1;
+        void* const alloc = *reinterpret_cast<void**>(self + 0x720);
+        using FnAlloc = void*(__fastcall*)(void*, size_t, size_t);
+        using FnFree  = void(__fastcall*)(void*, void*);
+        void** const vtbl = *reinterpret_cast<void***>(alloc);
+        auto** const nbuf = static_cast<uint8_t**>(reinterpret_cast<FnAlloc>(vtbl[1])(alloc, static_cast<size_t>(ncap) * 8u, 8u));
+        auto** const obuf = *reinterpret_cast<uint8_t***>(self + 0x710);
+        nbuf[sz71c] = new_item;
+        if (sz71c > 0) std::memcpy(nbuf, obuf, static_cast<size_t>(sz71c) * 8u);
+        *reinterpret_cast<int32_t*>(self + 0x71C) = 0;
+        reinterpret_cast<FnFree>(vtbl[2])(alloc, obuf);
+        *reinterpret_cast<uint8_t***>(self + 0x710) = nbuf;
+        *reinterpret_cast<int32_t*>(self + 0x718)   = ncap;
+        *reinterpret_cast<int32_t*>(self + 0x71C)   = sz71c + 1;
+    } else {
+        (*reinterpret_cast<uint8_t***>(self + 0x710))[sz71c] = new_item;
+        *reinterpret_cast<int32_t*>(self + 0x71C) = sz71c + 1;
+    }
+}
+
+__declspec(noinline) void StateTradeSyncAddFallback(
+    uint8_t* self, const uint8_t* const* c_states, int32_t n_states) noexcept {
+    const int32_t cur_71c = *reinterpret_cast<const int32_t*>(self + 0x71C);
+    const bool use_hash   = (cur_71c >= 12 && cur_71c + n_states <= 640);
+    const uint8_t* ht[1024];
+    constexpr uint32_t kHtMask = 1023u;
+    if (use_hash) {
+        std::memset(ht, 0, sizeof(ht));
+        const uint8_t* const* const arr710 = *reinterpret_cast<const uint8_t* const* const*>(self + 0x710);
+        for (int32_t k = 0; k < cur_71c; ++k) {
+            const uint8_t* const key = *reinterpret_cast<const uint8_t* const*>(arr710[k] + 0x80);
+            uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(key) * 0x9E3779B97F4A7C15ULL) >> 54) & kHtMask;
+            while (ht[slot] && ht[slot] != key) slot = (slot + 1u) & kHtMask;
+            ht[slot] = key;
+        }
+    }
+
+    for (int32_t si = 0; si < n_states; ++si) {
+        const uint8_t* const st = c_states[si];
+        bool exists = false;
+        if (use_hash) {
+            uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(st) * 0x9E3779B97F4A7C15ULL) >> 54) & kHtMask;
+            while (ht[slot]) {
+                if (ht[slot] == st) { exists = true; break; }
+                slot = (slot + 1u) & kHtMask;
+            }
+        } else {
+            const uint8_t* const* const arr710 = *reinterpret_cast<const uint8_t* const* const*>(self + 0x710);
+            const int32_t c71c = *reinterpret_cast<const int32_t*>(self + 0x71C);
+            for (int32_t k = 0; k < c71c; ++k) {
+                if (*reinterpret_cast<const uint8_t* const*>(arr710[k] + 0x80) == st) {
+                    exists = true;
+                    break;
+                }
+            }
+        }
+        if (exists) continue;
+        if (!IsStateTradeEligible(st)) continue;
+
+        AppendStateTradeItem710(self, st);
+        if (use_hash) {
+            uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(st) * 0x9E3779B97F4A7C15ULL) >> 54) & kHtMask;
+            while (ht[slot] && ht[slot] != st) slot = (slot + 1u) & kHtMask;
+            ht[slot] = st;
+        }
+    }
+}
+
 void __fastcall DetourStateTradeSync(uint8_t* self) noexcept {
     const uint32_t self_tag = *reinterpret_cast<const uint32_t*>(self + 0x20);
     const int32_t  self_idx = InlineTagIdxSafe(self_tag);
@@ -4278,93 +5219,63 @@ void __fastcall DetourStateTradeSync(uint8_t* self) noexcept {
     const uint8_t* const* const c_states = *reinterpret_cast<const uint8_t* const* const*>(country + 0x460);
     const int32_t n_states               = *reinterpret_cast<const int32_t*>(country + 0x46C);
     if (n_states > 0) {
-        const int32_t cur_71c = *reinterpret_cast<const int32_t*>(self + 0x71C);
-        const bool use_hash   = (cur_71c >= 12 && cur_71c + n_states <= 640);
-        const uint8_t* ht[1024];
-        constexpr uint32_t kHtMask = 1023u;
-        if (use_hash) {
-            std::memset(ht, 0, sizeof(ht));
+        if (!g_e3_state_trade_opt) {
+            StateTradeSyncAddFallback(self, c_states, n_states);
+        } else {
+            StateTradeSyncTls& tls = t_state_trade_tls;
+            const uint32_t cur_gen = tls.NextGen();
+            const int32_t cur_71c  = *reinterpret_cast<const int32_t*>(self + 0x71C);
             const uint8_t* const* const arr710 = *reinterpret_cast<const uint8_t* const* const*>(self + 0x710);
+            bool use_sid_set = true;
             for (int32_t k = 0; k < cur_71c; ++k) {
                 const uint8_t* const key = *reinterpret_cast<const uint8_t* const*>(arr710[k] + 0x80);
-                uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(key) * 0x9E3779B97F4A7C15ULL) >> 54) & kHtMask;
-                while (ht[slot] && ht[slot] != key) slot = (slot + 1u) & kHtMask;
-                ht[slot] = key;
+                const int32_t sid = *reinterpret_cast<const int32_t*>(key + 0x58);
+                if (sid < 0 || sid >= 65536 || (sid >= tls.cap && !tls.EnsureCap(sid + 1))) {
+                    use_sid_set = false;
+                    break;
+                }
+                if (tls.seen_gen[sid] == cur_gen && tls.seen_ptr[sid] != key) {
+                    use_sid_set = false;
+                    break;
+                }
+                tls.seen_gen[sid] = cur_gen;
+                tls.seen_ptr[sid] = key;
             }
-        }
+            if (!use_sid_set) {
+                StateTradeSyncAddFallback(self, c_states, n_states);
+            } else {
+                uint32_t fast_skips = 0u;
+                for (int32_t si = 0; si < n_states; ++si) {
+                    const uint8_t* const st = c_states[si];
+                    const int32_t sid = *reinterpret_cast<const int32_t*>(st + 0x58);
+                    // Check exists BEFORE computing eligible (HasActiveResourceItem has zero side effects)
+                    if (sid >= 0 && sid < tls.cap &&
+                        tls.seen_gen[sid] == cur_gen && tls.seen_ptr[sid] == st) {
+                        ++fast_skips;
+                        continue;
+                    }
+                    if (!IsStateTradeEligible(st)) continue;
 
-        for (int32_t si = 0; si < n_states; ++si) {
-            const uint8_t* const st = c_states[si];
-            const uint8_t* const st_def = *reinterpret_cast<const uint8_t* const*>(st + 0x30);
-            bool eligible = (*reinterpret_cast<const int32_t*>(st_def + 0x104) > 0) || (st[0x1B4] != 0u);
-            if (!eligible) {
-                const int32_t rcnt = *reinterpret_cast<const int32_t*>(st + 0x1CC);
-                if (rcnt > 0) {
-                    const uint8_t* const rptr = *reinterpret_cast<const uint8_t* const*>(st + 0x1C0);
-                    for (int32_t r = 0; r < rcnt; ++r) {
-                        if (*reinterpret_cast<const int64_t*>(rptr + static_cast<ptrdiff_t>(r) * 16) > 0) {
-                            eligible = true;
-                            break;
+                    // Extra defensive check if sid was outside [0, tls.cap) or collided on a different pointer
+                    if (sid < 0 || sid >= 65536 || (sid >= tls.cap && !tls.EnsureCap(sid + 1)) ||
+                        (tls.seen_gen[sid] == cur_gen && tls.seen_ptr[sid] != st)) {
+                        const uint8_t* const* const a710 = *reinterpret_cast<const uint8_t* const* const*>(self + 0x710);
+                        const int32_t c71c = *reinterpret_cast<const int32_t*>(self + 0x71C);
+                        bool dup = false;
+                        for (int32_t k = 0; k < c71c; ++k) {
+                            if (*reinterpret_cast<const uint8_t* const*>(a710[k] + 0x80) == st) { dup = true; break; }
                         }
+                        if (dup) continue;
+                        AppendStateTradeItem710(self, st);
+                    } else {
+                        AppendStateTradeItem710(self, st);
+                        tls.seen_gen[sid] = cur_gen;
+                        tls.seen_ptr[sid] = st;
                     }
                 }
-            }
-            if (!eligible) {
-                eligible = (DetourHasActiveResItem(st) != 0u);
-            }
-            if (!eligible) continue;
-
-            bool exists = false;
-            if (use_hash) {
-                uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(st) * 0x9E3779B97F4A7C15ULL) >> 54) & kHtMask;
-                while (ht[slot]) {
-                    if (ht[slot] == st) { exists = true; break; }
-                    slot = (slot + 1u) & kHtMask;
+                if (fast_skips) {
+                    g_e3_sts_fast_hits.fetch_add(fast_skips, std::memory_order_relaxed);
                 }
-            } else {
-                const uint8_t* const* const arr710 = *reinterpret_cast<const uint8_t* const* const*>(self + 0x710);
-                const int32_t c71c = *reinterpret_cast<const int32_t*>(self + 0x71C);
-                for (int32_t k = 0; k < c71c; ++k) {
-                    if (*reinterpret_cast<const uint8_t* const*>(arr710[k] + 0x80) == st) {
-                        exists = true;
-                        break;
-                    }
-                }
-            }
-            if (exists) continue;
-
-            void* const mem = g_hoi4_op_new(0x3F8u);
-            uint8_t* const new_item = mem
-                ? g_trade_item_ctor(mem, reinterpret_cast<const uint32_t*>(self + 0x20), st)
-                : nullptr;
-
-            int32_t sz71c  = *reinterpret_cast<int32_t*>(self + 0x71C);
-            int32_t cap718 = *reinterpret_cast<int32_t*>(self + 0x718);
-            if (sz71c == cap718) {
-                int32_t ncap = static_cast<int32_t>(static_cast<float>(cap718) * 1.5f);
-                if (sz71c + 1 > ncap) ncap = sz71c + 1;
-                void* const alloc = *reinterpret_cast<void**>(self + 0x720);
-                using FnAlloc = void*(__fastcall*)(void*, size_t, size_t);
-                using FnFree  = void(__fastcall*)(void*, void*);
-                void** const vtbl = *reinterpret_cast<void***>(alloc);
-                auto** const nbuf = static_cast<uint8_t**>(reinterpret_cast<FnAlloc>(vtbl[1])(alloc, static_cast<size_t>(ncap) * 8u, 8u));
-                auto** const obuf = *reinterpret_cast<uint8_t***>(self + 0x710);
-                nbuf[sz71c] = new_item;
-                if (sz71c > 0) std::memcpy(nbuf, obuf, static_cast<size_t>(sz71c) * 8u);
-                *reinterpret_cast<int32_t*>(self + 0x71C) = 0;
-                reinterpret_cast<FnFree>(vtbl[2])(alloc, obuf);
-                *reinterpret_cast<uint8_t***>(self + 0x710) = nbuf;
-                *reinterpret_cast<int32_t*>(self + 0x718)   = ncap;
-                *reinterpret_cast<int32_t*>(self + 0x71C)   = sz71c + 1;
-            } else {
-                (*reinterpret_cast<uint8_t***>(self + 0x710))[sz71c] = new_item;
-                *reinterpret_cast<int32_t*>(self + 0x71C) = sz71c + 1;
-            }
-
-            if (use_hash) {
-                uint32_t slot = static_cast<uint32_t>((reinterpret_cast<uintptr_t>(st) * 0x9E3779B97F4A7C15ULL) >> 54) & kHtMask;
-                while (ht[slot] && ht[slot] != st) slot = (slot + 1u) & kHtMask;
-                ht[slot] = st;
             }
         }
     }
@@ -4919,13 +5830,14 @@ inline uint64_t FingerprintBoolChildren(const uint8_t* const* arr, int32_t count
 }
 
 struct FormulaJitSlot {
-    std::atomic<uintptr_t> jit_fn{0}; // 0 = empty, 1 = non-compilable sentinel, else JitFormulaFn
-    uintptr_t              formula_ptr = 0;
-    int64_t                base_val    = 0;
-    uintptr_t              nodes_ptr   = 0;
-    uint64_t               nodes_fp    = 0;
-    int32_t                node_count  = 0;
-    uint32_t               pad_        = 0;
+    std::atomic<uintptr_t>           jit_fn{0}; // 0 = empty, 1 = non-compilable sentinel, else JitFormulaFn
+    uintptr_t                        formula_ptr = 0;
+    int64_t                          base_val    = 0;
+    uintptr_t                        nodes_ptr   = 0;
+    uint64_t                         nodes_fp    = 0;
+    int32_t                          node_count  = 0;
+    uint32_t                         pad_        = 0;
+    ckit::dbsp::ClosedSourceIvmGuard nodes_guard{};
 };
 
 alignas(64) FormulaJitSlot        g_formula_jit_cache[kFormulaJitSlots]{};
@@ -4939,102 +5851,108 @@ inline size_t HashFormulaPtr(uintptr_t p) noexcept {
 
 __declspec(noinline)
 int64_t* __fastcall SvFormulaJitCold(const void* formula, int64_t* out_val, void* scope_ctx, size_t slot_idx) {
-    const uint16_t hits = g_formula_hot_cnt[slot_idx].fetch_add(1u, std::memory_order_relaxed) + 1u;
-    if (hits == kFormulaJitHotThresh) {
-        AcquireSRWLockExclusive(&g_formula_jit_lock);
-        FormulaJitSlot& sl = g_formula_jit_cache[slot_idx];
-        if (sl.jit_fn.load(std::memory_order_relaxed) == 0u) {
+    if (g_formula_hot_cnt[slot_idx].load(std::memory_order_relaxed) < kFormulaJitHotThresh) {
+        const uint16_t hits = g_formula_hot_cnt[slot_idx].fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (hits == kFormulaJitHotThresh) {
+            AcquireSRWLockExclusive(&g_formula_jit_lock);
+            FormulaJitSlot& sl = g_formula_jit_cache[slot_idx];
+            if (sl.jit_fn.load(std::memory_order_relaxed) == 0u) {
+                const auto* f = reinterpret_cast<const uint8_t*>(formula);
+                const int64_t   base_val = *reinterpret_cast<const int64_t*>(f + 0x18);
+                const uintptr_t nodes_p  = *reinterpret_cast<const uintptr_t*>(f + 0x20);
+                const int32_t   ncount   = *reinterpret_cast<const int32_t*>(f + 0x2C);
+
+                bool ok = (ncount >= 0 && ncount <= 64);
+                ckit::jit::FormulaNodeDesc nodes_desc[64]{};
+                if (ok && ncount > 0) {
+                    if (nodes_p < 0x10000ULL) {
+                        ok = false;
+                    } else {
+                        const auto* const* node_arr = reinterpret_cast<const uint8_t* const*>(nodes_p);
+                        for (int32_t i = 0; i < ncount; ++i) {
+                            const uint8_t* node = node_arr[i];
+                            if (reinterpret_cast<uintptr_t>(node) < 0x10000ULL) { ok = false; break; }
+                            const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(node);
+                            if (vtbl < 0x10000ULL) { ok = false; break; }
+                            const uintptr_t trig = *reinterpret_cast<const uintptr_t*>(vtbl + 0x18);
+                            if (trig < 0x10000ULL) { ok = false; break; }
+                            if (g_jit_host_hi > g_jit_host_lo &&
+                                (trig < g_jit_host_lo || trig >= g_jit_host_hi)) {
+                                ok = false;
+                                break;
+                            }
+                            auto& nd = nodes_desc[i];
+                            nd.node_ptr   = reinterpret_cast<uintptr_t>(node);
+                            nd.trigger_fn = trig;
+
+                            const uint8_t* mul_sv = node + 0x58;
+                            if (mul_sv[9] != 0u) {
+                                nd.mul_is_const = true;
+                                nd.mul_const    = *reinterpret_cast<const int64_t*>(mul_sv + 0x40);
+                            } else {
+                                nd.mul_is_const = false;
+                                nd.mul_sv_ptr   = reinterpret_cast<uintptr_t>(mul_sv);
+                            }
+
+                            const uint8_t* add_sv = node + 0x128;
+                            if (add_sv[9] != 0u) {
+                                nd.add_is_const = true;
+                                nd.add_const    = *reinterpret_cast<const int64_t*>(add_sv + 0x40);
+                            } else {
+                                nd.add_is_const = false;
+                                nd.add_sv_ptr   = reinterpret_cast<uintptr_t>(add_sv);
+                            }
+                        }
+                    }
+                }
+
+                uintptr_t compiled_fn = 1u; // non-compilable sentinel
+                if (ok) {
+                    const uint64_t nfp = (ncount > 0)
+                        ? FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)
+                        : 1ULL;
+                    ckit::jit::FormulaDesc fdesc{};
+                    fdesc.base_val         = base_val;
+                    fdesc.scope_guard_ctor = g_jit_guard_ctor;
+                    fdesc.scope_guard_dtor = g_jit_guard_dtor;
+                    fdesc.eval_sv_fn       = g_jit_eval_sv_fn;
+                    fdesc.nodes            = (ncount > 0) ? nodes_desc : nullptr;
+                    fdesc.node_count       = static_cast<uint32_t>(ncount);
+                    if (nfp != 0ULL) {
+                        if (auto fn = ckit::jit::CompileFormulaToX64(fdesc)) {
+                            compiled_fn = reinterpret_cast<uintptr_t>(fn);
+                            sl.formula_ptr = reinterpret_cast<uintptr_t>(formula);
+                            sl.base_val    = base_val;
+                            sl.nodes_ptr   = nodes_p;
+                            sl.nodes_fp    = nfp;
+                            sl.node_count  = ncount;
+                            sl.nodes_guard.Capture(reinterpret_cast<const void*>(nodes_p),
+                                                   static_cast<uint32_t>(ncount),
+                                                   sizeof(void*),
+                                                   static_cast<uint32_t>(ncount));
+                            g_formula_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                sl.jit_fn.store(compiled_fn, std::memory_order_release);
+            }
+            ReleaseSRWLockExclusive(&g_formula_jit_lock);
+
             const auto* f = reinterpret_cast<const uint8_t*>(formula);
-            const int64_t   base_val = *reinterpret_cast<const int64_t*>(f + 0x18);
-            const uintptr_t nodes_p  = *reinterpret_cast<const uintptr_t*>(f + 0x20);
-            const int32_t   ncount   = *reinterpret_cast<const int32_t*>(f + 0x2C);
-
-            bool ok = (ncount >= 0 && ncount <= 64);
-            ckit::jit::FormulaNodeDesc nodes_desc[64]{};
-            if (ok && ncount > 0) {
-                if (nodes_p < 0x10000ULL) {
-                    ok = false;
-                } else {
-                    const auto* const* node_arr = reinterpret_cast<const uint8_t* const*>(nodes_p);
-                    for (int32_t i = 0; i < ncount; ++i) {
-                        const uint8_t* node = node_arr[i];
-                        if (reinterpret_cast<uintptr_t>(node) < 0x10000ULL) { ok = false; break; }
-                        const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(node);
-                        if (vtbl < 0x10000ULL) { ok = false; break; }
-                        const uintptr_t trig = *reinterpret_cast<const uintptr_t*>(vtbl + 0x18);
-                        if (trig < 0x10000ULL) { ok = false; break; }
-                        if (g_jit_host_hi > g_jit_host_lo &&
-                            (trig < g_jit_host_lo || trig >= g_jit_host_hi)) {
-                            ok = false;
-                            break;
-                        }
-                        auto& nd = nodes_desc[i];
-                        nd.node_ptr   = reinterpret_cast<uintptr_t>(node);
-                        nd.trigger_fn = trig;
-
-                        const uint8_t* mul_sv = node + 0x58;
-                        if (mul_sv[9] != 0u) {
-                            nd.mul_is_const = true;
-                            nd.mul_const    = *reinterpret_cast<const int64_t*>(mul_sv + 0x40);
-                        } else {
-                            nd.mul_is_const = false;
-                            nd.mul_sv_ptr   = reinterpret_cast<uintptr_t>(mul_sv);
-                        }
-
-                        const uint8_t* add_sv = node + 0x128;
-                        if (add_sv[9] != 0u) {
-                            nd.add_is_const = true;
-                            nd.add_const    = *reinterpret_cast<const int64_t*>(add_sv + 0x40);
-                        } else {
-                            nd.add_is_const = false;
-                            nd.add_sv_ptr   = reinterpret_cast<uintptr_t>(add_sv);
-                        }
-                    }
-                }
+            const uintptr_t fp = reinterpret_cast<uintptr_t>(formula);
+            const int32_t ncount = *reinterpret_cast<const int32_t*>(f + 0x2C);
+            const uintptr_t nodes_p = *reinterpret_cast<const uintptr_t*>(f + 0x20);
+            const FormulaJitSlot& sl_now = g_formula_jit_cache[slot_idx];
+            const uintptr_t fn_now = sl_now.jit_fn.load(std::memory_order_acquire);
+            if (fn_now > 1u &&
+                sl_now.formula_ptr == fp &&
+                sl_now.node_count == ncount &&
+                sl_now.base_val == *reinterpret_cast<const int64_t*>(f + 0x18) &&
+                sl_now.nodes_ptr == nodes_p &&
+                (ncount == 0 || (nodes_p >= 0x10000ULL &&
+                 sl_now.nodes_fp == FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)))) {
+                return reinterpret_cast<ckit::jit::JitFormulaFn>(fn_now)(formula, out_val, scope_ctx);
             }
-
-            uintptr_t compiled_fn = 1u; // non-compilable sentinel
-            if (ok) {
-                const uint64_t nfp = (ncount > 0)
-                    ? FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)
-                    : 1ULL;
-                ckit::jit::FormulaDesc fdesc{};
-                fdesc.base_val         = base_val;
-                fdesc.scope_guard_ctor = g_jit_guard_ctor;
-                fdesc.scope_guard_dtor = g_jit_guard_dtor;
-                fdesc.eval_sv_fn       = g_jit_eval_sv_fn;
-                fdesc.nodes            = (ncount > 0) ? nodes_desc : nullptr;
-                fdesc.node_count       = static_cast<uint32_t>(ncount);
-                if (nfp != 0ULL) {
-                    if (auto fn = ckit::jit::CompileFormulaToX64(fdesc)) {
-                        compiled_fn = reinterpret_cast<uintptr_t>(fn);
-                        sl.formula_ptr = reinterpret_cast<uintptr_t>(formula);
-                        sl.base_val    = base_val;
-                        sl.nodes_ptr   = nodes_p;
-                        sl.nodes_fp    = nfp;
-                        sl.node_count  = ncount;
-                        g_formula_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
-                    }
-                }
-            }
-            sl.jit_fn.store(compiled_fn, std::memory_order_release);
-        }
-        ReleaseSRWLockExclusive(&g_formula_jit_lock);
-
-        const auto* f = reinterpret_cast<const uint8_t*>(formula);
-        const uintptr_t fp = reinterpret_cast<uintptr_t>(formula);
-        const int32_t ncount = *reinterpret_cast<const int32_t*>(f + 0x2C);
-        const uintptr_t nodes_p = *reinterpret_cast<const uintptr_t*>(f + 0x20);
-        const FormulaJitSlot& sl_now = g_formula_jit_cache[slot_idx];
-        const uintptr_t fn_now = sl_now.jit_fn.load(std::memory_order_acquire);
-        if (fn_now > 1u &&
-            sl_now.formula_ptr == fp &&
-            sl_now.node_count == ncount &&
-            sl_now.base_val == *reinterpret_cast<const int64_t*>(f + 0x18) &&
-            sl_now.nodes_ptr == nodes_p &&
-            (ncount == 0 || (nodes_p >= 0x10000ULL &&
-             sl_now.nodes_fp == FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)))) {
-            return reinterpret_cast<ckit::jit::JitFormulaFn>(fn_now)(formula, out_val, scope_ctx);
         }
     }
     return g_orig_sv_formula_eval(reinterpret_cast<const uint8_t*>(formula), out_val, scope_ctx);
@@ -5061,7 +5979,10 @@ int64_t* __fastcall DetourSvFormulaEval(const void* formula, int64_t* out_val, v
         sl.base_val == *reinterpret_cast<const int64_t*>(f + 0x18) &&
         sl.nodes_ptr == nodes_p &&
         nodes_p >= 0x10000ULL &&
-        sl.nodes_fp == FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)) {
+        sl.nodes_guard.Matches(reinterpret_cast<const void*>(nodes_p),
+                               static_cast<uint32_t>(ncount),
+                               sizeof(void*),
+                               static_cast<uint32_t>(ncount))) {
         return reinterpret_cast<ckit::jit::JitFormulaFn>(fn)(formula, out_val, scope_ctx);
     }
     if (fn == 0u) {
@@ -5128,62 +6049,64 @@ uint8_t __fastcall BoolTrigJitCold(const void* self, void* scope_ctx, size_t slo
     const auto* s = reinterpret_cast<const uint8_t*>(self);
     const int32_t count = *reinterpret_cast<const int32_t*>(s + 0x14);
     const auto* const* arr = *reinterpret_cast<const uint8_t* const* const*>(s + 0x08);
-    const uint16_t h = g_bool_trig_hits[slot_idx].fetch_add(1u, std::memory_order_relaxed) + 1u;
-    if (h == kBoolTrigHotThresh) {
-        AcquireSRWLockExclusive(&g_bool_trig_lock);
-        BoolTrigJitSlot& sl = g_bool_trig_cache[slot_idx];
-        if (sl.jit_fn.load(std::memory_order_relaxed) == 0u) {
-            bool ok = (count >= 0 && count <= 64 && (count == 0 || reinterpret_cast<uintptr_t>(arr) >= 0x10000ULL));
-            ckit::jit::BoolTriggerChildDesc descs[64]{};
-            if (ok) {
-                for (int32_t i = 0; i < count; ++i) {
-                    const uint8_t* ch = arr[i];
-                    if (reinterpret_cast<uintptr_t>(ch) < 0x10000ULL) { ok = false; break; }
-                    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(ch);
-                    if (vt < 0x10000ULL) { ok = false; break; }
-                    const uintptr_t fn_eval = *reinterpret_cast<const uintptr_t*>(vt + 0x18);
-                    const uintptr_t fn_opt  = *reinterpret_cast<const uintptr_t*>(vt + 0x10);
-                    if (fn_eval < 0x10000ULL || fn_opt < 0x10000ULL) { ok = false; break; }
-                    if (g_jit_host_hi > g_jit_host_lo &&
-                        (fn_eval < g_jit_host_lo || fn_eval >= g_jit_host_hi ||
-                         fn_opt < g_jit_host_lo || fn_opt >= g_jit_host_hi)) {
-                        ok = false;
-                        break;
-                    }
-                    descs[i].child_ptr = reinterpret_cast<uintptr_t>(ch);
-                    descs[i].eval_fn   = fn_eval;
-                    descs[i].opt_fn    = fn_opt;
-                }
-            }
-            uintptr_t compiled = 1u;
-            if (ok) {
-                const uint64_t cfp = (count > 0) ? FingerprintBoolChildren(arr, count) : 1ULL;
-                if (cfp != 0ULL) {
-                    if (auto fn = ckit::jit::CompileBoolTriggerToX64(descs, static_cast<uint32_t>(count), Mode)) {
-                        compiled    = reinterpret_cast<uintptr_t>(fn);
-                        sl.self_ptr = reinterpret_cast<uintptr_t>(self);
-                        sl.arr_ptr  = reinterpret_cast<uintptr_t>(arr);
-                        sl.child_fp = cfp;
-                        sl.count    = count;
-                        sl.mode     = static_cast<uint8_t>(Mode);
-                        g_bool_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
+    if (g_bool_trig_hits[slot_idx].load(std::memory_order_relaxed) < kBoolTrigHotThresh) {
+        const uint16_t h = g_bool_trig_hits[slot_idx].fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (h == kBoolTrigHotThresh) {
+            AcquireSRWLockExclusive(&g_bool_trig_lock);
+            BoolTrigJitSlot& sl = g_bool_trig_cache[slot_idx];
+            if (sl.jit_fn.load(std::memory_order_relaxed) == 0u) {
+                bool ok = (count >= 0 && count <= 64 && (count == 0 || reinterpret_cast<uintptr_t>(arr) >= 0x10000ULL));
+                ckit::jit::BoolTriggerChildDesc descs[64]{};
+                if (ok) {
+                    for (int32_t i = 0; i < count; ++i) {
+                        const uint8_t* ch = arr[i];
+                        if (reinterpret_cast<uintptr_t>(ch) < 0x10000ULL) { ok = false; break; }
+                        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(ch);
+                        if (vt < 0x10000ULL) { ok = false; break; }
+                        const uintptr_t fn_eval = *reinterpret_cast<const uintptr_t*>(vt + 0x18);
+                        const uintptr_t fn_opt  = *reinterpret_cast<const uintptr_t*>(vt + 0x10);
+                        if (fn_eval < 0x10000ULL || fn_opt < 0x10000ULL) { ok = false; break; }
+                        if (g_jit_host_hi > g_jit_host_lo &&
+                            (fn_eval < g_jit_host_lo || fn_eval >= g_jit_host_hi ||
+                             fn_opt < g_jit_host_lo || fn_opt >= g_jit_host_hi)) {
+                            ok = false;
+                            break;
+                        }
+                        descs[i].child_ptr = reinterpret_cast<uintptr_t>(ch);
+                        descs[i].eval_fn   = fn_eval;
+                        descs[i].opt_fn    = fn_opt;
                     }
                 }
+                uintptr_t compiled = 1u;
+                if (ok) {
+                    const uint64_t cfp = (count > 0) ? FingerprintBoolChildren(arr, count) : 1ULL;
+                    if (cfp != 0ULL) {
+                        if (auto fn = ckit::jit::CompileBoolTriggerToX64(descs, static_cast<uint32_t>(count), Mode)) {
+                            compiled    = reinterpret_cast<uintptr_t>(fn);
+                            sl.self_ptr = reinterpret_cast<uintptr_t>(self);
+                            sl.arr_ptr  = reinterpret_cast<uintptr_t>(arr);
+                            sl.child_fp = cfp;
+                            sl.count    = count;
+                            sl.mode     = static_cast<uint8_t>(Mode);
+                            g_bool_trig_compiled.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                sl.jit_fn.store(compiled, std::memory_order_release);
             }
-            sl.jit_fn.store(compiled, std::memory_order_release);
-        }
-        ReleaseSRWLockExclusive(&g_bool_trig_lock);
+            ReleaseSRWLockExclusive(&g_bool_trig_lock);
 
-        const BoolTrigJitSlot& sl_now = g_bool_trig_cache[slot_idx];
-        const uintptr_t fn_now = sl_now.jit_fn.load(std::memory_order_acquire);
-        if (fn_now > 1u &&
-            sl_now.self_ptr == reinterpret_cast<uintptr_t>(self) &&
-            sl_now.arr_ptr == reinterpret_cast<uintptr_t>(arr) &&
-            sl_now.count == count &&
-            sl_now.mode == static_cast<uint8_t>(Mode) &&
-            (count == 0 || (reinterpret_cast<uintptr_t>(arr) >= 0x10000ULL &&
-             sl_now.child_fp == FingerprintBoolChildren(arr, count)))) {
-            return reinterpret_cast<ckit::jit::JitBoolTriggerFn>(fn_now)(self, scope_ctx);
+            const BoolTrigJitSlot& sl_now = g_bool_trig_cache[slot_idx];
+            const uintptr_t fn_now = sl_now.jit_fn.load(std::memory_order_acquire);
+            if (fn_now > 1u &&
+                sl_now.self_ptr == reinterpret_cast<uintptr_t>(self) &&
+                sl_now.arr_ptr == reinterpret_cast<uintptr_t>(arr) &&
+                sl_now.count == count &&
+                sl_now.mode == static_cast<uint8_t>(Mode) &&
+                (count == 0 || (reinterpret_cast<uintptr_t>(arr) >= 0x10000ULL &&
+                 sl_now.child_fp == FingerprintBoolChildren(arr, count)))) {
+                return reinterpret_cast<ckit::jit::JitBoolTriggerFn>(fn_now)(self, scope_ctx);
+            }
         }
     }
     return EvalBoolTriggerHoisted<Mode>(arr, count, scope_ctx);
@@ -5713,8 +6636,7 @@ void __fastcall DetourEnemiesRegisterProvinces(void* area_mgr_raw) {
     }
 }
 
-// Per-task L1-resident TLS 256-entry Hub-Memoization keyed by (node_idx << 16 | obj_idx)
-// Each supply hub serves 10..50 provinces in a contiguous chunk; caching (base_score, factor)
+// Wave E4-5: Per-task TLS 4096-entry Hub-Memoization + factor==100k/0 fastpath + lock-xadd batching
 struct HubScoreMemoEntry {
     uint32_t gen;
     uint32_t key;
@@ -5722,16 +6644,26 @@ struct HubScoreMemoEntry {
     int64_t  factor;
 };
 static_assert(sizeof(HubScoreMemoEntry) == 24);
-alignas(64) thread_local HubScoreMemoEntry t_hub_score_memo[256]{};
+constexpr uint32_t kHubScoreMemoSlots = 4096u;
+constexpr uint32_t kHubScoreMemoMask  = kHubScoreMemoSlots - 1u;
+alignas(64) thread_local HubScoreMemoEntry t_hub_score_memo[kHubScoreMemoSlots]{};
 thread_local uint32_t t_hub_score_gen = 0u;
+bool g_e4_score_accum_opt = true;
+alignas(64) std::atomic<uint64_t> g_e4_score_fast_hits{0};
 
 void __fastcall DetourSupplyParallelScoreAccum(void* task_wrap) {
     auto* ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
     const int32_t total  = *reinterpret_cast<const int32_t*>(ctx + 0x18);
+    int32_t step = (stride > 0) ? stride : 1;
+    if (g_e4_score_accum_opt && total >= 128) {
+        int32_t want = total >> 6;
+        if (want > 32) want = 32;
+        if (want > step) step = want;
+    }
     auto* counter = reinterpret_cast<std::atomic<int32_t>*>(ctx);
 
-    int32_t idx = counter->fetch_add(stride, std::memory_order_acq_rel);
+    int32_t idx = counter->fetch_add(step, std::memory_order_acq_rel);
     if (idx >= total) return;
 
     uint32_t hgen = ++t_hub_score_gen;
@@ -5748,10 +6680,12 @@ void __fastcall DetourSupplyParallelScoreAccum(void* task_wrap) {
     const int32_t cur_day   = *g_score_day_ptr;
     const int64_t score_mul = *g_score_mul_ptr;
     const int64_t g2        = ComputeGaussSeriesExact(-100000LL);
-    constexpr int64_t kHalfSafe = (1LL << 45);
+    constexpr int64_t kHalfSafe    = (1LL << 45);
+    constexpr int64_t kFactorSafe  = INT64_MAX / 100000LL;
+    uint64_t local_fast_hits = 0u;
 
     do {
-        const int32_t end = (idx + stride < total) ? (idx + stride) : total;
+        const int32_t end = (idx + step < total) ? (idx + step) : total;
         for (int32_t i = idx; i < end; ++i) {
             uint8_t* const elem = arr_base + static_cast<size_t>(i) * 0xD8u;
             const int32_t cnt = *reinterpret_cast<const int32_t*>(elem + 0x3C);
@@ -5768,7 +6702,7 @@ void __fastcall DetourSupplyParallelScoreAccum(void* task_wrap) {
                 const int64_t  bonus    = *reinterpret_cast<const int64_t*>(item + 8);
 
                 const uint32_t hkey = (node_idx << 16) | obj_idx;
-                HubScoreMemoEntry& me = hmemo[((hkey * 2654435761u) >> 24) & 255u];
+                HubScoreMemoEntry& me = hmemo[((hkey * 2654435761u) >> 20) & kHubScoreMemoMask];
                 int64_t base_score;
                 int64_t factor;
                 if (me.gen == hgen && me.key == hkey) {
@@ -5829,7 +6763,23 @@ void __fastcall DetourSupplyParallelScoreAccum(void* task_wrap) {
                 const int64_t raw_score = base_score + bonus;
                 if (raw_score <= 0) continue; // Exact match: score == 0 -> acc_sum += 0, acc_cnt unchanged!
 
-                const int64_t res = (raw_score * factor) / 100000LL;
+                int64_t res;
+                if (g_e4_score_accum_opt) {
+                    if (factor == 0LL) {
+                        ++local_fast_hits;
+                        continue;
+                    }
+                    if (factor == 100000LL && raw_score >= -kFactorSafe && raw_score <= kFactorSafe) {
+                        res = raw_score;
+                        ++local_fast_hits;
+                    } else {
+                        res = static_cast<int64_t>(
+                            static_cast<uint64_t>(raw_score) * static_cast<uint64_t>(factor)) / 100000LL;
+                    }
+                } else {
+                    res = static_cast<int64_t>(
+                        static_cast<uint64_t>(raw_score) * static_cast<uint64_t>(factor)) / 100000LL;
+                }
                 acc_sum += res;
                 if (res > 0) ++acc_cnt;
             }
@@ -5837,8 +6787,12 @@ void __fastcall DetourSupplyParallelScoreAccum(void* task_wrap) {
             *reinterpret_cast<uint16_t*>(elem + 0x14) = acc_cnt;
         }
         if (end == total) break;
-        idx = counter->fetch_add(stride, std::memory_order_acq_rel);
+        idx = counter->fetch_add(step, std::memory_order_acq_rel);
     } while (idx < total);
+
+    if (local_fast_hits != 0u) {
+        g_e4_score_fast_hits.fetch_add(local_fast_hits, std::memory_order_relaxed);
+    }
 }
 
 // SupplyNavalRail (0x012B82A0) 3x rep stosw -> ERMS rep stosb in-place patch!
@@ -5974,6 +6928,77 @@ int64_t* __fastcall DetourFixedSqrtWrapper(const int64_t* in, int64_t* out) noex
     return out;
 }
 
+// Wave E4-8: Shared lock-free lazy d2 LUT for DetourMapGetDistance (0-LSB bit-exact!)
+//   d2 in (0, 262144):          flat 1 MB atomic<uint32_t> table (0 collisions)
+//   d2 in [262144, 2097152):    65536-slot packed atomic<uint64_t> (key<<32 | val)
+//   d2 >= 2097152 (k=d2>>10<16384): flat 64 KB atomic<uint32_t> table (stores val<<5)
+constexpr uint32_t kD2LutLoSize  = 262144u;
+constexpr uint32_t kD2LutHiSize  = 16384u;
+constexpr uint32_t kD2LutMidSize = 65536u;
+constexpr uint32_t kD2LutMidMask = kD2LutMidSize - 1u;
+
+bool g_e4_d2_lut_enabled = true;
+alignas(64) std::atomic<uint32_t> g_d2_lut_lo[kD2LutLoSize]{};
+alignas(64) std::atomic<uint32_t> g_d2_lut_hi[kD2LutHiSize]{};
+alignas(64) std::atomic<uint64_t> g_d2_lut_mid[kD2LutMidSize]{};
+alignas(64) std::atomic<uint64_t> g_e4_d2_lut_hits{0};
+
+__forceinline void IncD2LutHitBatched() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_e4_d2_lut_hits.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 257u) {
+        g_e4_d2_lut_hits.fetch_add(256u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline int64_t LookupMapDistD2Exact(int32_t d2) noexcept {
+    if (d2 <= 0) return 0LL;
+    const uint32_t ud2 = static_cast<uint32_t>(d2);
+    if (!g_e4_d2_lut_enabled) {
+        if ((ud2 & 0xFFE00000u) != 0u) {
+            return FixedSqrtWrapperCore(static_cast<int64_t>(ud2 >> 10u) * 100000LL) << 5;
+        }
+        return FixedSqrtWrapperCore(static_cast<int64_t>(ud2) * 100000LL);
+    }
+    if (ud2 < kD2LutLoSize) {
+        uint32_t v = g_d2_lut_lo[ud2].load(std::memory_order_relaxed);
+        if (v != 0u) {
+            IncD2LutHitBatched();
+            return static_cast<int64_t>(v);
+        }
+        v = static_cast<uint32_t>(FixedSqrtWrapperCore(static_cast<int64_t>(ud2) * 100000LL));
+        g_d2_lut_lo[ud2].store(v, std::memory_order_relaxed);
+        return static_cast<int64_t>(v);
+    }
+    if ((ud2 & 0xFFE00000u) != 0u) {
+        const uint32_t k = ud2 >> 10u;
+        if (k < kD2LutHiSize) {
+            uint32_t v = g_d2_lut_hi[k].load(std::memory_order_relaxed);
+            if (v != 0u) {
+                IncD2LutHitBatched();
+                return static_cast<int64_t>(v);
+            }
+            const int64_t res = FixedSqrtWrapperCore(static_cast<int64_t>(k) * 100000LL) << 5;
+            g_d2_lut_hi[k].store(static_cast<uint32_t>(res), std::memory_order_relaxed);
+            return res;
+        }
+        return FixedSqrtWrapperCore(static_cast<int64_t>(k) * 100000LL) << 5;
+    }
+    const uint32_t mid_idx = ((ud2 * 2654435761u) >> 16u) & kD2LutMidMask;
+    const uint64_t cur = g_d2_lut_mid[mid_idx].load(std::memory_order_relaxed);
+    if (static_cast<uint32_t>(cur >> 32u) == ud2) {
+        IncD2LutHitBatched();
+        return static_cast<int64_t>(static_cast<uint32_t>(cur));
+    }
+    const uint32_t v = static_cast<uint32_t>(FixedSqrtWrapperCore(static_cast<int64_t>(ud2) * 100000LL));
+    g_d2_lut_mid[mid_idx].store((static_cast<uint64_t>(ud2) << 32u) | static_cast<uint64_t>(v),
+                                std::memory_order_relaxed);
+    return static_cast<int64_t>(v);
+}
+
 int64_t* __fastcall DetourMapGetDistance(
     const uint8_t* map, int64_t* out, int32_t prov_a, int32_t prov_b) noexcept {
     if (prov_a == prov_b) {
@@ -5999,17 +7024,7 @@ int64_t* __fastcall DetourMapGetDistance(
     const int32_t eff_dx = (abs_dx <= (map_w / 2)) ? dx : (map_w - abs_dx);
     const int32_t d2 = eff_dx * eff_dx + dy * dy;
 
-    if (d2 <= 0) {
-        *out = 0;
-        return out;
-    }
-    if ((static_cast<uint32_t>(d2) & 0xFFE00000u) != 0u) {
-        const int64_t scaled = static_cast<int64_t>(static_cast<uint32_t>(d2) >> 10) * 100000LL;
-        *out = FixedSqrtWrapperCore(scaled) << 5;
-    } else {
-        const int64_t scaled = static_cast<int64_t>(d2) * 100000LL;
-        *out = FixedSqrtWrapperCore(scaled);
-    }
+    *out = LookupMapDistD2Exact(d2);
     return out;
 }
 
@@ -6054,12 +7069,14 @@ uint8_t __fastcall DetourCanPassStateOwner(void* /*self*/, const uint8_t* state,
     const uint8_t* const c1 = countries[idx_t1];
     const uint8_t* const rels1 = *reinterpret_cast<const uint8_t* const*>(c1 + 0xF88);
     const uint8_t* const r1 = (*reinterpret_cast<const uint8_t* const* const*>(rels1 + 8))[idx_sc];
-    const uint8_t* const w1 = *reinterpret_cast<const uint8_t* const*>(r1 + 0x2E8);
-    if (w1 && w1[0x49] == 0u) return 0u;
-
     const uint8_t* const c2 = countries[idx_t2];
     const uint8_t* const rels2 = *reinterpret_cast<const uint8_t* const*>(c2 + 0xF88);
     const uint8_t* const r2 = (*reinterpret_cast<const uint8_t* const* const*>(rels2 + 8))[idx_sc];
+    if (!r1 || !r2) return 0u;
+
+    const uint8_t* const w1 = *reinterpret_cast<const uint8_t* const*>(r1 + 0x2E8);
+    if (w1 && w1[0x49] == 0u) return 0u;
+
     const uint8_t* const w2 = *reinterpret_cast<const uint8_t* const*>(r2 + 0x2E8);
     if (w2 && w2[0x49] == 0u) return 0u;
 
@@ -8866,9 +9883,38 @@ const uint8_t* __fastcall DetourFindSortedEntry12(const uint8_t* arr, const uint
 
 void PollGameWorldLifecycle(void* game_state) noexcept {
     if (!game_state) return;
-    if (g_session_bus.PollWorldPointer(reinterpret_cast<uintptr_t>(game_state))) {
+    const auto* const gs = reinterpret_cast<const uint8_t*>(game_state);
+    const uintptr_t gs_u = reinterpret_cast<uintptr_t>(game_state);
+
+    // Fingerprint secondary session pointers (0-RVA extracted offsets) so exit-to-menu -> reload
+    // reallocating CGameState at the exact same mimalloc address always triggers OnSessionReadOnlyReset().
+    const uintptr_t cur_ctry = (g_off_gs_countries != 0u)
+        ? *reinterpret_cast<const uintptr_t*>(gs + g_off_gs_countries) : 0u;
+    const uintptr_t cur_tidx = (g_off_gs_tag_to_idx != 0u)
+        ? *reinterpret_cast<const uintptr_t*>(gs + g_off_gs_tag_to_idx) : 0u;
+
+    const uintptr_t obs_before = g_session_bus.observed_world();
+    const bool world_changed = g_session_bus.PollWorldPointer(gs_u);
+    const uintptr_t prev_ctry = g_last_gs_countries_ptr.exchange(cur_ctry, std::memory_order_acq_rel);
+    const uintptr_t prev_tidx = g_last_gs_tag_idx_ptr.exchange(cur_tidx, std::memory_order_acq_rel);
+
+    bool secondary_changed = false;
+    if (!world_changed && obs_before != 0u) {
+        if ((prev_ctry != 0u && cur_ctry != 0u && prev_ctry != cur_ctry) ||
+            (prev_tidx != 0u && cur_tidx != 0u && prev_tidx != cur_tidx)) {
+            secondary_changed = true;
+            g_session_bus.NotifyPostSaveLoad(gs_u);
+        }
+    }
+
+    if (world_changed || secondary_changed) {
+        g_naval_hour_epoch.fetch_add(1u, std::memory_order_acq_rel);
         g_lifecycle_world_resets.fetch_add(1u, std::memory_order_relaxed);
     }
+}
+
+void NotifyHourlyTickSimCaches() noexcept {
+    g_naval_hour_epoch.fetch_add(1u, std::memory_order_release);
 }
 
 void RefreshModifierShadowIfNeeded() noexcept {
@@ -10350,6 +11396,9 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                  reinterpret_cast<void*>(&DetourSupplyScoreEmplace16),
                  reinterpret_cast<void**>(&g_orig_sup_score_emplace16));
         if (g_gamestate_slot && s.off_gs_tag_to_idx && s.off_gs_countries) {
+            if (s.rva_can_pass_state_own) {
+                g_rva_can_pass_state_own_addr = reinterpret_cast<FnStateEdgePred>(host_base + s.rva_can_pass_state_own);
+            }
             hook_w16("HOI4_CanPassStateOwner", s.rva_can_pass_state_own, s.near_can_pass_state_own,
                      reinterpret_cast<void*>(&DetourCanPassStateOwner),
                      reinterpret_cast<void**>(&g_orig_can_pass_state_own));
@@ -10935,6 +11984,12 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
                 : nullptr);
         lctx.off_gs_tag_to_idx       = g_off_gs_tag_to_idx;
         lctx.off_gs_countries        = g_off_gs_countries;
+        lctx.enable_prod_arena_opt      = cfg.prod_arena_opt;
+        lctx.enable_supply_lambdas_opt  = cfg.supply_lambdas_opt;
+        lctx.enable_can_produce_opt     = cfg.can_produce_opt;
+        lctx.enable_crt_memcmp_sse2     = cfg.crt_memcmp_sse2;
+        lctx.enable_sim_leaf_inlines    = cfg.sim_leaf_inlines;
+        lctx.enable_air_hotspot_opt     = cfg.air_hotspot_opt;
         if (InitLateAccel(host_base, lctx)) {
             any = true;
         }
@@ -10942,8 +11997,10 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
 
     if (cfg.wave27_stutter_and_workers) {
         LptSchedContext lpt_ctx{};
-        lpt_ctx.is_ecore_fn      = cfg.is_ecore_fn;
-        lpt_ctx.off_gs_countries = g_off_gs_countries;
+        lpt_ctx.is_ecore_fn         = cfg.is_ecore_fn;
+        lpt_ctx.get_pool_split_fn   = cfg.get_pool_split_fn;
+        lpt_ctx.off_gs_countries    = g_off_gs_countries;
+        lpt_ctx.static_shadow_steal = cfg.lpt_static_shadow_steal;
         if (InitLptSched(host_base, lpt_ctx)) {
             any = true;
         }
@@ -10993,6 +12050,18 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         g_kswi_jit_hooked = inst;
         if (inst > 0u) any = true;
     }
+
+    g_e3_state_path_opt    = cfg.state_path_opt;
+    g_e3_naval_path_opt    = cfg.naval_path_opt;
+    g_e3_state_trade_opt   = cfg.state_trade_opt;
+    g_e4_tree48_empty_fast = cfg.tree48_empty_fast;
+    g_e4_score_accum_opt   = cfg.score_accum_opt;
+    g_e4_naval_opt         = cfg.naval_memo_bfs_opt;
+    g_e4_d2_lut_enabled    = cfg.map_dist_d2_lut;
+    hoi4_accel::SetRvmFastEnabled(cfg.rvm_fast_opt);
+    hoi4_accel::SetTradeBitmatrixEnabled(cfg.trade_bitmatrix_opt);
+    hoi4_accel::SetScriptValOptEnabled(cfg.scriptval_micro_opt);
+    hoi4_accel::SetModAddBatchEnabled(cfg.mod_add_batch_opt);
 
     if (cfg.wave27_stutter_and_workers) {
         uint32_t inst = 0u, fail = 0u;
@@ -11072,6 +12141,16 @@ SimAccelStats GetSimAccelStats() {
     st.render_accel_hooked = g_render_accel_hooked;
     st.cgui_null_rescued   = late_st.cgui_null_rescued;
     st.lifecycle_world_resets = g_lifecycle_world_resets.load(std::memory_order_relaxed);
+    st.e3_sp_comp_rejects  = g_e3_sp_comp_rejects.load(std::memory_order_relaxed);
+    st.e3_sp_tgt_rejects   = g_e3_sp_tgt_rejects.load(std::memory_order_relaxed);
+    st.e3_sp_memo_hits     = g_e3_sp_memo_hits.load(std::memory_order_relaxed);
+    st.e3_np_pre_rejects   = g_e3_np_pre_rejects.load(std::memory_order_relaxed);
+    st.e3_sts_fast_hits    = g_e3_sts_fast_hits.load(std::memory_order_relaxed);
+    st.e4_t48_empty_hits   = g_e4_t48_empty_hits.load(std::memory_order_relaxed);
+    st.e4_score_fast_hits  = g_e4_score_fast_hits.load(std::memory_order_relaxed);
+    st.e4_nav_memo_hits    = g_e4_nav_memo_hits.load(std::memory_order_relaxed);
+    st.e4_nav_reg_rejects  = g_e4_nav_reg_rejects.load(std::memory_order_relaxed);
+    st.e4_d2_lut_hits      = g_e4_d2_lut_hits.load(std::memory_order_relaxed);
     return st;
 }
 
@@ -14194,11 +15273,21 @@ bool RunSimAccelUnitTests() {
         if (hit_r2 != 1u || miss_r2 != 0u) return false;
 
         g_session_bus.Reset();
+        g_last_gs_countries_ptr.store(0u, std::memory_order_relaxed);
+        g_last_gs_tag_idx_ptr.store(0u, std::memory_order_relaxed);
         g_session_bus.RegisterReadOnlyCache(&OnSessionReadOnlyReset);
         g_lifecycle_world_resets.store(0u, std::memory_order_relaxed);
-        PollGameWorldLifecycle(reinterpret_cast<void*>(0x10000));
-        PollGameWorldLifecycle(reinterpret_cast<void*>(0x10000));
-        PollGameWorldLifecycle(reinterpret_cast<void*>(0x20000));
+        auto* mock_gs_a = new uint8_t[0x400]{};
+        auto* mock_gs_b = new uint8_t[0x400]{};
+        *reinterpret_cast<uintptr_t*>(mock_gs_a + g_off_gs_countries)  = 0xAAA10000ULL;
+        *reinterpret_cast<uintptr_t*>(mock_gs_a + g_off_gs_tag_to_idx) = 0xAAA20000ULL;
+        *reinterpret_cast<uintptr_t*>(mock_gs_b + g_off_gs_countries)  = 0xBBB10000ULL;
+        *reinterpret_cast<uintptr_t*>(mock_gs_b + g_off_gs_tag_to_idx) = 0xBBB20000ULL;
+        PollGameWorldLifecycle(mock_gs_a);
+        PollGameWorldLifecycle(mock_gs_a);
+        PollGameWorldLifecycle(mock_gs_b);
+        delete[] mock_gs_a;
+        delete[] mock_gs_b;
         if (g_lifecycle_world_resets.load(std::memory_order_relaxed) != 1u) return false;
         auto* n_root = new uint8_t[0x140]{};
         auto* n_ch0  = new uint8_t[0x140]{};
@@ -14405,7 +15494,714 @@ bool RunSimAccelUnitTests() {
         }
     }
 
+    // Wave E3-3: DetourFindStatePath land-component O(1) reject + CanPassStateOwner target reject & controller memo
+    {
+        const auto saved_gs   = g_gamestate_slot;
+        const auto saved_sea  = g_dijk_sea_dist_ptr;
+        const auto saved_rec  = g_state_path_recon;
+        const auto saved_cp   = g_rva_can_pass_state_own_addr;
+        const auto saved_tag  = g_off_gs_tag_to_idx;
+        const auto saved_ctry = g_off_gs_countries;
+        const auto saved_opt  = g_e3_state_path_opt;
+        g_e3_state_path_opt   = true;
+
+        // 5 states: component A = {1, 2, 3} (1-2-3), component B = {4} (isolated)
+        alignas(16) uint8_t st[5][0xE0]{};
+        alignas(16) uint8_t def[5][0x160]{};
+        int32_t nbr[5][4]{};
+        const uint8_t* st_ptrs[5]{ nullptr, st[1], st[2], st[3], st[4] };
+        for (int i = 1; i <= 4; ++i) {
+            *reinterpret_cast<int32_t*>(st[i] + 0x58)     = i;
+            *reinterpret_cast<uint8_t**>(st[i] + 0x30)    = def[i];
+            *reinterpret_cast<uint32_t*>(st[i] + 0xCC)    = static_cast<uint32_t>(i <= 2 ? 1u : 2u); // st1,st2 owned by tag 1; st3,st4 owned by tag 2
+            *reinterpret_cast<int32_t*>(def[i] + 0x148)   = i * 10;
+            *reinterpret_cast<int32_t*>(def[i] + 0x14C)   = 10;
+            *reinterpret_cast<int32_t**>(def[i] + 0x110)  = nbr[i];
+        }
+        nbr[1][0] = 2; *reinterpret_cast<int32_t*>(def[1] + 0x11C) = 1;
+        nbr[2][0] = 1; nbr[2][1] = 3; *reinterpret_cast<int32_t*>(def[2] + 0x11C) = 2;
+        nbr[3][0] = 2; *reinterpret_cast<int32_t*>(def[3] + 0x11C) = 1;
+        *reinterpret_cast<int32_t*>(def[4] + 0x11C) = 0;
+
+        // Fake countries & relations for CanPassStateOwner: tag 1 (actor) blocked from tag 2 via r2+0x2F8 != 0
+        uint32_t t2i[4]{ 0u, 1u, 2u, 3u };
+        alignas(16) uint8_t rel_ok[0x310]{};
+        alignas(16) uint8_t rel_blk[0x310]{};
+        *reinterpret_cast<uint64_t*>(rel_blk + 0x2F8) = 1ULL; // blocked!
+        const uint8_t* rels1[4]{ rel_ok, rel_ok, rel_blk, rel_ok };
+        alignas(16) uint8_t dip1[0x40]{};
+        *reinterpret_cast<const uint8_t* const**>(dip1 + 8) = rels1;
+        auto* ctry1 = new uint8_t[0xFA0]{};
+        *reinterpret_cast<uint8_t**>(ctry1 + 0xF88) = dip1;
+        const uint8_t* ctrys[4]{ ctry1, ctry1, ctry1, ctry1 };
+
+        alignas(16) uint8_t gs[0x360]{};
+        *reinterpret_cast<const uint8_t***>(gs + 0x2C8) = st_ptrs;
+        *reinterpret_cast<int32_t*>(gs + 0x2D4)         = 5;
+        *reinterpret_cast<const uint8_t***>(gs + 0x310) = ctrys;
+        *reinterpret_cast<uint32_t**>(gs + 0x340)       = t2i;
+        const uint8_t* gs_ptr = gs;
+        alignas(16) uint8_t sea[0x60]{};
+        *reinterpret_cast<int32_t*>(sea + 0x40) = 1000;
+        const uint8_t* sea_ptr = sea;
+
+        g_gamestate_slot              = &gs_ptr;
+        g_dijk_sea_dist_ptr           = &sea_ptr;
+        g_off_gs_tag_to_idx           = 0x340u;
+        g_off_gs_countries            = 0x310u;
+        g_state_path_recon            = +[](StatePathNode40*, void*, int32_t) noexcept {};
+        const auto cp_pred            = reinterpret_cast<FnStateEdgePred>(&DetourCanPassStateOwner);
+        g_rva_can_pass_state_own_addr = cp_pred;
+
+        static uint32_t s_pred_calls = 0u;
+        s_pred_calls = 0u;
+        auto counting_pred = +[](const uint8_t*, const uint8_t*, void*) noexcept -> uint8_t { ++s_pred_calls; return 1u; };
+        const uint8_t* starts_data[1]{ st[1] };
+        struct FakeArrSp { const uint8_t** data; int32_t cap; int32_t size; } starts_arr{ starts_data, 1, 1 };
+        int dummy_out = 0;
+
+        // 1. Disconnected land component (1 -> 4): O(1) reject with 0 edge_pred calls!
+        const uint64_t comp_before = g_e3_sp_comp_rejects.load(std::memory_order_relaxed);
+        const uint8_t r_comp = DetourFindStatePath(nullptr, reinterpret_cast<const uint8_t*>(&starts_arr),
+                                                   st[4], &dummy_out, 5, 0, nullptr, counting_pred);
+        const bool comp_ok = (r_comp == 0u) && (s_pred_calls == 0u) &&
+                             (g_e3_sp_comp_rejects.load(std::memory_order_relaxed) == comp_before + 1u);
+
+        // 2. Target-unreachable pre-check via CanPassStateOwner (1 -> 3 where st3 is owned by blocked tag 2)
+        alignas(16) uint8_t cp_ctx[0x40]{};
+        *reinterpret_cast<uint32_t*>(cp_ctx + 0x30) = 1u;
+        *reinterpret_cast<uint32_t*>(cp_ctx + 0x34) = 1u;
+        const uint64_t tgt_before = g_e3_sp_tgt_rejects.load(std::memory_order_relaxed);
+        const uint8_t r_tgt = DetourFindStatePath(nullptr, reinterpret_cast<const uint8_t*>(&starts_arr),
+                                                  st[3], &dummy_out, 5, 0, cp_ctx, cp_pred);
+        const bool tgt_ok = (r_tgt == 0u) &&
+                            (g_e3_sp_tgt_rejects.load(std::memory_order_relaxed) == tgt_before + 1u);
+
+        // 3. Target reachable when tag 2 becomes passable (r2+0x2F8 = 0)
+        *reinterpret_cast<uint64_t*>(rel_blk + 0x2F8) = 0ULL;
+        const uint8_t r_ok = DetourFindStatePath(nullptr, reinterpret_cast<const uint8_t*>(&starts_arr),
+                                                 st[3], &dummy_out, 5, 0, cp_ctx, cp_pred);
+
+        delete[] ctry1;
+        g_gamestate_slot              = saved_gs;
+        g_dijk_sea_dist_ptr           = saved_sea;
+        g_state_path_recon            = saved_rec;
+        g_rva_can_pass_state_own_addr = saved_cp;
+        g_off_gs_tag_to_idx           = saved_tag;
+        g_off_gs_countries            = saved_ctry;
+        g_e3_state_path_opt           = saved_opt;
+        if (!comp_ok || !tgt_ok || r_ok != 1u) {
+            printf("[FAIL] Wave E3-3 FindStatePath opt mismatch comp=%d tgt=%d ok=%u\n", comp_ok, tgt_ok, r_ok);
+            return false;
+        }
+    }
+
+    // Wave E3-5: DetourFindNavalPath sea-component O(1) reject + unenterable goal + 1-hop blocked pre-check
+    {
+        const auto saved_gs    = g_gamestate_slot;
+        const auto saved_sea   = g_dijk_sea_dist_ptr;
+        const auto saved_port  = g_naval_has_port;
+        const auto saved_canal = g_naval_canal_ok;
+        const auto saved_rec   = g_naval_reconstruct;
+        const auto saved_opt   = g_e3_naval_path_opt;
+        g_e3_naval_path_opt    = true;
+
+        // 5 provinces: {0 <-> 1 <-> 2} (symmetric sea graph; 1<->2 is a canal), {3 <-> 4} (disconnected sea!)
+        alignas(16) uint8_t provs[5][0xE0]{};
+        alignas(16) uint8_t geos[5][0xE0]{};
+        alignas(16) uint8_t edges[5][2 * 0x30]{};
+        alignas(16) uint8_t reg_ok[0x40]{};
+        *reinterpret_cast<int32_t*>(reg_ok + 0x10) = 1;
+        alignas(16) uint8_t canal_obj[0x40]{};
+        const uint8_t* prov_ptrs[5]{ provs[0], provs[1], provs[2], provs[3], provs[4] };
+        const uint8_t* const* prov_hdr = prov_ptrs;
+
+        for (int i = 0; i < 5; ++i) {
+            *reinterpret_cast<int32_t*>(provs[i] + 0xA4)  = i;
+            *reinterpret_cast<uint8_t**>(provs[i] + 0xB8) = geos[i];
+            *reinterpret_cast<uint8_t**>(provs[i] + 0xC8) = reg_ok;
+            *reinterpret_cast<int32_t*>(geos[i] + 0xB8)   = i * 10;
+            *reinterpret_cast<int32_t*>(geos[i] + 0xBC)   = 10;
+            *reinterpret_cast<uint8_t**>(geos[i] + 0x70)  = edges[i];
+        }
+        auto set_e = [&](int u, int k, int v, const void* canal) {
+            uint8_t* e = edges[u] + k * 0x30;
+            *reinterpret_cast<const void**>(e + 0x00) = canal;
+            *reinterpret_cast<int32_t*>(e + 0x08)     = v;
+            *reinterpret_cast<int64_t*>(e + 0x18)     = 100000LL;
+        };
+        set_e(0, 0, 1, nullptr);   *reinterpret_cast<int32_t*>(geos[0] + 0x7C) = 1;
+        set_e(1, 0, 0, nullptr);   set_e(1, 1, 2, canal_obj); *reinterpret_cast<int32_t*>(geos[1] + 0x7C) = 2;
+        set_e(2, 0, 1, canal_obj); *reinterpret_cast<int32_t*>(geos[2] + 0x7C) = 1;
+        set_e(3, 0, 4, nullptr);   *reinterpret_cast<int32_t*>(geos[3] + 0x7C) = 1;
+        set_e(4, 0, 3, nullptr);   *reinterpret_cast<int32_t*>(geos[4] + 0x7C) = 1;
+
+        static const uint8_t* const** s_hdr_e35 = nullptr;
+        s_hdr_e35 = &prov_hdr;
+        using FnGetProvArr = const uint8_t* const**(__fastcall*)(const void*);
+        static FnGetProvArr s_gs_vtbl_e35[4]{ nullptr, nullptr, +[](const void*) noexcept { return s_hdr_e35; }, nullptr };
+        auto* gs = new uint8_t[0x700]{};
+        *reinterpret_cast<FnGetProvArr**>(gs + 0x08) = s_gs_vtbl_e35;
+        const uint8_t* gs_ptr = gs;
+        alignas(16) uint8_t sea[0x60]{};
+        *reinterpret_cast<int32_t*>(sea + 0x40) = 1000;
+        const uint8_t* sea_ptr = sea;
+
+        uint8_t acc_tbl[8]{};
+        alignas(16) uint8_t nav_mgr[0xC0]{};
+        *reinterpret_cast<uint8_t**>(nav_mgr + 0xB0) = acc_tbl;
+        alignas(16) uint8_t nav_ctx[0x40]{};
+        *reinterpret_cast<uint8_t**>(nav_ctx + 0x00) = nav_mgr;
+        nav_ctx[0x18] = 1u; // check_reg = 1
+
+        static bool s_found_e35 = false;
+        static bool s_allow_canal_e35 = false;
+        s_found_e35 = false;
+        s_allow_canal_e35 = false;
+
+        g_gamestate_slot    = &gs_ptr;
+        g_dijk_sea_dist_ptr = &sea_ptr;
+        g_naval_has_port    = +[](const uint8_t*) noexcept -> void* { return nullptr; };
+        g_naval_canal_ok    = +[](const void* canal, const void*) noexcept -> uint8_t {
+            return (!canal || s_allow_canal_e35) ? 1u : 0u;
+        };
+        g_naval_reconstruct = +[](NavalNode24*, void*, int32_t) noexcept { s_found_e35 = true; };
+        t_naval_graph.provs_key = nullptr;
+
+        // 1. Disconnected sea component (0 -> 4) -> O(1) pre-reject!
+        const uint64_t pre0 = g_e3_np_pre_rejects.load(std::memory_order_relaxed);
+        DetourFindNavalPath(provs[0], provs[4], nullptr, 5, nav_ctx);
+        const bool np_comp_ok = !s_found_e35 && (g_e3_np_pre_rejects.load(std::memory_order_relaxed) == pre0 + 1u);
+
+        // 2. 1-hop incoming canal blocked into goal 2 (0 -> 2, canal_ok == 0) -> O(deg(goal)) pre-reject!
+        const uint64_t pre1 = g_e3_np_pre_rejects.load(std::memory_order_relaxed);
+        DetourFindNavalPath(provs[0], provs[2], nullptr, 5, nav_ctx);
+        const bool np_1hop_ok = !s_found_e35 && (g_e3_np_pre_rejects.load(std::memory_order_relaxed) == pre1 + 1u);
+
+        // 3. Unenterable goal (land without port) -> O(1) pre-reject!
+        s_allow_canal_e35 = true;
+        geos[2][0xD2] = 1u; // land, has_port==nullptr
+        t_naval_graph.provs_key = nullptr;
+        const uint64_t pre2 = g_e3_np_pre_rejects.load(std::memory_order_relaxed);
+        DetourFindNavalPath(provs[0], provs[2], nullptr, 5, nav_ctx);
+        const bool np_goal_ok = !s_found_e35 && (g_e3_np_pre_rejects.load(std::memory_order_relaxed) == pre2 + 1u);
+
+        // 4. Restore sea on goal 2 with canal open -> succeeds!
+        geos[2][0xD2] = 0u;
+        t_naval_graph.provs_key = nullptr;
+        DetourFindNavalPath(provs[0], provs[2], nullptr, 5, nav_ctx);
+        const bool np_reach_ok = s_found_e35;
+
+        delete[] gs;
+        t_naval_graph.provs_key = nullptr;
+        g_gamestate_slot    = saved_gs;
+        g_dijk_sea_dist_ptr = saved_sea;
+        g_naval_has_port    = saved_port;
+        g_naval_canal_ok    = saved_canal;
+        g_naval_reconstruct = saved_rec;
+        g_e3_naval_path_opt = saved_opt;
+        if (!np_comp_ok || !np_1hop_ok || !np_goal_ok || !np_reach_ok) {
+            printf("[FAIL] Wave E3-5 FindNavalPath pre-check mismatch comp=%d 1hop=%d goal=%d reach=%d\n",
+                   np_comp_ok, np_1hop_ok, np_goal_ok, np_reach_ok);
+            return false;
+        }
+    }
+
+    // Wave E3-6: DetourStateTradeSync TLS gen-stamped state_id set + exists checked BEFORE eligible + >640 states!
+    {
+        const auto saved_gs   = g_gamestate_slot;
+        const auto saved_tag  = g_off_gs_tag_to_idx;
+        const auto saved_ctry = g_off_gs_countries;
+        const auto saved_new  = g_hoi4_op_new;
+        const auto saved_ctor = g_trade_item_ctor;
+        const auto saved_opt  = g_e3_state_trade_opt;
+        g_e3_state_trade_opt  = true;
+
+        constexpr int32_t kNumStates = 700; // >640 to prove no O(S^2) fallback!
+        std::vector<std::vector<uint8_t>> states_mem(kNumStates, std::vector<uint8_t>(0x1E0, 0u));
+        std::vector<std::vector<uint8_t>> defs_mem(kNumStates, std::vector<uint8_t>(0x120, 0u));
+        std::vector<const uint8_t*> state_ptrs(kNumStates);
+        std::vector<std::vector<uint8_t>> items_mem(kNumStates, std::vector<uint8_t>(0xA0, 0u));
+        std::vector<uint8_t*> item_ptrs;
+        item_ptrs.reserve(kNumStates + 16);
+
+        for (int32_t i = 0; i < kNumStates; ++i) {
+            *reinterpret_cast<int32_t*>(states_mem[i].data() + 0x58)  = i + 1;
+            *reinterpret_cast<uint8_t**>(states_mem[i].data() + 0x30) = defs_mem[i].data();
+            *reinterpret_cast<uint32_t*>(states_mem[i].data() + 0xCC) = 1u;
+            state_ptrs[i] = states_mem[i].data();
+            if (i < kNumStates - 1) {
+                // Already exists in arr710! Intentionally leave def+0x30 nullptr for state 0? No, keep valid def
+                // and leave all resource flags 0 so if eligible ran it would hit DetourHasActiveResItem.
+                *reinterpret_cast<const uint8_t**>(items_mem[i].data() + 0x80) = states_mem[i].data();
+                item_ptrs.push_back(items_mem[i].data());
+            } else {
+                // Only the very last state (sid=700) is missing AND eligible!
+                *reinterpret_cast<int32_t*>(defs_mem[i].data() + 0x104) = 5;
+            }
+        }
+        // To PROVE exists is checked BEFORE eligible: null out st_def (0x30) on an existing state (index 0) would crash if eligible ran!
+        // Even cleaner: set st[0]+0x30 = nullptr; since st[0] already exists in arr710, checking exists FIRST skips st[0] without touching st[0]+0x30!
+        *reinterpret_cast<uint8_t**>(states_mem[0].data() + 0x30) = nullptr;
+
+        static int32_t s_ctor_calls_e36 = 0;
+        static std::vector<uint8_t*> s_created_items_e36;
+        s_ctor_calls_e36 = 0;
+        s_created_items_e36.clear();
+        g_hoi4_op_new = +[](size_t sz) noexcept -> void* { return std::calloc(1u, sz); };
+        g_trade_item_ctor = +[](void* mem, const uint32_t*, const uint8_t* st) noexcept -> uint8_t* {
+            ++s_ctor_calls_e36;
+            auto* p = reinterpret_cast<uint8_t*>(mem);
+            *reinterpret_cast<const uint8_t**>(p + 0x80) = st;
+            s_created_items_e36.push_back(p);
+            return p;
+        };
+
+        alignas(16) uint8_t dip[0xC0]{};
+        auto* ctry = new uint8_t[0xFA0]{};
+        *reinterpret_cast<const uint8_t* const**>(ctry + 0x460) = state_ptrs.data();
+        *reinterpret_cast<int32_t*>(ctry + 0x46C)               = kNumStates;
+        *reinterpret_cast<uint8_t**>(ctry + 0xF88)              = dip;
+        const uint8_t* ctrys[4]{ nullptr, ctry, nullptr, nullptr };
+        uint32_t t2i[4]{ 0u, 1u, 0u, 0u };
+        alignas(16) uint8_t gs[0x360]{};
+        *reinterpret_cast<const uint8_t***>(gs + 0x310) = ctrys;
+        *reinterpret_cast<uint32_t**>(gs + 0x340)       = t2i;
+        const uint8_t* gs_ptr = gs;
+        g_gamestate_slot    = &gs_ptr;
+        g_off_gs_tag_to_idx = 0x340u;
+        g_off_gs_countries  = 0x310u;
+
+        // Provide pre-reserved arr710 capacity so append doesn't reallocate
+        std::vector<uint8_t*> arr710_buf(kNumStates + 8, nullptr);
+        for (size_t i = 0; i < item_ptrs.size(); ++i) arr710_buf[i] = item_ptrs[i];
+
+        auto* self = new uint8_t[0x800]{};
+        *reinterpret_cast<uint32_t*>(self + 0x20)  = 1u;
+        *reinterpret_cast<uint8_t***>(self + 0x710) = arr710_buf.data();
+        *reinterpret_cast<int32_t*>(self + 0x718)   = kNumStates + 8;
+        *reinterpret_cast<int32_t*>(self + 0x71C)   = static_cast<int32_t>(item_ptrs.size());
+
+        const uint64_t sts_before = g_e3_sts_fast_hits.load(std::memory_order_relaxed);
+        DetourStateTradeSync(self);
+        const bool sts_ok = (s_ctor_calls_e36 == 1) &&
+                            (*reinterpret_cast<int32_t*>(self + 0x71C) == kNumStates) &&
+                            (g_e3_sts_fast_hits.load(std::memory_order_relaxed) == sts_before + static_cast<uint64_t>(kNumStates - 1));
+
+        for (uint8_t* p : s_created_items_e36) std::free(p);
+        s_created_items_e36.clear();
+        delete[] self;
+        delete[] ctry;
+        g_gamestate_slot    = saved_gs;
+        g_off_gs_tag_to_idx = saved_tag;
+        g_off_gs_countries  = saved_ctry;
+        g_hoi4_op_new       = saved_new;
+        g_trade_item_ctor   = saved_ctor;
+        g_e3_state_trade_opt = saved_opt;
+        if (!sts_ok) {
+            printf("[FAIL] Wave E3-6 DetourStateTradeSync TLS state_id set mismatch ctors=%d\n", s_ctor_calls_e36);
+            return false;
+        }
+    }
+
+    printf("[PASS] SimAccel Wave E3 unit tests (FindStatePath land-comp/CanPassStateOwner memo, FindNavalPath sea-comp/goal/1-hop, StateTradeSync TLS state_id set + exists-before-eligible)\n");
+
+    // Wave E4 unit tests: E4-2 Tree48 empty fast-return, E4-7 Naval region BFS + exact memo + port_bits + 8B A*,
+    //                     E4-8 MapGetDistance shared lock-free d2 LUT 0-LSB parity
+    {
+        // E4-2: Empty Tree48 (size == 0) returns without touching head pointer!
+        Tree48 empty_tree{ nullptr, 0u };
+        const uint64_t t48_before = g_e4_t48_empty_hits.load(std::memory_order_relaxed);
+        DetourTree48Clear(&empty_tree); // Would crash if head->parent were dereferenced!
+        if (empty_tree.size != 0u ||
+            g_e4_t48_empty_hits.load(std::memory_order_relaxed) < t48_before) {
+            printf("[FAIL] Wave E4-2 DetourTree48Clear empty fast-return failed\n");
+            return false;
+        }
+
+        // E4-8: Shared lock-free d2 LUT 0-LSB exact parity across lo/mid/hi/overflow ranges
+        const int32_t test_d2s[] = {
+            0, 1, 2, 3, 100, 9999, 65536, 262143,
+            262144, 500000, 1048576, 2097151,
+            2097152, 4000000, 12124160, 16777215, 20000000
+        };
+        for (int32_t d2 : test_d2s) {
+            const int64_t expected_d2 = (d2 <= 0) ? 0LL :
+                (((static_cast<uint32_t>(d2) & 0xFFE00000u) != 0u)
+                    ? (FixedSqrtWrapperCore(static_cast<int64_t>(static_cast<uint32_t>(d2) >> 10u) * 100000LL) << 5)
+                    : FixedSqrtWrapperCore(static_cast<int64_t>(d2) * 100000LL));
+            const int64_t v1 = LookupMapDistD2Exact(d2); // cold populate
+            const int64_t v2 = LookupMapDistD2Exact(d2); // warm LUT hit
+            if (v1 != expected_d2 || v2 != expected_d2) {
+                printf("[FAIL] Wave E4-8 d2 LUT mismatch d2=%d ref=%lld v1=%lld v2=%lld\n",
+                       d2, static_cast<long long>(expected_d2), static_cast<long long>(v1), static_cast<long long>(v2));
+                return false;
+            }
+        }
+
+        // E4-7: Naval 250-node region BFS reject + exact per-hour memo + port_bits + compact 8B A*
+        const auto saved_gs    = g_gamestate_slot;
+        const auto saved_sea   = g_dijk_sea_dist_ptr;
+        const auto saved_port  = g_naval_has_port;
+        const auto saved_canal = g_naval_canal_ok;
+        const auto saved_rec   = g_naval_reconstruct;
+        const auto saved_e3    = g_e3_naval_path_opt;
+        const auto saved_e4    = g_e4_naval_opt;
+        g_e3_naval_path_opt    = true;
+        g_e4_naval_opt         = true;
+
+        // 4 sea provinces in 3 regions: prov 0 (reg 0) <-> prov 1 (reg 1) <-> prov 2 (reg 1) <-> prov 3 (reg 2)
+        alignas(16) uint8_t provs[4][0xE0]{};
+        alignas(16) uint8_t geos[4][0xE0]{};
+        alignas(16) uint8_t edges[4][2 * 0x30]{};
+        alignas(16) uint8_t regs[3][0x80]{};
+        for (int r = 0; r < 3; ++r) *reinterpret_cast<int32_t*>(regs[r] + 0x58) = r;
+        const int prov_reg[4] = { 0, 1, 1, 2 };
+        const uint8_t* prov_ptrs[4]{ provs[0], provs[1], provs[2], provs[3] };
+        const uint8_t* const* prov_hdr = prov_ptrs;
+        for (int i = 0; i < 4; ++i) {
+            *reinterpret_cast<int32_t*>(provs[i] + 0xA4)  = i;
+            *reinterpret_cast<uint8_t**>(provs[i] + 0xB8) = geos[i];
+            *reinterpret_cast<uint8_t**>(provs[i] + 0xC8) = regs[prov_reg[i]];
+            *reinterpret_cast<int32_t*>(geos[i] + 0xB8)   = i * 10;
+            *reinterpret_cast<int32_t*>(geos[i] + 0xBC)   = 10;
+            *reinterpret_cast<uint8_t**>(geos[i] + 0x70)  = edges[i];
+        }
+        auto set_e4 = [&](int u, int k, int v) {
+            uint8_t* e = edges[u] + k * 0x30;
+            *reinterpret_cast<const void**>(e + 0x00) = nullptr;
+            *reinterpret_cast<int32_t*>(e + 0x08)     = v;
+            *reinterpret_cast<int64_t*>(e + 0x18)     = 100000LL;
+        };
+        set_e4(0, 0, 1); *reinterpret_cast<int32_t*>(geos[0] + 0x7C) = 1;
+        set_e4(1, 0, 0); set_e4(1, 1, 2); *reinterpret_cast<int32_t*>(geos[1] + 0x7C) = 2;
+        set_e4(2, 0, 1); set_e4(2, 1, 3); *reinterpret_cast<int32_t*>(geos[2] + 0x7C) = 2;
+        set_e4(3, 0, 2); *reinterpret_cast<int32_t*>(geos[3] + 0x7C) = 1;
+
+        // Valid empty RH24 port_mgr so memo_eligible == true
+        alignas(16) uint8_t port_buckets[4 * 0x18]{};
+        alignas(16) uint8_t port_mgr[0x40]{};
+        *reinterpret_cast<uint8_t**>(port_mgr + 0x28) = port_buckets;
+        *reinterpret_cast<int32_t*>(port_mgr + 0x30)  = 0;
+        *reinterpret_cast<int32_t*>(port_mgr + 0x34)  = 1;
+        port_mgr[0x38] = 1u;
+
+        static const uint8_t* const** s_hdr_e47 = nullptr;
+        s_hdr_e47 = &prov_hdr;
+        using FnGetProvArr47 = const uint8_t* const**(__fastcall*)(const void*);
+        static FnGetProvArr47 s_gs_vtbl_e47[4]{ nullptr, nullptr, +[](const void*) noexcept { return s_hdr_e47; }, nullptr };
+        auto* gs = new uint8_t[0x700]{};
+        *reinterpret_cast<FnGetProvArr47**>(gs + 0x08) = s_gs_vtbl_e47;
+        *reinterpret_cast<uint8_t**>(gs + 0x698)       = port_mgr;
+        const uint8_t* gs_ptr = gs;
+        alignas(16) uint8_t sea[0x60]{};
+        *reinterpret_cast<int32_t*>(sea + 0x40) = 1000;
+        const uint8_t* sea_ptr = sea;
+
+        uint8_t acc_tbl[8]{ 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+        alignas(16) uint8_t nav_mgr[0xC0]{};
+        *reinterpret_cast<uint8_t**>(nav_mgr + 0xB0) = acc_tbl;
+        alignas(16) uint8_t nav_ctx[0x40]{};
+        *reinterpret_cast<uint8_t**>(nav_ctx + 0x00) = nav_mgr;
+        nav_ctx[0x18] = 1u; // check_reg = 1
+
+        static int32_t s_e47_len = 0;
+        s_e47_len = 0;
+        g_gamestate_slot    = &gs_ptr;
+        g_dijk_sea_dist_ptr = &sea_ptr;
+        g_naval_has_port    = +[](const uint8_t*) noexcept -> void* { return nullptr; };
+        g_naval_canal_ok    = +[](const void*, const void*) noexcept -> uint8_t { return 1u; };
+        g_naval_reconstruct = +[](NavalNode24* n, void*, int32_t) noexcept {
+            int32_t cnt = 0;
+            while (n) { ++cnt; n = n->parent; }
+            s_e47_len = cnt;
+        };
+        t_naval_graph.provs_key = nullptr;
+
+        // 1. All regions open (0 -> 3): compact 8B A* finds 4-node path; 2nd call hits exact memo!
+        DetourFindNavalPath(provs[0], provs[3], nullptr, 4, nav_ctx);
+        const bool p1_ok = (s_e47_len == 4);
+        const uint64_t memo_before = g_e4_nav_memo_hits.load(std::memory_order_relaxed);
+        s_e47_len = 0;
+        DetourFindNavalPath(provs[0], provs[3], nullptr, 4, nav_ctx);
+        const bool memo_ok = (s_e47_len == 4) &&
+                             (g_e4_nav_memo_hits.load(std::memory_order_relaxed) == memo_before + 1u);
+
+        // 2. Block middle region 1 (acc_tbl[1] = 2): exact reg_acc key misses memo -> region BFS rejects!
+        // Note: disable 1-hop pre-check ambiguity by having prov 2 in reg 1 (not goal reg 2):
+        // actually prov 2 IS 1-hop from goal 3 and in reg 1, so let's make 1-hop valid via a second reg-2 neighbor?
+        // Even cleaner: temporarily flip acc_tbl[1] = 2 and test with graph_symmetric=false to isolate region BFS!
+        t_naval_graph.graph_symmetric = false;
+        acc_tbl[1] = 2u;
+        s_e47_len = 0;
+        const uint64_t reg_before = g_e4_nav_reg_rejects.load(std::memory_order_relaxed);
+        DetourFindNavalPath(provs[0], provs[3], nullptr, 4, nav_ctx);
+        const bool reg_bfs_ok = (s_e47_len == 0) &&
+                                (g_e4_nav_reg_rejects.load(std::memory_order_relaxed) == reg_before + 1u);
+
+        // 3. Wave E4+: Land-region wormhole regression + 304-region (>256!) memo test!
+        // Sea0 (reg 300) -- Sea1 (reg 301, BLOCKED) -- Sea2 (reg 302) -- Sea3 (reg 304)
+        // Plus LandPort4 (in LandReg 303, port=Sea0) and LandPort5 (in SAME LandReg 303, port=Sea3)!
+        // Old reg_adj teleported Sea0 -> LandReg 303 -> Sea3; fixed sea-only reg_adj MUST reject!
+        bool e4p_land_ok = false;
+        bool e4p_memo304_ok = false;
+        {
+            alignas(16) uint8_t lr_regs[5][0x60]{};
+            const int32_t rids[5]{ 300, 301, 302, 303, 304 };
+            for (int i = 0; i < 5; ++i) *reinterpret_cast<int32_t*>(lr_regs[i] + 0x58) = rids[i];
+
+            alignas(16) uint8_t lp[6][0xE0]{};
+            alignas(16) uint8_t lg[6][0xE0]{};
+            alignas(16) uint8_t le[6][2 * 0x30]{};
+            const uint8_t* lptrs[6]{ lp[0], lp[1], lp[2], lp[3], lp[4], lp[5] };
+            const uint8_t* const* lhdr = lptrs;
+            s_hdr_e47 = &lhdr;
+
+            const int32_t p_reg[6]{ 0, 1, 2, 4, 3, 3 }; // prov 4 & 5 share LandReg 303!
+            for (int i = 0; i < 6; ++i) {
+                *reinterpret_cast<int32_t*>(lp[i] + 0xA4) = i;
+                *reinterpret_cast<uint8_t**>(lp[i] + 0xB8) = lg[i];
+                *reinterpret_cast<uint8_t**>(lp[i] + 0xC8) = lr_regs[p_reg[i]];
+                *reinterpret_cast<uint8_t**>(lg[i] + 0x70) = le[i];
+                *reinterpret_cast<int32_t*>(lg[i] + 0xB8)  = i * 10;
+                lg[i][0xD2] = (i >= 4) ? 1u : 0u;
+            }
+            *reinterpret_cast<int32_t*>(lg[4] + 0xC8) = 0; // LandPort4 -> Sea0
+            *reinterpret_cast<int32_t*>(lg[5] + 0xC8) = 3; // LandPort5 -> Sea3
+            auto set_le = [&](int u, int k, int v) {
+                uint8_t* e = le[u] + k * 0x30;
+                *reinterpret_cast<int32_t*>(e + 8) = v;
+                *reinterpret_cast<int64_t*>(e + 0x18) = 100000LL;
+            };
+            set_le(0, 0, 1); set_le(0, 1, 4); *reinterpret_cast<int32_t*>(lg[0] + 0x7C) = 2;
+            set_le(1, 0, 0); set_le(1, 1, 2); *reinterpret_cast<int32_t*>(lg[1] + 0x7C) = 2;
+            set_le(2, 0, 1); set_le(2, 1, 3); *reinterpret_cast<int32_t*>(lg[2] + 0x7C) = 2;
+            set_le(3, 0, 2); set_le(3, 1, 5); *reinterpret_cast<int32_t*>(lg[3] + 0x7C) = 2;
+            set_le(4, 0, 0); *reinterpret_cast<int32_t*>(lg[4] + 0x7C) = 1;
+            set_le(5, 0, 3); *reinterpret_cast<int32_t*>(lg[5] + 0x7C) = 1;
+
+            std::vector<uint8_t> acc305(306u, 0u);
+            *reinterpret_cast<uint8_t**>(nav_mgr + 0xB0) = acc305.data();
+            t_naval_graph.provs_key = nullptr;
+
+            // 3a. All open with max_reg_id=304 (>256): 2nd call MUST hit memo!
+            s_e47_len = 0;
+            DetourFindNavalPath(lptrs[0], lptrs[3], nullptr, 6, nav_ctx);
+            const bool open304 = (s_e47_len == 4);
+            const uint64_t m304_0 = g_e4_nav_memo_hits.load(std::memory_order_relaxed);
+            s_e47_len = 0;
+            DetourFindNavalPath(lptrs[0], lptrs[3], nullptr, 6, nav_ctx);
+            e4p_memo304_ok = open304 && (s_e47_len == 4) &&
+                             (g_e4_nav_memo_hits.load(std::memory_order_relaxed) == m304_0 + 1u);
+
+            // 3b. Block Sea1 (reg 301 = 2); LandReg 303 stays 0 (allowed!).
+            // Sea-only reg_adj MUST reject Sea0 -> Sea3 (zero overland wormhole through LandReg 303)!
+            acc305[301] = 2u;
+            t_naval_graph.graph_symmetric = false;
+            const uint64_t r304_0 = g_e4_nav_reg_rejects.load(std::memory_order_relaxed);
+            s_e47_len = 0;
+            DetourFindNavalPath(lptrs[0], lptrs[3], nullptr, 6, nav_ctx);
+            e4p_land_ok = (s_e47_len == 0) &&
+                          (g_e4_nav_reg_rejects.load(std::memory_order_relaxed) == r304_0 + 1u);
+        }
+
+        delete[] gs;
+        t_naval_graph.provs_key = nullptr;
+        g_gamestate_slot    = saved_gs;
+        g_dijk_sea_dist_ptr = saved_sea;
+        g_naval_has_port    = saved_port;
+        g_naval_canal_ok    = saved_canal;
+        g_naval_reconstruct = saved_rec;
+        g_e3_naval_path_opt = saved_e3;
+        g_e4_naval_opt      = saved_e4;
+        if (!p1_ok || !memo_ok || !reg_bfs_ok || !e4p_memo304_ok || !e4p_land_ok) {
+            printf("[FAIL] Wave E4-7 FindNavalPath opt mismatch p1=%d memo=%d reg_bfs=%d memo304=%d land=%d\n",
+                   p1_ok, memo_ok, reg_bfs_ok, e4p_memo304_ok, e4p_land_ok);
+            return false;
+        }
+    }
+
+    printf("[PASS] SimAccel Wave E4 unit tests (Tree48 empty fast-return, Naval 8B A* + region BFS + exact memo, MapGetDistance lock-free d2 LUT 0-LSB parity)\n");
     return true;
+}
+
+bool RunIntraHourNavalPortParityTest() {
+    // Regression test for P1-1: intra-hour / Day-0 paused naval base or floating harbor build & destroy
+    // in-place (RH24 bucket value +0x10 toggled without changing port_sz/port_b/cur_hour).
+    static const uint8_t* const* const* s_hdr_rt = nullptr;
+    static int32_t s_rt_len = 0;
+    struct RtVtbl {
+        void* v0; void* v1;
+        const uint8_t* const* const*(__fastcall* get_provs)(const void*);
+    };
+    static const RtVtbl s_rt_vtbl = {
+        nullptr, nullptr,
+        [](const void*) -> const uint8_t* const* const* { return s_hdr_rt; }
+    };
+
+    const auto saved_gs    = g_gamestate_slot;
+    const auto saved_sea   = g_dijk_sea_dist_ptr;
+    const auto saved_port  = g_naval_has_port;
+    const auto saved_canal = g_naval_canal_ok;
+    const auto saved_rec   = g_naval_reconstruct;
+    const auto saved_e3    = g_e3_naval_path_opt;
+    const auto saved_e4    = g_e4_naval_opt;
+
+    // 3 provinces: 0 (sea) <-> 1 (sea) <-> 2 (land coastal port -> port_sea_id = 1)
+    alignas(16) uint8_t p[3][0xE0]{};
+    alignas(16) uint8_t g[3][0xE0]{};
+    alignas(16) uint8_t e[3][2 * 0x30]{};
+    alignas(16) uint8_t reg[0x60]{};
+    *reinterpret_cast<int32_t*>(reg + 0x58) = 0;
+    const uint8_t* provs[3]{ p[0], p[1], p[2] };
+    const uint8_t* const* hdr = provs;
+    s_hdr_rt = &hdr;
+
+    for (int i = 0; i < 3; ++i) {
+        *reinterpret_cast<int32_t*>(p[i] + 0xA4) = i;
+        *reinterpret_cast<uint8_t**>(p[i] + 0xB8) = g[i];
+        *reinterpret_cast<uint8_t**>(p[i] + 0xC8) = reg;
+        *reinterpret_cast<uint8_t**>(g[i] + 0x70) = e[i];
+        *reinterpret_cast<int32_t*>(g[i] + 0xB8)  = i * 10;
+        g[i][0xD2] = (i == 2) ? 1u : 0u;
+    }
+    *reinterpret_cast<int32_t*>(g[2] + 0xC8) = 1; // land prov 2's port faces sea prov 1
+
+    auto set_edge = [&](int u, int k, int v) {
+        uint8_t* ed = e[u] + k * 0x30;
+        *reinterpret_cast<int32_t*>(ed + 8) = v;
+        *reinterpret_cast<int64_t*>(ed + 0x18) = 100000LL;
+    };
+    set_edge(0, 0, 1); *reinterpret_cast<int32_t*>(g[0] + 0x7C) = 1;
+    set_edge(1, 0, 0); set_edge(1, 1, 2); *reinterpret_cast<int32_t*>(g[1] + 0x7C) = 2;
+    set_edge(2, 0, 1); *reinterpret_cast<int32_t*>(g[2] + 0x7C) = 1;
+
+    // Build real RH24 port table (mask = 7, 10 buckets) with bucket for prov_id = 2
+    alignas(16) uint8_t port_buckets[10 * 0x18]{};
+    uint32_t h2 = 2u;
+    h2 = (h2 ^ (h2 >> 16)) * 0x45D9F3Bu;
+    h2 = (h2 ^ (h2 >> 16)) * 0x45D9F3Bu;
+    h2 = h2 ^ (h2 >> 16);
+    const int64_t bidx = 7LL & static_cast<int64_t>(static_cast<int32_t>(h2));
+    uint8_t* const b2 = port_buckets + bidx * 0x18;
+    b2[4] = 1u; // psl = 1
+    *reinterpret_cast<int32_t*>(b2 + 8) = 2;
+    *reinterpret_cast<uint64_t*>(b2 + 0x10) = 0x1234ULL; // Initially HAS port!
+
+    alignas(16) uint8_t port_mgr[0x40]{};
+    *reinterpret_cast<uint8_t**>(port_mgr + 0x28) = port_buckets;
+    *reinterpret_cast<int32_t*>(port_mgr + 0x30)  = 1;
+    *reinterpret_cast<int32_t*>(port_mgr + 0x34)  = 7;
+    port_mgr[0x38] = 1u;
+
+    auto* gs = new uint8_t[0x700]{};
+    *reinterpret_cast<const RtVtbl**>(gs + 8) = &s_rt_vtbl;
+    *reinterpret_cast<uint8_t**>(gs + 0x698)  = port_mgr;
+    const uint8_t* gs_ptr = gs;
+
+    alignas(16) uint8_t sea_obj[0x50]{};
+    *reinterpret_cast<int32_t*>(sea_obj + 0x40) = 1000;
+    const uint8_t* sea_ptr = sea_obj;
+
+    alignas(16) uint8_t nav_mgr[0xC0]{};
+    alignas(16) uint8_t acc[4]{ 0u, 0u, 0u, 0u };
+    *reinterpret_cast<uint8_t**>(nav_mgr + 0xB0) = acc;
+    alignas(16) uint8_t nav_ctx[0x40]{};
+    *reinterpret_cast<uint8_t**>(nav_ctx + 0x00) = nav_mgr;
+    nav_ctx[0x18] = 1u;
+
+    g_gamestate_slot    = &gs_ptr;
+    g_dijk_sea_dist_ptr = &sea_ptr;
+    g_naval_has_port    = +[](const uint8_t*) noexcept -> void* { return nullptr; };
+    g_naval_canal_ok    = +[](const void*, const void*) noexcept -> uint8_t { return 1u; };
+    g_naval_reconstruct = +[](NavalNode24* node, void*, int32_t) noexcept {
+        int32_t n = 0;
+        const NavalNode24* cur = node;
+        while (cur) { ++n; cur = cur->parent; }
+        s_rt_len = n;
+    };
+    g_e3_naval_path_opt = true;
+    g_e4_naval_opt      = true;
+    t_naval_graph.provs_key = nullptr;
+
+    // 1) Port present -> finds 3-province path (0 -> 1 -> 2), caches positive memo & builds port_bits[2]=1
+    s_rt_len = 0;
+    DetourFindNavalPath(provs[0], provs[2], nullptr, 3, nav_ctx);
+    const bool step1_ok = (s_rt_len == 3);
+
+    // 2) Intra-hour port destroyed in-place (value -> 0, port_sz & cur_hour UNCHANGED; port_bits[2] is still 1!)
+    *reinterpret_cast<uint64_t*>(b2 + 0x10) = 0ULL;
+    s_rt_len = 0;
+    DetourFindNavalPath(provs[0], provs[2], nullptr, 3, nav_ctx);
+    const bool step2_ok = (s_rt_len == 0);
+
+    // 3) Rebuild port_bits while port is absent (port_bits[2] becomes 0)
+    NotifyHourlyTickSimCaches();
+    s_rt_len = 0;
+    DetourFindNavalPath(provs[0], provs[2], nullptr, 3, nav_ctx);
+    const bool step3_ok = (s_rt_len == 0);
+
+    // 4) Intra-hour port / floating harbor built in-place (value -> non-zero, port_sz & cur_hour UNCHANGED; port_bits[2] is STILL 0!)
+    //    Both is_prov_enterable(goal_id) AND A* land-neighbor check must see live port and find path!
+    *reinterpret_cast<uint64_t*>(b2 + 0x10) = 0x5678ULL;
+    s_rt_len = 0;
+    DetourFindNavalPath(provs[0], provs[2], nullptr, 3, nav_ctx);
+    const bool step4_ok = (s_rt_len == 3);
+
+    delete[] gs;
+    t_naval_graph.provs_key = nullptr;
+    g_gamestate_slot    = saved_gs;
+    g_dijk_sea_dist_ptr = saved_sea;
+    g_naval_has_port    = saved_port;
+    g_naval_canal_ok    = saved_canal;
+    g_naval_reconstruct = saved_rec;
+    g_e3_naval_path_opt = saved_e3;
+    g_e4_naval_opt      = saved_e4;
+
+    return step1_ok && step2_ok && step3_ok && step4_ok;
+}
+
+bool RunSameAddressReloadLifecycleTest() {
+    // Regression test for P1-3: exit-to-menu -> reload reallocating CGameState at the exact same address
+    // must still fire OnSessionReadOnlyReset() when secondary pointers (countries / tag_to_idx) change.
+    const auto saved_oc = g_off_gs_countries;
+    const auto saved_ot = g_off_gs_tag_to_idx;
+    g_off_gs_countries  = 0x310u;
+    g_off_gs_tag_to_idx = 0x340u;
+
+    g_session_bus.Reset();
+    g_last_gs_countries_ptr.store(0u, std::memory_order_relaxed);
+    g_last_gs_tag_idx_ptr.store(0u, std::memory_order_relaxed);
+    g_session_bus.RegisterReadOnlyCache(&OnSessionReadOnlyReset);
+    g_lifecycle_world_resets.store(0u, std::memory_order_relaxed);
+
+    auto* gs_reused = new uint8_t[0x400]{};
+    *reinterpret_cast<uintptr_t*>(gs_reused + g_off_gs_countries)  = 0x11110000ULL;
+    *reinterpret_cast<uintptr_t*>(gs_reused + g_off_gs_tag_to_idx) = 0x22220000ULL;
+
+    const uint64_t gen_sum_0 = hoi4_accel::GetSparseSetGenSumForTest();
+    PollGameWorldLifecycle(gs_reused); // initial observation -> 0 resets
+    PollGameWorldLifecycle(gs_reused); // steady state -> still 0 resets
+    const uint64_t r0 = g_lifecycle_world_resets.load(std::memory_order_relaxed);
+
+    // Same CGameState* address, new countries array pointer -> MUST trigger reset + bump sparse set gens!
+    *reinterpret_cast<uintptr_t*>(gs_reused + g_off_gs_countries) = 0x33330000ULL;
+    PollGameWorldLifecycle(gs_reused);
+    const uint64_t r1 = g_lifecycle_world_resets.load(std::memory_order_relaxed);
+    const uint64_t gen_sum_1 = hoi4_accel::GetSparseSetGenSumForTest();
+
+    // Same CGameState* address, new tag_to_idx pointer -> MUST trigger second reset!
+    *reinterpret_cast<uintptr_t*>(gs_reused + g_off_gs_tag_to_idx) = 0x44440000ULL;
+    PollGameWorldLifecycle(gs_reused);
+    const uint64_t r2 = g_lifecycle_world_resets.load(std::memory_order_relaxed);
+
+    delete[] gs_reused;
+    g_off_gs_countries  = saved_oc;
+    g_off_gs_tag_to_idx = saved_ot;
+
+    return (r0 == 0u) && (r1 == 1u) && (r2 == 2u) &&
+           (gen_sum_1 >= gen_sum_0 + 1024ULL) &&
+           (hoi4_accel::GetSparseRetainActiveCountForTest() == 0);
 }
 
 } // namespace hoi4_sim

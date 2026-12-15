@@ -96,19 +96,75 @@ thread_local uint32_t t_meta_eval_depth = 0u;
 bool g_flag_mutators_hooked  = false;
 bool g_trade_coalesce_active = false;
 
-// Global epochs & telemetry counters (cache-line isolated to prevent cross-core false sharing)
-alignas(64) std::atomic<uint32_t> g_session_epoch{1u};
-alignas(64) std::atomic<uint64_t> g_flag_epoch{1u};
+// Global epochs & telemetry counters (full 64B cache-line isolated to prevent cross-core false sharing
+// and prevent MSVC linker from packing hot read-only pointers into dirty atomic tails)
+template <typename T>
+struct alignas(64) PaddedAtomic {
+    std::atomic<T> val;
+    constexpr explicit PaddedAtomic(T init = T{}) noexcept : val(init) {}
+    T load(std::memory_order mo = std::memory_order_seq_cst) const noexcept { return val.load(mo); }
+    void store(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { val.store(x, mo); }
+    T fetch_add(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_add(x, mo); }
+};
+static_assert(sizeof(PaddedAtomic<uint64_t>) == 64u, "PaddedAtomic<uint64_t> must occupy a full 64B cache line");
+static_assert(sizeof(PaddedAtomic<uint32_t>) == 64u, "PaddedAtomic<uint32_t> must occupy a full 64B cache line");
 
-alignas(64) std::atomic<uint64_t> g_stat_l2_jit_hits{0u};
-alignas(64) std::atomic<uint64_t> g_stat_l2_jit_compiled{0u};
-alignas(64) std::atomic<uint64_t> g_stat_l2_jit_leaves_inlined{0u};
-alignas(64) std::atomic<uint64_t> g_stat_flag_kswi_hits{0u};
-alignas(64) std::atomic<uint64_t> g_stat_flag_kswi_misses{0u};
-alignas(64) std::atomic<uint64_t> g_stat_idea_sse2_hits{0u};
-alignas(64) std::atomic<uint64_t> g_stat_trade_coalesce_saved{0u};
-alignas(64) std::atomic<uint64_t> g_stat_trade_coalesce_flushes{0u};
-alignas(64) std::atomic<uint64_t> g_stat_meta_scope_bypasses{0u};
+PaddedAtomic<uint32_t> g_session_epoch{1u};
+PaddedAtomic<uint64_t> g_flag_epoch{1u};
+
+PaddedAtomic<uint64_t> g_stat_l2_jit_hits{0u};
+PaddedAtomic<uint64_t> g_stat_l2_jit_compiled{0u};
+PaddedAtomic<uint64_t> g_stat_l2_jit_leaves_inlined{0u};
+PaddedAtomic<uint64_t> g_stat_flag_kswi_hits{0u};
+PaddedAtomic<uint64_t> g_stat_flag_kswi_misses{0u};
+PaddedAtomic<uint64_t> g_stat_idea_sse2_hits{0u};
+PaddedAtomic<uint64_t> g_stat_trade_coalesce_saved{0u};
+PaddedAtomic<uint64_t> g_stat_trade_coalesce_flushes{0u};
+PaddedAtomic<uint64_t> g_stat_meta_scope_bypasses{0u};
+
+__forceinline void IncL2JitHits256() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_stat_l2_jit_hits.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 257u) {
+        g_stat_l2_jit_hits.fetch_add(256u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncTradeCoalesceFlushes() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_stat_trade_coalesce_flushes.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_stat_trade_coalesce_flushes.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncTradeCoalesceSaved() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n == 1u) {
+        g_stat_trade_coalesce_saved.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 65u) {
+        g_stat_trade_coalesce_saved.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 1u;
+    }
+}
+
+__forceinline void IncMetaScopeBypasses() noexcept {
+    thread_local uint32_t t_cnt = 0u;
+    const uint32_t n = ++t_cnt;
+    if (n <= 2u) {
+        g_stat_meta_scope_bypasses.fetch_add(1u, std::memory_order_relaxed);
+    } else if (n >= 66u) {
+        g_stat_meta_scope_bypasses.fetch_add(64u, std::memory_order_relaxed);
+        t_cnt = 2u;
+    }
+}
 
 uint8_t __fastcall DetourMetaTrigEval(void* self, void* scope) {
     ScopedMetaEval guard;
@@ -973,19 +1029,71 @@ struct alignas(64) L2JitSet {
     L2JitEntry ways[kL2Ways]{};
 };
 
-// Per-set heavy-hitter candidate filter: prevents 1-shot cold triggers in huge mods (MD/TNO)
-// from compiling on their first call after a hot sibling raised the set counter.
-struct L2HotFilter {
-    std::atomic<uintptr_t> cand_ptr{0u};
-    std::atomic<uint16_t>  cand_hits{0u};
+// 16B lock-free 2-slot Misra-Gries heavy-hitter candidate filter (0-byte RAM increase vs single-slot).
+// Packs 48-bit aligned trigger tag ((sp >> 3) << 16) | 16-bit hit count into one atomic uint64_t,
+// preventing both A->C1->A->C2 ping-pong starvation and (ptr, hits) non-atomic tearing.
+struct L2HotFilterMG2 {
+    std::atomic<uint64_t> slot[2]{};
+
+    static constexpr uint64_t kCountMask = 0xFFFFULL;
+    static constexpr uint64_t TagOf(uintptr_t sp) noexcept {
+        return (static_cast<uint64_t>(sp) >> 3) << 16;
+    }
+
+    void Reset() noexcept {
+        slot[0].store(0ULL, std::memory_order_relaxed);
+        slot[1].store(0ULL, std::memory_order_relaxed);
+    }
+
+    void SeedHotForTest(uintptr_t sp, uint16_t hits) noexcept {
+        slot[0].store(TagOf(sp) | static_cast<uint64_t>(hits), std::memory_order_relaxed);
+        slot[1].store(0ULL, std::memory_order_relaxed);
+    }
+
+    uint16_t RecordAndCheck(uintptr_t sp, uint16_t threshold) noexcept {
+        const uint64_t tag = TagOf(sp);
+        uint64_t v0 = slot[0].load(std::memory_order_relaxed);
+        if ((v0 & ~kCountMask) == tag) {
+            uint16_t c = static_cast<uint16_t>(v0 & kCountMask);
+            if (c < 0xFFFFu) ++c;
+            const uint64_t next = (c >= threshold) ? 0ULL : (tag | static_cast<uint64_t>(c));
+            slot[0].compare_exchange_weak(v0, next, std::memory_order_relaxed, std::memory_order_relaxed);
+            return c;
+        }
+        uint64_t v1 = slot[1].load(std::memory_order_relaxed);
+        if ((v1 & ~kCountMask) == tag) {
+            uint16_t c = static_cast<uint16_t>(v1 & kCountMask);
+            if (c < 0xFFFFu) ++c;
+            const uint64_t next = (c >= threshold) ? 0ULL : (tag | static_cast<uint64_t>(c));
+            slot[1].compare_exchange_weak(v1, next, std::memory_order_relaxed, std::memory_order_relaxed);
+            return c;
+        }
+        if (v0 == 0ULL) {
+            slot[0].compare_exchange_weak(v0, tag | 1ULL, std::memory_order_relaxed, std::memory_order_relaxed);
+            return 1u;
+        }
+        if (v1 == 0ULL) {
+            slot[1].compare_exchange_weak(v1, tag | 1ULL, std::memory_order_relaxed, std::memory_order_relaxed);
+            return 1u;
+        }
+        const uint16_t c0 = static_cast<uint16_t>(v0 & kCountMask);
+        const uint16_t c1 = static_cast<uint16_t>(v1 & kCountMask);
+        const int victim = (c0 <= c1) ? 0 : 1;
+        uint64_t vv = (victim == 0) ? v0 : v1;
+        const uint16_t vc = static_cast<uint16_t>(vv & kCountMask);
+        const uint64_t next = (vc <= 1u) ? (tag | 1ULL) : ((vv & ~kCountMask) | static_cast<uint64_t>(vc - 1u));
+        slot[victim].compare_exchange_weak(vv, next, std::memory_order_relaxed, std::memory_order_relaxed);
+        return (vc <= 1u) ? 1u : 0u;
+    }
 };
+static_assert(sizeof(L2HotFilterMG2) == 16u, "L2HotFilterMG2 must stay 16 bytes");
 
 struct alignas(64) L2StripeLock {
     SRWLOCK lock = SRWLOCK_INIT;
 };
 
-L2JitSet     g_l2_table[kL2Sets]{};
-L2HotFilter  g_l2_hot_filter[kL2Sets]{};
+L2JitSet       g_l2_table[kL2Sets]{};
+L2HotFilterMG2 g_l2_hot_filter[kL2Sets]{};
 L2StripeLock g_l2_stripe_locks[kL2StripeCount]{};
 
 __forceinline size_t HashL2Set(uintptr_t self_ptr, uint8_t mode) noexcept {
@@ -1019,17 +1127,9 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                               int32_t count,
                               uint32_t cur_epoch) {
     const uintptr_t sp = reinterpret_cast<uintptr_t>(self);
-    L2HotFilter& hf = g_l2_hot_filter[set_idx];
-    uint16_t hits = 0u;
-    if (hf.cand_ptr.load(std::memory_order_relaxed) == sp) {
-        hits = hf.cand_hits.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    } else {
-        hf.cand_ptr.store(sp, std::memory_order_relaxed);
-        hf.cand_hits.store(1u, std::memory_order_relaxed);
-        hits = 1u;
-    }
+    L2HotFilterMG2& hf = g_l2_hot_filter[set_idx];
+    const uint16_t hits = hf.RecordAndCheck(sp, kL2HotThreshold);
     if (hits >= kL2HotThreshold) {
-        hf.cand_hits.store(0u, std::memory_order_relaxed);
         const uint32_t em = (cur_epoch << 2) | (static_cast<uint32_t>(mode) & 3u);
         FnBoolTrigEval compiled_fn = nullptr;
 
@@ -1039,6 +1139,7 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
         if (lock_epoch == cur_epoch) {
             L2JitSet& set = g_l2_table[set_idx];
             int empty_way = -1;
+            int sentinel_way = -1;
             int found_way = -1;
             for (int w = 0; w < static_cast<int>(kL2Ways); ++w) {
                 const uintptr_t cp = set.ways[w].code_ptr.load(std::memory_order_relaxed);
@@ -1052,38 +1153,46 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                            set.ways[w].epoch_and_mode == em) {
                     found_way = w;
                     break;
+                } else if (cp == 1u && sentinel_way < 0) {
+                    // Uncompilable sentinel slot can be reclaimed if a hot compilable sibling arrives
+                    sentinel_way = w;
                 }
             }
 
             if (found_way >= 0) {
                 const uintptr_t cp = set.ways[found_way].code_ptr.load(std::memory_order_relaxed);
                 if (cp > 1u) compiled_fn = reinterpret_cast<FnBoolTrigEval>(cp);
-            } else if (empty_way >= 0) {
-                uint32_t inlined = 0u;
-                compiled_fn = CompileBoolTriggerL2(reinterpret_cast<const uint8_t*>(self), mode, inlined);
-                L2JitEntry& slot = set.ways[empty_way];
-                slot.seq.fetch_add(1u, std::memory_order_acq_rel);
-                slot.code_ptr.store(0u, std::memory_order_release);
-                slot.self_ptr       = sp;
-                slot.arr_ptr        = arr;
-                slot.count          = static_cast<uint32_t>(count);
-                slot.epoch_and_mode = em;
-                if (compiled_fn) {
-                    slot.code_ptr.store(reinterpret_cast<uintptr_t>(compiled_fn), std::memory_order_release);
-                    g_stat_l2_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
-                    if (inlined > 0u) {
-                        g_stat_l2_jit_leaves_inlined.fetch_add(inlined, std::memory_order_relaxed);
+            } else {
+                const int target_way = (empty_way >= 0) ? empty_way : sentinel_way;
+                if (target_way >= 0) {
+                    uint32_t inlined = 0u;
+                    compiled_fn = CompileBoolTriggerL2(reinterpret_cast<const uint8_t*>(self), mode, inlined);
+                    if (compiled_fn || empty_way >= 0) {
+                        L2JitEntry& slot = set.ways[target_way];
+                        slot.seq.fetch_add(1u, std::memory_order_acq_rel);
+                        slot.code_ptr.store(0u, std::memory_order_release);
+                        slot.self_ptr       = sp;
+                        slot.arr_ptr        = arr;
+                        slot.count          = static_cast<uint32_t>(count);
+                        slot.epoch_and_mode = em;
+                        if (compiled_fn) {
+                            slot.code_ptr.store(reinterpret_cast<uintptr_t>(compiled_fn), std::memory_order_release);
+                            g_stat_l2_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
+                            if (inlined > 0u) {
+                                g_stat_l2_jit_leaves_inlined.fetch_add(inlined, std::memory_order_relaxed);
+                            }
+                        } else {
+                            slot.code_ptr.store(1u, std::memory_order_release);
+                        }
+                        slot.seq.fetch_add(1u, std::memory_order_release);
                     }
-                } else {
-                    slot.code_ptr.store(1u, std::memory_order_release);
                 }
-                slot.seq.fetch_add(1u, std::memory_order_release);
             }
         }
         ReleaseSRWLockExclusive(&stripe_lock);
 
         if (compiled_fn) {
-            g_stat_l2_jit_hits.fetch_add(1u, std::memory_order_relaxed);
+            IncL2JitHits256();
             return compiled_fn(self, scope);
         }
     }
@@ -1100,6 +1209,28 @@ using eng::algo::RebuildFlagSlot;
 using eng::algo::ProbeFlagSlot;
 
 thread_local FlagContainerTlsCache t_flag_cache{};
+
+__declspec(noinline)
+const uint8_t* RebuildAndProbeFlagSlotCold(FlagContainerTlsCache& cache,
+                                           uintptr_t cptr,
+                                           const uint8_t* data,
+                                           int32_t count,
+                                           uint64_t epoch,
+                                           uint32_t flag_id) noexcept {
+    const uint64_t lm = ++cache.local_misses;
+    if ((lm & 63u) == 1u) {
+        g_stat_flag_kswi_misses.fetch_add((lm == 1u) ? 1u : 64u, std::memory_order_relaxed);
+    }
+    const uint32_t victim = cache.next_victim++ & (FlagContainerTlsCache::kNumSlots - 1u);
+    try {
+        RebuildFlagSlot(cache.slots[victim], cptr, data, count, epoch);
+    } catch (...) {
+        cache.slots[victim].container_ptr = 0u;
+        cache.slots[victim].epoch         = 0u;
+        return FlagLinearScan(data, count, flag_id);
+    }
+    return ProbeFlagSlot(cache.slots[victim], data, count, flag_id);
+}
 
 const uint8_t* __fastcall DetourFlagContainerFind(const uint8_t* container, uint32_t flag_id) noexcept {
     if (!container) return nullptr;
@@ -1127,19 +1258,7 @@ const uint8_t* __fastcall DetourFlagContainerFind(const uint8_t* container, uint
         }
     }
 
-    const uint64_t lm = ++cache.local_misses;
-    if ((lm & 63u) == 1u) {
-        g_stat_flag_kswi_misses.fetch_add((lm == 1u) ? 1u : 64u, std::memory_order_relaxed);
-    }
-    const uint32_t victim = cache.next_victim++ & (FlagContainerTlsCache::kNumSlots - 1u);
-    try {
-        RebuildFlagSlot(cache.slots[victim], cptr, data, count, epoch);
-    } catch (...) {
-        cache.slots[victim].container_ptr = 0u;
-        cache.slots[victim].epoch         = 0u;
-        return FlagLinearScan(data, count, flag_id);
-    }
-    return ProbeFlagSlot(cache.slots[victim], data, count, flag_id);
+    return RebuildAndProbeFlagSlotCold(cache, cptr, data, count, epoch, flag_id);
 }
 
 void* __fastcall DetourFlagContainerAdd(uint8_t* container, uint32_t flag_id) noexcept {
@@ -1182,7 +1301,7 @@ thread_local IdeaClassTlsCache t_idea_cache{};
 uint8_t __fastcall DetourHasIdeaTriggerEval(const uint8_t* self, void* scope) noexcept {
     if (!self || !scope || !g_gamestate_slot || !g_fn_idea_is_char_token || t_meta_eval_depth != 0u) {
         if (t_meta_eval_depth != 0u) {
-            g_stat_meta_scope_bypasses.fetch_add(1u, std::memory_order_relaxed);
+            IncMetaScopeBypasses();
         }
         return g_orig_has_idea_trig(self, scope);
     }
@@ -1257,6 +1376,7 @@ struct TradeCoalesceTls {
 thread_local TradeCoalesceTls t_trade_coal{};
 thread_local uint32_t         t_in_offsite_bldg = 0u;
 
+__declspec(noinline)
 void FlushDeferredCountryTradesImpl(TradeCoalesceTls* tls) {
     if (!tls || tls->count == 0u || tls->flushing || !g_orig_update_country_trade) return;
 
@@ -1265,7 +1385,7 @@ void FlushDeferredCountryTradesImpl(TradeCoalesceTls* tls) {
     std::memcpy(local, tls->pending, static_cast<size_t>(n) * sizeof(void*));
     tls->count    = 0u;
     tls->flushing = true;
-    g_stat_trade_coalesce_flushes.fetch_add(1u, std::memory_order_relaxed);
+    IncTradeCoalesceFlushes();
 
     __try {
         // Exact FIFO insertion order for 100% determinism
@@ -1339,7 +1459,7 @@ void __fastcall DetourUpdateCountryTrade(void* country) {
 
     for (uint32_t i = 0u; i < tls.count; ++i) {
         if (tls.pending[i] == country) {
-            g_stat_trade_coalesce_saved.fetch_add(1u, std::memory_order_relaxed);
+            IncTradeCoalesceSaved();
             return;
         }
     }
@@ -1502,8 +1622,7 @@ void OnKswiJitSessionReset() {
     const uint32_t next_epoch = (g_session_epoch.load(std::memory_order_relaxed) + 1u) & 0x3FFFFFFFu;
     g_session_epoch.store((next_epoch == 0u) ? 1u : next_epoch, std::memory_order_release);
     for (size_t s = 0u; s < kL2Sets; ++s) {
-        g_l2_hot_filter[s].cand_ptr.store(0u, std::memory_order_relaxed);
-        g_l2_hot_filter[s].cand_hits.store(0u, std::memory_order_relaxed);
+        g_l2_hot_filter[s].Reset();
         for (size_t w = 0u; w < kL2Ways; ++w) {
             L2JitEntry& slot = g_l2_table[s].ways[w];
             slot.seq.fetch_add(1u, std::memory_order_acq_rel);
@@ -1558,7 +1677,7 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
 
     // LIFO allocators (mimalloc) immediately recycle their addresses on the next while_loop step.
     if (t_meta_eval_depth != 0u) {
-        g_stat_meta_scope_bypasses.fetch_add(1u, std::memory_order_relaxed);
+        IncMetaScopeBypasses();
         return orig_fn ? orig_fn(self, scope)
                        : EvalBoolTriggerHoisted(
                              *reinterpret_cast<const uint8_t* const* const*>(reinterpret_cast<const uint8_t*>(self) + 0x08),
@@ -1623,6 +1742,9 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
             saw_empty = true;
             continue;
         }
+        if (fn == 1u) {
+            saw_empty = true;
+        }
         if (e_self == sp && e_arr == arr &&
             e_cnt == static_cast<uint32_t>(count) && e_em == em) {
             if (fn > 1u) {
@@ -1684,8 +1806,7 @@ void ShutdownKswiJit(bool process_terminating) noexcept {
     const uint32_t next_epoch = (g_session_epoch.load(std::memory_order_relaxed) + 1u) & 0x3FFFFFFFu;
     g_session_epoch.store((next_epoch == 0u) ? 1u : next_epoch, std::memory_order_release);
     for (size_t s = 0u; s < kL2Sets; ++s) {
-        g_l2_hot_filter[s].cand_ptr.store(0u, std::memory_order_relaxed);
-        g_l2_hot_filter[s].cand_hits.store(0u, std::memory_order_relaxed);
+        g_l2_hot_filter[s].Reset();
         for (size_t w = 0u; w < kL2Ways; ++w) {
             L2JitEntry& slot = g_l2_table[s].ways[w];
             slot.seq.fetch_add(1u, std::memory_order_acq_rel);
@@ -2113,8 +2234,21 @@ bool RunKswiJitUnitTests() {
         *reinterpret_cast<int32_t*>(heap_nor + 0x14)   = 1;
 
         const size_t hot_set = HashL2Set(reinterpret_cast<uintptr_t>(heap_nor), 1u);
-        g_l2_hot_filter[hot_set].cand_ptr.store(reinterpret_cast<uintptr_t>(heap_nor), std::memory_order_relaxed);
-        g_l2_hot_filter[hot_set].cand_hits.store(kL2HotThreshold + 4u, std::memory_order_relaxed);
+        g_l2_hot_filter[hot_set].SeedHotForTest(reinterpret_cast<uintptr_t>(heap_nor), kL2HotThreshold + 4u);
+
+        // Verify L2HotFilterMG2 resists A->C1->A->C2 ping-pong starvation.
+        {
+            L2HotFilterMG2 mg{};
+            const uintptr_t ptr_a = 0x10000000ULL;
+            bool promoted = false;
+            for (uint32_t iter = 0u; iter < 32u; ++iter) {
+                const uint16_t h = mg.RecordAndCheck(ptr_a, kL2HotThreshold);
+                if (h >= kL2HotThreshold) { promoted = true; break; }
+                const uintptr_t cold = 0x20000000ULL + static_cast<uintptr_t>(iter) * 0x40ULL;
+                (void)mg.RecordAndCheck(cold, kL2HotThreshold);
+            }
+            if (!promoted) return false;
+        }
 
         const uint64_t comp_before = g_stat_l2_jit_compiled.load(std::memory_order_relaxed);
         const uint64_t byp_before  = g_stat_meta_scope_bypasses.load(std::memory_order_relaxed);

@@ -12,6 +12,7 @@ struct StartupAccelConfig {
     bool        shader_lookup_cache    = true;  // Phase-0 RW-lock O(1) cache over CGraphics::GetOrLoadShader
     bool        texture_neg_cache      = true;  // Phase-0 64-shard missing-texture negative cache over OpenTextureFile
     bool        physfs_adaptive_buffer = true;  // Clamp 1MB PHYSFS_setBuffer read buffers to actual file size
+    bool        buffered_file_logger   = true;  // 64KB PHYSFS_setBuffer + 300ms flush coalesce on CFileLogger
     bool        startup_prefetch       = true;  // Parallel OS page-cache prewarm from playset manifest
     const char* dll_dir_a              = nullptr;
     const wchar_t* dll_dir_w           = nullptr;
@@ -27,10 +28,13 @@ struct StartupAccelStats {
     bool     shader_lookup_hooked    = false;
     bool     tex_neg_hooked          = false;
     bool     physfs_buf_hooked       = false;
+    bool     file_logger_hooked      = false;
     bool     prefetch_armed          = false;
     bool     prefetch_learning       = false;
     uint64_t physfs_clamped_calls    = 0;
     uint64_t physfs_bytes_saved      = 0;
+    uint64_t log_flush_skipped       = 0;
+    uint64_t log_buf_applied         = 0;
     uint64_t prefetch_files_warmed   = 0;
     uint64_t prefetch_bytes_warmed   = 0;
     uint64_t prefetch_elapsed_us     = 0;
