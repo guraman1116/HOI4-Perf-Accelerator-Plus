@@ -287,17 +287,11 @@ bool FrameGovV2Engine::EvaluateEntityAnimSkip(double now_ms,
                                               bool   visual_frame_skipped,
                                               float  dt,
                                               float& out_use_dt) noexcept {
+    // Strictly lockstep with CGraphicalMap::Update / CInGameIdler::Render.
+    // Clausewitz's 0x002B6AC0 updates and submits per-frame 3D map entities (structures,
+    // weather 3D models, units). Skipping it independently on a rendered frame leaves
+    // those entities unsubmitted for that frame and causes rapid 3D model flickering.
     if (visual_frame_skipped) {
-        accum_anim_dt_ += dt;
-        if (accum_anim_dt_ > kMaxAccumAnimDt) accum_anim_dt_ = kMaxAccumAnimDt;
-        out_use_dt = 0.0f;
-        return true;
-    }
-
-    if (cfg_.entity_anim_interval_ms > 0.0 &&
-        last_anim_update_ms_ > 0.0 &&
-        now_ms >= last_anim_update_ms_ &&
-        (now_ms - last_anim_update_ms_) < cfg_.entity_anim_interval_ms) {
         accum_anim_dt_ += dt;
         if (accum_anim_dt_ > kMaxAccumAnimDt) accum_anim_dt_ = kMaxAccumAnimDt;
         out_use_dt = 0.0f;

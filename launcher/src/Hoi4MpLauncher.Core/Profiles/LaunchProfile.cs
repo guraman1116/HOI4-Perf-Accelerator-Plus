@@ -31,7 +31,7 @@ public sealed record LaunchProfile
     public bool MpLagRescueEnable { get; init; } = true;
     public int MpLagRescueDutyPct { get; init; } = 60;
     public int MpLagRescueMaxRenderMs { get; init; } = 50;
-    public int EntityAnimIntervalMs { get; init; } = 33;
+    public int EntityAnimIntervalMs { get; init; } = 0;
     public bool MpGovernWhenPaused { get; init; } = false;
 
     // [mp_transfer]
@@ -78,7 +78,7 @@ public sealed record LaunchProfile
             MpLagRescueEnable = true,
             MpLagRescueDutyPct = 60,
             MpLagRescueMaxRenderMs = 50,
-            EntityAnimIntervalMs = 33,
+            EntityAnimIntervalMs = 0,
             MpGovernWhenPaused = false,
             MpCongestionProfile = 0,
             MpInitInFlightChunks = 16,
@@ -109,7 +109,7 @@ public sealed record LaunchProfile
             MpLagRescueEnable = true,
             MpLagRescueDutyPct = 45,
             MpLagRescueMaxRenderMs = 66,
-            EntityAnimIntervalMs = 80,
+            EntityAnimIntervalMs = 0,
             MpGovernWhenPaused = false,
             MpCongestionProfile = 1,
             MpInitInFlightChunks = 8,
@@ -140,7 +140,7 @@ public sealed record LaunchProfile
             MpLagRescueEnable = true,
             MpLagRescueDutyPct = 60,
             MpLagRescueMaxRenderMs = 50,
-            EntityAnimIntervalMs = 33,
+            EntityAnimIntervalMs = 0,
             MpGovernWhenPaused = false,
             MpCongestionProfile = 1,
             MpInitInFlightChunks = 8,
@@ -186,7 +186,7 @@ public sealed record LaunchProfile
                 MpLagRescueEnable = true,
                 MpLagRescueDutyPct = 45,
                 MpLagRescueMaxRenderMs = 66,
-                EntityAnimIntervalMs = 80,
+                EntityAnimIntervalMs = 0,
                 MpGovernWhenPaused = false
             };
         }

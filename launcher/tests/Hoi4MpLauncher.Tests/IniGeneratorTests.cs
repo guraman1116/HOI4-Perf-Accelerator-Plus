@@ -25,7 +25,7 @@ public sealed class IniGeneratorTests
         Assert.Contains("mp_all_speed_governor = 1", ini);
         Assert.Contains("mp_target_render_ms = 40", ini);
         Assert.Contains("mp_lag_rescue_duty_pct = 45", ini);
-        Assert.Contains("entity_anim_interval_ms = 80", ini);
+        Assert.Contains("entity_anim_interval_ms = 0", ini);
         Assert.Contains("[mp_transfer]", ini);
         Assert.Contains("mp_congestion_profile = 1", ini);
         Assert.Contains("mp_zstd_payload = 0", ini);
@@ -109,7 +109,7 @@ public sealed class IniGeneratorTests
         var ini = gen.GenerateActiveIni(combined, zstdPayloadOverride: false);
         Assert.Contains("mp_target_render_ms = 33", ini);
         Assert.Contains("mp_lag_rescue_duty_pct = 45", ini);
-        Assert.Contains("entity_anim_interval_ms = 80", ini);
+        Assert.Contains("entity_anim_interval_ms = 0", ini);
         Assert.Contains("mp_congestion_profile = 1", ini);
         Assert.Contains("mp_max_in_flight_chunks = 20", ini);
         Assert.Contains("mp_rtt_inflate_ratio_pct = 140", ini);

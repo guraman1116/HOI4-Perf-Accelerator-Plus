@@ -82,6 +82,9 @@ public:
                                             bool     pending_input) noexcept;
 
     // Returns true if entity animation update should be skipped (dt accumulated internally).
+    // Strictly 1:1 lockstepped with visual_frame_skipped: Clausewitz's CEntityAnim::Update
+    // submits per-frame 3D map entities (structures, weather clouds/storms, units), so
+    // skipping it on a rendered frame causes those 3D models to flicker rapidly.
     // When returning false, out_use_dt receives dt + accumulated dt (clamped to kMaxAccumAnimDt).
     bool EvaluateEntityAnimSkip(double now_ms,
                                 bool   visual_frame_skipped,

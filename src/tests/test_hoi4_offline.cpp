@@ -285,12 +285,13 @@ bool RunFrameGovernorV2UnitTest() {
         }
     }
 
-    // 3. Independent 3D entity animation throttling & dt accumulation clamp (0.25s)
+    // 3. 3D entity update strict 1:1 lockstep with rendered frames (prevents structure/weather flicker)
+    //    & dt accumulation clamp (0.25s) across skipped visual frames
     {
         FrameGovV2Engine eng;
         FrameGovConfig cfg{};
         cfg.mp_all_speed_governor   = true;
-        cfg.entity_anim_interval_ms = 80.0;
+        cfg.entity_anim_interval_ms = 80.0; // Legacy INI value must NEVER cause independent skip on rendered frames
         eng.Init(cfg);
 
         float use_dt = 0.0f;
@@ -298,18 +299,23 @@ bool RunFrameGovernorV2UnitTest() {
             printf("[FAIL] FrameGovV2: first entity anim call must execute with original dt\n");
             return false;
         }
-        // Within 80ms even on unskipped visual frames -> skip & accumulate dt
-        if (!eng.EvaluateEntityAnimSkip(1030.0, false, 0.030f, use_dt)) {
-            printf("[FAIL] FrameGovV2: anim at +30ms (<80ms) must skip\n");
+        // Rendered frames within entity_anim_interval_ms must STILL execute (1:1 lockstep, 0 flicker)
+        if (eng.EvaluateEntityAnimSkip(1016.0, false, 0.016f, use_dt) || use_dt < 0.015f || use_dt > 0.017f) {
+            printf("[FAIL] FrameGovV2: rendered frame must NOT skip entity anim independently\n");
             return false;
         }
-        if (!eng.EvaluateEntityAnimSkip(1060.0, false, 0.030f, use_dt)) {
-            printf("[FAIL] FrameGovV2: anim at +60ms (<80ms) must skip\n");
+        // Visual frames skipped by FrameGovernor must skip entity anim & accumulate dt
+        if (!eng.EvaluateEntityAnimSkip(1032.0, true, 0.016f, use_dt) || use_dt != 0.0f) {
+            printf("[FAIL] FrameGovV2: skipped visual frame must skip entity anim\n");
             return false;
         }
-        // At +85ms -> execute with accumulated dt = 0.030 + 0.030 + 0.025 = 0.085
-        if (eng.EvaluateEntityAnimSkip(1085.0, false, 0.025f, use_dt) || use_dt < 0.084f || use_dt > 0.086f) {
-            printf("[FAIL] FrameGovV2: anim at +85ms must run with accumulated dt=0.085 (got %.4f)\n", use_dt);
+        if (!eng.EvaluateEntityAnimSkip(1048.0, true, 0.016f, use_dt) || use_dt != 0.0f) {
+            printf("[FAIL] FrameGovV2: second skipped visual frame must skip entity anim\n");
+            return false;
+        }
+        // Next rendered frame must flush accumulated dt = 0.016 + 0.016 + 0.016 = 0.048
+        if (eng.EvaluateEntityAnimSkip(1064.0, false, 0.016f, use_dt) || use_dt < 0.047f || use_dt > 0.049f) {
+            printf("[FAIL] FrameGovV2: rendered frame after skips must flush accumulated dt=0.048 (got %.4f)\n", use_dt);
             return false;
         }
         // Clamp check: accumulate > 0.25s while visual frames are skipped
