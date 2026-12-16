@@ -390,6 +390,9 @@ void __fastcall DetourParForAiUpdate(
             }
         }
     }
+    if (hoi4_tier2::IsDynamicAiSleepEnabled()) {
+        hoi4_tier2::FinishAiDispatchMask(true);
+    }
     g_orig_parfor_ai_update(range, capture, mgr, dep, dbg);
 }
 
@@ -893,17 +896,23 @@ void __fastcall DetourParForAiUpdateV3(
                 }
                 if (BeginLptDispatch(g_disp_ai_update_v3, n, reinterpret_cast<uintptr_t>(arr), keys)) {
                     DispatchGuard guard{ g_disp_ai_update_v3 };
-                    if (hoi4_tier2::IsDynamicAiSleepEnabled()) {
+                    struct Tier2V3Guard {
+                        bool active;
+                        ~Tier2V3Guard() noexcept {
+                            if (active) hoi4_tier2::FinishAiDispatchMask(true);
+                        }
+                    } t2_guard{ hoi4_tier2::IsDynamicAiSleepEnabled() };
+                    if (t2_guard.active) {
                         hoi4_tier2::PrepareAiDispatchMask(data, n, true);
                     }
                     g_orig_parfor_ai_update_v3(range, capture, mgr, dep, dbg);
-                    if (hoi4_tier2::IsDynamicAiSleepEnabled()) {
-                        hoi4_tier2::FinishAiDispatchMask(true);
-                    }
                     return;
                 }
             }
         }
+    }
+    if (hoi4_tier2::IsDynamicAiSleepEnabled()) {
+        hoi4_tier2::FinishAiDispatchMask(true);
     }
     g_orig_parfor_ai_update_v3(range, capture, mgr, dep, dbg);
 }

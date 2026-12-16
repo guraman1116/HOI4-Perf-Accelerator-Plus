@@ -65,6 +65,7 @@ std::atomic<uint32_t>       g_active_handles{0u};
 std::atomic<uint32_t>       g_pending_commits{0u};
 std::atomic<uint64_t>       g_barrier_flushes{0u};
 std::atomic<bool>           g_active{false};
+std::atomic<bool>           g_tier2_vfs_ready{false};
 std::atomic<uint32_t>       g_hooks_installed{0u};
 bool                      (*g_is_mp_active_fn)() noexcept = nullptr;
 
@@ -336,6 +337,7 @@ int64_t __fastcall DetourPhysfsWrite(void* file, const void* buf, uint32_t obj_s
 }
 
 int __fastcall DetourPhysfsFlush(void* file) {
+    if (hoi4_tier2::IsVirtualReadHandle(file)) return 1;
     if (LookupSpoolHandle(file)) return 1;
     return g_orig_flush(file);
 }
@@ -422,7 +424,7 @@ int __fastcall DetourPhysfsClose(void* file) {
 }
 
 void* __fastcall DetourPhysfsOpenRead(const char* fname) {
-    if (hoi4_tier2::IsVirtualVfsPath(fname)) {
+    if (g_tier2_vfs_ready.load(std::memory_order_acquire) && hoi4_tier2::IsVirtualVfsPath(fname)) {
         if (void* vh = hoi4_tier2::VfsOpenRead(fname)) {
             return vh;
         }
@@ -469,7 +471,7 @@ int __fastcall DetourPhysfsDelete(const char* fname) {
 }
 
 int __fastcall DetourPhysfsStat(const char* fname, void* st) {
-    if (hoi4_tier2::IsVirtualVfsPath(fname)) {
+    if (g_tier2_vfs_ready.load(std::memory_order_acquire) && hoi4_tier2::IsVirtualVfsPath(fname)) {
         return hoi4_tier2::VfsStat(fname, st);
     }
     if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
@@ -479,7 +481,7 @@ int __fastcall DetourPhysfsStat(const char* fname, void* st) {
 }
 
 int __fastcall DetourPhysfsExists(const char* fname) {
-    if (hoi4_tier2::IsVirtualVfsPath(fname)) {
+    if (g_tier2_vfs_ready.load(std::memory_order_acquire) && hoi4_tier2::IsVirtualVfsPath(fname)) {
         return hoi4_tier2::VfsExists(fname);
     }
     if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
@@ -493,6 +495,7 @@ struct EnumWrapCtx {
     void*          orig_data;
     const char*    virtual_fname;
     bool           saw_virtual;
+    bool           stopped_or_error;
 };
 
 int __fastcall Tier2EnumWrapCb(void* data, const char* origdir, const char* fname,
@@ -501,18 +504,23 @@ int __fastcall Tier2EnumWrapCb(void* data, const char* origdir, const char* fnam
     if (fname && ctx->virtual_fname && _stricmp(fname, ctx->virtual_fname) == 0) {
         ctx->saw_virtual = true;
     }
-    return ctx->orig_cb(ctx->orig_data, origdir, fname, file_type, std::move(real_path));
+    const int r = ctx->orig_cb(ctx->orig_data, origdir, fname, file_type, std::move(real_path));
+    if (r != 1) {
+        ctx->stopped_or_error = true;
+    }
+    return r;
 }
 
 int __fastcall DetourPhysfsEnumerate(const char* dir, void* cb, void* data) {
     if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(dir)) {
         FlushSaveSpoolBarrier();
     }
-    const char* vname = cb ? hoi4_tier2::GetVirtualFileNameForDir(dir) : nullptr;
+    const char* vname = (cb && g_tier2_vfs_ready.load(std::memory_order_acquire))
+        ? hoi4_tier2::GetVirtualFileNameForDir(dir) : nullptr;
     if (vname) {
-        EnumWrapCtx ctx{ reinterpret_cast<FnPhysfsEnumCb>(cb), data, vname, false };
+        EnumWrapCtx ctx{ reinterpret_cast<FnPhysfsEnumCb>(cb), data, vname, false, false };
         const int res = g_orig_enumerate(dir, reinterpret_cast<void*>(&Tier2EnumWrapCb), &ctx);
-        if (res != 0 && !ctx.saw_virtual) {
+        if (res != 0 && !ctx.saw_virtual && !ctx.stopped_or_error) {
             hoi4_tier2::VfsRecordEnumInjection();
             t_tier2_enum_injected = true;
             // Empty SSO std::string (size=0, cap=15): zero heap allocation / zero cross-CRT free on move.
@@ -530,7 +538,8 @@ char** __fastcall DetourPhysfsEnumFiles(const char* dir) {
     if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(dir)) {
         FlushSaveSpoolBarrier();
     }
-    const bool want_inject = (hoi4_tier2::GetVirtualFileNameForDir(dir) != nullptr);
+    const bool want_inject = g_tier2_vfs_ready.load(std::memory_order_acquire) &&
+                             (hoi4_tier2::GetVirtualFileNameForDir(dir) != nullptr);
     const bool prev_flag = t_tier2_enum_injected;
     if (want_inject) t_tier2_enum_injected = false;
 
@@ -787,9 +796,26 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
         ckit::vfs::SetSaveGamesBarrierCallback(&FlushSaveSpoolBarrier);
     }
 
+    const bool tier2_vfs_ready =
+        cfg.enable_tier2_vfs &&
+        g_orig_open_read != nullptr &&
+        (g_orig_read_bytes != nullptr || g_orig_read != nullptr) &&
+        g_orig_eof != nullptr &&
+        g_orig_tell != nullptr &&
+        g_orig_seek != nullptr &&
+        g_orig_file_length != nullptr &&
+        g_orig_close != nullptr &&
+        g_orig_stat != nullptr &&
+        g_orig_exists != nullptr &&
+        (g_orig_enumerate != nullptr || (g_orig_enum_files != nullptr && g_orig_free_list != nullptr));
+    g_tier2_vfs_ready.store(tier2_vfs_ready, std::memory_order_release);
+    if (cfg.enable_tier2_vfs && !tier2_vfs_ready) {
+        hoi4_tier2::SetVfsHooksReady(false);
+    }
+
     g_hooks_installed.store(hooks, std::memory_order_release);
     g_active.store(spool_ready, std::memory_order_release);
-    return spool_ready || (cfg.enable_tier2_vfs && hooks > 0u);
+    return spool_ready || tier2_vfs_ready;
 }
 
 void FlushSaveSpoolBarrier() noexcept {
@@ -801,6 +827,7 @@ void FlushSaveSpoolBarrier() noexcept {
 
 void ShutdownSaveAccel(bool process_terminating) noexcept {
     g_active.store(false, std::memory_order_release);
+    g_tier2_vfs_ready.store(false, std::memory_order_release);
     ckit::vfs::SetSaveGamesBarrierCallback(nullptr);
     g_spool.shutdown(process_terminating);
 }

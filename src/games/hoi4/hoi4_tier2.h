@@ -139,6 +139,7 @@ Tier2Stats  GetTier2Stats() noexcept;
 
 // --- PhysFS VFS Overlay callbacks (invoked by unified PhysFS hook layer in hoi4_save_accel.cpp & hoi4_startup.cpp) ---
 bool        IsVfsOverlayActive() noexcept;
+void        SetVfsHooksReady(bool ready) noexcept;
 const char* GetVirtualFileNameForDir(const char* dir) noexcept;
 bool        IsVirtualVfsPath(const char* fname) noexcept;
 bool        IsVirtualReadHandle(const void* file) noexcept;

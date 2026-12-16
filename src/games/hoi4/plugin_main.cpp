@@ -542,6 +542,7 @@ void InitPlugin(HMODULE hMod) {
                 tp_ok ? 1 : 0, fg_ok ? 1 : 0, sim_ok ? 1 : 0, bench_ok ? 1 : 0,
                 s.struct_offsets_resolved, 6u,
                 hst.inline_near5_hooks, hst.inline_abs14_hooks, hst.code_bytes_patches, hst.pool_is_wx_sealed ? 1 : 0);
+    LogLine(msg);
     const auto t2st = hoi4_tier2::GetTier2Stats();
     if (tier2_ok || t2st.active) {
         _snprintf_s(msg, sizeof(msg), _TRUNCATE,

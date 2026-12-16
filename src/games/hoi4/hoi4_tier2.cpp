@@ -101,9 +101,11 @@ SupplyDecimatorEngine                                  g_supply_engine{};
 int32_t                                                g_ai_last_day            = -1;
 uint32_t                                               g_ai_day_sub_hour        = 0u;
 uint32_t                                               g_ai_mask_count          = 0u;
-bool                                                   g_ai_mask_valid          = false;
+void* const*                                           g_ai_mask_data_ptr       = nullptr;
+const void*                                            g_ai_mask_first_item     = nullptr;
+const void*                                            g_ai_mask_last_item      = nullptr;
+std::atomic<bool>                                      g_ai_mask_valid{false};
 alignas(64) uint64_t                                   g_ai_run_mask[kAiMaskWords]{};
-uint8_t                                                g_ai_skip_tier[kMaxAiDispatchItems]{};
 
 // Telemetry counters
 std::atomic<uint32_t> g_last_world_war_ctrys{0u};
@@ -274,14 +276,43 @@ bool SafeCountryIsAtWar(const uint8_t* ctry, bool& out_at_war) noexcept {
     }
 }
 
-// Checks whether a peaceful country has an active alliance/faction/military-access link to any currently warring country.
+// Reads CCountry -> diplo_mgr (+0xF88) -> faction pointer (+0x2D8) safely.
+bool SafeCountryFaction(const uint8_t* ctry, uint64_t& out_faction) noexcept {
+    out_faction = 0ULL;
+    if (!ctry) return false;
+    __try {
+        const uint8_t* const diplo_mgr = *reinterpret_cast<const uint8_t* const*>(ctry + 0xF88);
+        if (!diplo_mgr) return true;
+        out_faction = *reinterpret_cast<const uint64_t*>(diplo_mgr + 0x2D8);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Checks whether a peaceful country has an active faction, alliance, military-access, or subject link
+// to any currently warring country, using the exact verified offsets from DetourIsAlliedSlow (hoi4_sim_accel.cpp).
 bool SafeCountryIsAlliedWithWar(const uint8_t* ctry,
                                 const uint8_t* war_flags,
-                                int32_t ctry_cnt) noexcept {
+                                int32_t ctry_cnt,
+                                const uint64_t* warring_factions,
+                                uint32_t warring_faction_cnt) noexcept {
     if (!ctry || !war_flags || ctry_cnt <= 0) return false;
     __try {
         const uint8_t* const diplo_mgr = *reinterpret_cast<const uint8_t* const*>(ctry + 0xF88);
         if (!diplo_mgr) return false;
+
+        // 1. Same non-zero faction as any warring country (diplo_mgr + 0x2D8)
+        const uint64_t my_faction = *reinterpret_cast<const uint64_t*>(diplo_mgr + 0x2D8);
+        if (my_faction != 0ULL && warring_factions && warring_faction_cnt > 0u) {
+            for (uint32_t f = 0u; f < warring_faction_cnt; ++f) {
+                if (warring_factions[f] == my_faction) {
+                    return true;
+                }
+            }
+        }
+
+        // 2. Direct military access (+0x2A0), subject/overlord (+0x2B0), or alliance relation (+0x288)
         const uint8_t* const* const rels = *reinterpret_cast<const uint8_t* const* const*>(diplo_mgr + 0x08);
         const int32_t rel_cnt = *reinterpret_cast<const int32_t*>(diplo_mgr + 0x14);
         if (!rels || rel_cnt <= 0) return false;
@@ -290,11 +321,14 @@ bool SafeCountryIsAlliedWithWar(const uint8_t* ctry,
             if (!war_flags[i]) continue;
             const uint8_t* const rel = rels[i];
             if (!rel) continue;
-            // rel+0x260 or rel+0x268 non-zero indicates active diplomatic pacts/access/embargo state;
-            // checking active non-war diplomatic relation with a warring power elevates safely to Drowsy.
-            const int64_t f260 = *reinterpret_cast<const int64_t*>(rel + 0x260);
-            const int64_t f268 = *reinterpret_cast<const int64_t*>(rel + 0x268);
-            if (f260 != 0 || f268 != 0) {
+            if (*reinterpret_cast<const uint64_t*>(rel + 0x2A0) != 0ULL ||
+                *reinterpret_cast<const uint64_t*>(rel + 0x2B0) != 0ULL) {
+                return true;
+            }
+            const uint8_t* const p288 = *reinterpret_cast<const uint8_t* const*>(rel + 0x288);
+            if (p288 != nullptr &&
+                (g_ally_rel_type_id == 0u ||
+                 *reinterpret_cast<const uint32_t*>(p288 + 8) == g_ally_rel_type_id)) {
                 return true;
             }
         }
@@ -506,7 +540,7 @@ std::string BuildVirtualDefinesLua(const Tier2Config& raw_cfg) {
     lua += "\n";
 
     if (cfg.checksum_guard) {
-        lua += "NDefines.NGame.CHECKSUM_SALT = NDefines.NGame.CHECKSUM_SALT .. \"_HPA2_";
+        lua += "NDefines.NGame.CHECKSUM_SALT = (NDefines.NGame.CHECKSUM_SALT or \"\") .. \"_HPA2_";
         lua += hex;
         lua += "\"\n";
     }
@@ -796,10 +830,13 @@ bool InitTier2(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& sigs, const T
     g_bridge_off  = 0u;
     g_bridge_gs   = nullptr;
     g_ai_to_ctry_idx.clear();
-    g_ai_mask_valid = false;
-    g_ai_mask_count = 0u;
-    g_ai_last_day   = -1;
-    g_ai_day_sub_hour = 0u;
+    g_ai_mask_valid.store(false, std::memory_order_release);
+    g_ai_mask_count      = 0u;
+    g_ai_mask_data_ptr   = nullptr;
+    g_ai_mask_first_item = nullptr;
+    g_ai_mask_last_item  = nullptr;
+    g_ai_last_day        = -1;
+    g_ai_day_sub_hour    = 0u;
 
     const bool any_active = g_cfg.IsAnyBreakingActive();
     const bool vfs_on     = !g_virtual_lua.empty() || !g_virtual_ai_strategy.empty();
@@ -841,14 +878,17 @@ void ShutdownTier2() noexcept {
 void OnTier2SessionReset() noexcept {
     g_ai_engine.ResetSession();
     g_supply_engine.ResetSession();
-    g_bridge_kind     = AiCountryBridgeKind::Unresolved;
-    g_bridge_off      = 0u;
-    g_bridge_gs       = nullptr;
+    g_bridge_kind        = AiCountryBridgeKind::Unresolved;
+    g_bridge_off         = 0u;
+    g_bridge_gs          = nullptr;
     g_ai_to_ctry_idx.clear();
-    g_ai_mask_valid   = false;
-    g_ai_mask_count   = 0u;
-    g_ai_last_day     = -1;
-    g_ai_day_sub_hour = 0u;
+    g_ai_mask_valid.store(false, std::memory_order_release);
+    g_ai_mask_count      = 0u;
+    g_ai_mask_data_ptr   = nullptr;
+    g_ai_mask_first_item = nullptr;
+    g_ai_mask_last_item  = nullptr;
+    g_ai_last_day        = -1;
+    g_ai_day_sub_hour    = 0u;
 }
 
 void NotifyTier2TopologyDirty() noexcept {
@@ -921,6 +961,12 @@ const std::string* ResolveVirtualFilePayload(const char* fname) noexcept {
 bool IsVfsOverlayActive() noexcept {
     return g_vfs_active.load(std::memory_order_acquire) &&
            (!g_virtual_lua.empty() || !g_virtual_ai_strategy.empty());
+}
+
+void SetVfsHooksReady(bool ready) noexcept {
+    if (!ready) {
+        g_vfs_active.store(false, std::memory_order_release);
+    }
 }
 
 const char* GetVirtualFileNameForDir(const char* dir) noexcept {
@@ -1116,17 +1162,28 @@ bool IsDynamicAiSleepEnabled() noexcept {
 
 bool PrepareAiDispatchMask(void* const* ai_data, uint32_t n, bool is_phase_v3) noexcept {
     if (!g_ai_sleep_active.load(std::memory_order_acquire) || !ai_data || n == 0u || n > kMaxAiDispatchItems) {
-        g_ai_mask_valid = false;
+        g_ai_mask_valid.store(false, std::memory_order_release);
         return false;
     }
 
     // Phase v[3] reuses the exact same per-country wake mask computed by phase v[2] in the same tick!
     if (is_phase_v3) {
-        return g_ai_mask_valid && g_ai_mask_count == n;
+        const bool ok = g_ai_mask_valid.load(std::memory_order_acquire) &&
+                        g_ai_mask_count == n &&
+                        g_ai_mask_data_ptr == ai_data &&
+                        g_ai_mask_first_item == ai_data[0] &&
+                        g_ai_mask_last_item == ai_data[n - 1u];
+        if (!ok) {
+            g_ai_mask_valid.store(false, std::memory_order_release);
+        }
+        return ok;
     }
 
-    g_ai_mask_valid = false;
-    g_ai_mask_count = n;
+    g_ai_mask_valid.store(false, std::memory_order_release);
+    g_ai_mask_count      = n;
+    g_ai_mask_data_ptr   = ai_data;
+    g_ai_mask_first_item = ai_data[0];
+    g_ai_mask_last_item  = ai_data[n - 1u];
     if (!g_gamestate_slot || !g_off_gs_countries || !g_off_country_is_major ||
         !g_off_gs_ai_flag_a || !g_off_gs_ai_flag_b) {
         return false;
@@ -1163,8 +1220,10 @@ bool PrepareAiDispatchMask(void* const* ai_data, uint32_t n, bool is_phase_v3) n
         return false;
     }
 
-    // Build deterministic per-country war snapshot for this tick (O(ctry_cnt * rels), ~5us)
+    // Build deterministic per-country war & warring-faction snapshot for this tick (O(ctry_cnt * rels), ~5us)
     uint8_t war_flags[kMaxTrackedCountries]{};
+    uint64_t warring_factions[64]{};
+    uint32_t warring_faction_cnt = 0u;
     uint32_t world_war_ctrys = 0u;
     std::unordered_map<uintptr_t, uint32_t> ptr_to_idx;
     if (g_bridge_kind == AiCountryBridgeKind::AiToCtry) {
@@ -1182,6 +1241,14 @@ bool PrepareAiDispatchMask(void* const* ai_data, uint32_t n, bool is_phase_v3) n
         if (at_war) {
             war_flags[c] = 1u;
             ++world_war_ctrys;
+            uint64_t fac = 0ULL;
+            if (SafeCountryFaction(cp, fac) && fac != 0ULL && warring_faction_cnt < 64u) {
+                bool dup = false;
+                for (uint32_t f = 0u; f < warring_faction_cnt; ++f) {
+                    if (warring_factions[f] == fac) { dup = true; break; }
+                }
+                if (!dup) warring_factions[warring_faction_cnt++] = fac;
+            }
         }
         if (g_bridge_kind == AiCountryBridgeKind::AiToCtry) {
             ptr_to_idx.emplace(reinterpret_cast<uintptr_t>(cp), static_cast<uint32_t>(c));
@@ -1244,13 +1311,12 @@ bool PrepareAiDispatchMask(void* const* ai_data, uint32_t n, bool is_phase_v3) n
                 in.is_major           = (is_major_b != 0u);
                 in.is_at_war          = (war_flags[ctry_idx] != 0u);
                 in.is_allied_with_war = (!in.is_at_war && !in.is_major && in.is_ai && world_war_ctrys > 0u)
-                    ? SafeCountryIsAlliedWithWar(cp, war_flags, ctry_cnt)
+                    ? SafeCountryIsAlliedWithWar(cp, war_flags, ctry_cnt, warring_factions, warring_faction_cnt)
                     : false;
                 run_this = g_ai_engine.EvaluateCountry(in, game_day, sub_hour, world_war_ctrys, n, &tier);
             }
         }
 
-        g_ai_skip_tier[i] = static_cast<uint8_t>(tier);
         if (run_this) {
             g_ai_run_mask[i >> 6] |= (1ULL << (i & 63u));
             ++exec_cnt;
@@ -1268,19 +1334,18 @@ bool PrepareAiDispatchMask(void* const* ai_data, uint32_t n, bool is_phase_v3) n
     g_stat_ai_skip_drowsy.fetch_add(skip_drowsy, std::memory_order_relaxed);
     g_stat_ai_skip_deep.fetch_add(skip_deep, std::memory_order_relaxed);
 
-    std::atomic_thread_fence(std::memory_order_release);
-    g_ai_mask_valid = true;
+    g_ai_mask_valid.store(true, std::memory_order_release);
     return true;
 }
 
 bool ShouldRunAiDispatchIndex(uint32_t idx, bool /*is_phase_v3*/) noexcept {
-    if (!g_ai_mask_valid || idx >= g_ai_mask_count) return true;
+    if (!g_ai_mask_valid.load(std::memory_order_acquire) || idx >= g_ai_mask_count) return true;
     return ((g_ai_run_mask[idx >> 6] >> (idx & 63u)) & 1ULL) != 0ULL;
 }
 
 void FinishAiDispatchMask(bool is_phase_v3) noexcept {
     if (is_phase_v3) {
-        g_ai_mask_valid = false;
+        g_ai_mask_valid.store(false, std::memory_order_release);
     }
 }
 
@@ -1370,7 +1435,7 @@ bool RunTier2UnitTests() {
         FormatConfigHashHex(h_vec, hex_vec);
 
         const std::string lua = BuildVirtualDefinesLua(vec);
-        if (lua.find("NDefines.NGame.CHECKSUM_SALT = NDefines.NGame.CHECKSUM_SALT .. \"_HPA2_") == std::string::npos ||
+        if (lua.find("NDefines.NGame.CHECKSUM_SALT = (NDefines.NGame.CHECKSUM_SALT or \"\") .. \"_HPA2_") == std::string::npos ||
             lua.find(hex_vec) == std::string::npos ||
             lua.find("NDefines.NAI.WANTED_UNITS_MAX_WANTED_CAP = 300") == std::string::npos) {
             printf("[FAIL] Tier2: virtual defines lua missing salt/hash/balanced defines\n");
@@ -1667,16 +1732,31 @@ bool RunTier2UnitTests() {
         std::vector<uint8_t*> ctry_ptrs(kCount, nullptr);
         std::vector<void*>    ai_ptrs(kCount, nullptr);
 
-        // Synthetic diplomacy + war object for country 2 (at war)
+        // Synthetic diplomacy + war object for country 2 (at war, faction 0xFAC1)
         std::vector<uint8_t> war_obj(0x60u, 0u);
         war_obj[0x49] = 0u; // active war
         std::vector<uint8_t> war_rel(0x300u, 0u);
         *reinterpret_cast<uint8_t**>(war_rel.data() + 0x2E8u) = war_obj.data();
         std::vector<uint8_t*> war_rels_arr(kCount, nullptr);
         war_rels_arr[0] = war_rel.data();
-        std::vector<uint8_t> war_dip(0x20u, 0u);
+        std::vector<uint8_t> war_dip(0x300u, 0u);
         *reinterpret_cast<uint8_t***>(war_dip.data() + 0x08u) = war_rels_arr.data();
         *reinterpret_cast<int32_t*>(war_dip.data() + 0x14u)   = kCount;
+        *reinterpret_cast<uint64_t*>(war_dip.data() + 0x2D8u) = 0xFAC1ULL;
+
+        // Country 3: peaceful minor in SAME faction (0xFAC1) as warring country 2 -> must classify as Drowsy
+        std::vector<uint8_t> fac_dip(0x300u, 0u);
+        *reinterpret_cast<uint64_t*>(fac_dip.data() + 0x2D8u) = 0xFAC1ULL;
+
+        // Country 4: peaceful minor with ONLY embargo (+0x260/+0x268) against warring country 2 -> must NOT be Drowsy
+        std::vector<uint8_t> emb_rel(0x300u, 0u);
+        *reinterpret_cast<uint64_t*>(emb_rel.data() + 0x260u) = 1ULL;
+        *reinterpret_cast<uint64_t*>(emb_rel.data() + 0x268u) = 1ULL;
+        std::vector<uint8_t*> emb_rels_arr(kCount, nullptr);
+        emb_rels_arr[2] = emb_rel.data();
+        std::vector<uint8_t> emb_dip(0x300u, 0u);
+        *reinterpret_cast<uint8_t***>(emb_dip.data() + 0x08u) = emb_rels_arr.data();
+        *reinterpret_cast<int32_t*>(emb_dip.data() + 0x14u)   = kCount;
 
         for (int32_t c = 0; c < kCount; ++c) {
             ctrys[c].assign(0x1600u, 0u);
@@ -1687,8 +1767,10 @@ bool RunTier2UnitTests() {
             *reinterpret_cast<uint8_t**>(ais[c].data() + 0x28u) = ctrys[c].data();
             ctrys[c][kOffMajor] = (c == 1) ? 1u : 0u; // c==1 major AI
         }
-        // c==2 at war
+        // c==2 at war, c==3 same faction as c==2, c==4 embargo only
         *reinterpret_cast<uint8_t**>(ctrys[2].data() + 0xF88u) = war_dip.data();
+        *reinterpret_cast<uint8_t**>(ctrys[3].data() + 0xF88u) = fac_dip.data();
+        *reinterpret_cast<uint8_t**>(ctrys[4].data() + 0xF88u) = emb_dip.data();
 
         *reinterpret_cast<uint8_t***>(gs_buf.data() + kOffGsCtry)        = ctry_ptrs.data();
         *reinterpret_cast<int32_t*>(gs_buf.data() + kOffGsCtry + 0x0Cu)  = kCount;
@@ -1744,7 +1826,31 @@ bool RunTier2UnitTests() {
                 return false;
             }
         }
+        // Phase v[3] mismatch (different count) MUST invalidate stale mask and fail open (all run)
+        if (PrepareAiDispatchMask(ai_ptrs.data(), static_cast<uint32_t>(kCount - 1), true)) {
+            printf("[FAIL] Tier2 E2E: phase v[3] accepted mismatched count\n");
+            ShutdownTier2();
+            return false;
+        }
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(kCount - 1); ++i) {
+            if (!ShouldRunAiDispatchIndex(i, true)) {
+                printf("[FAIL] Tier2 E2E: phase v[3] mismatch left stale mask active at %u\n", i);
+                ShutdownTier2();
+                return false;
+            }
+        }
         FinishAiDispatchMask(true);
+
+        // Verify SafeCountryIsAlliedWithWar: faction mate (c==3) is allied, embargo-only (c==4) is not
+        uint8_t wf[kCount]{};
+        wf[2] = 1u;
+        const uint64_t wfacs[1] = { 0xFAC1ULL };
+        if (!SafeCountryIsAlliedWithWar(ctrys[3].data(), wf, kCount, wfacs, 1u) ||
+            SafeCountryIsAlliedWithWar(ctrys[4].data(), wf, kCount, wfacs, 1u)) {
+            printf("[FAIL] Tier2 E2E: SafeCountryIsAlliedWithWar faction/embargo classification mismatch\n");
+            ShutdownTier2();
+            return false;
+        }
 
         // Verify Strategy 2 (CtryToAi) when ai no longer points to country, but country+0x1200 points to ai
         OnTier2SessionReset();
