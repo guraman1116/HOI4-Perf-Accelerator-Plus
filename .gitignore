@@ -7,3 +7,6 @@ src/build/
 *.obj
 .vs/
 build/
+launcher/publish/
+launcher/**/bin/
+launcher/**/obj/
