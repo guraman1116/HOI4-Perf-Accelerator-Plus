@@ -6,12 +6,16 @@ namespace Hoi4MpLauncher.Core.Settings;
 
 public sealed class LauncherSettings
 {
+    public const string DefaultManifestUrl =
+        "https://github.com/guraman1116/HOI4-Perf-Accelerator-Plus/releases/latest/download/manifest.json";
+    public const string DefaultCoreVersionTag = "v1.0.0";
+
     public string? ManualHoi4Directory { get; set; }
     public string SelectedPresetId { get; set; } = PresetIds.MpStandard;
     public bool ZstdPayloadEnabled { get; set; } = true;
     public string? LocalDllDirectory { get; set; }
-    public string ManifestUrl { get; set; } = string.Empty;
-    public string CoreVersionTag { get; set; } = "v1.2.0";
+    public string ManifestUrl { get; set; } = DefaultManifestUrl;
+    public string CoreVersionTag { get; set; } = DefaultCoreVersionTag;
     public Dictionary<string, Dictionary<string, string>> CustomOverrides { get; set; } =
         new(StringComparer.OrdinalIgnoreCase);
 }

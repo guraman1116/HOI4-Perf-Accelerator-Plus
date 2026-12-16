@@ -55,7 +55,7 @@ public sealed partial class MainViewModel : ObservableObject
     public Action<string>? RevealFileInExplorerAction { get; set; }
 
     // Header
-    [ObservableProperty] private string _coreVersionTag = "v1.2.0";
+    [ObservableProperty] private string _coreVersionTag = LauncherSettings.DefaultCoreVersionTag;
     [ObservableProperty] private string _coreShortHash = "--------";
     [ObservableProperty] private string _statusBannerText = "準備完了";
 
@@ -114,7 +114,7 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _hoi4Directory = string.Empty;
     [ObservableProperty] private string _workshopDirectory = string.Empty;
     [ObservableProperty] private string _localDllDirectory = string.Empty;
-    [ObservableProperty] private string _manifestUrl = string.Empty;
+    [ObservableProperty] private string _manifestUrl = LauncherSettings.DefaultManifestUrl;
     [ObservableProperty] private string _steamWrapSnippet = string.Empty;
     [ObservableProperty] private bool _isBusy;
     public bool IsNotBusy => !IsBusy;
@@ -149,8 +149,12 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void InitializeState()
     {
-        CoreVersionTag = string.IsNullOrWhiteSpace(_settings.CoreVersionTag) ? "v1.2.0" : _settings.CoreVersionTag;
-        ManifestUrl = _settings.ManifestUrl ?? string.Empty;
+        CoreVersionTag = string.IsNullOrWhiteSpace(_settings.CoreVersionTag)
+            ? LauncherSettings.DefaultCoreVersionTag
+            : _settings.CoreVersionTag;
+        ManifestUrl = string.IsNullOrWhiteSpace(_settings.ManifestUrl)
+            ? LauncherSettings.DefaultManifestUrl
+            : _settings.ManifestUrl;
         ZstdPayloadEnabled = _settings.ZstdPayloadEnabled;
 
         // 1. Hardware diagnosis
