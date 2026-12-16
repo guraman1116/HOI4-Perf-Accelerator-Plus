@@ -487,6 +487,25 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
+    char all_kill_json[512]{};
+    _snprintf_s(all_kill_json, sizeof(all_kill_json), _TRUNCATE,
+                "{\"size_of_image\":%u,\"pe_sha256\":\"%s\",\"force_disable_subsystems\":[\"ALL\"]}",
+                fp.size_of_image, hdr_hex);
+    sig_engine::OverrideTable ov_all{};
+    if (!ov_all.ParseFromString(all_kill_json, std::strlen(all_kill_json), fp, &pe) ||
+        !ov_all.IsSubsystemForceDisabled("render") ||
+        !ov_all.IsSubsystemForceDisabled("supply")) {
+        printf("[FAIL] OverrideTable case-insensitive \"ALL\" kill-switch failed\n");
+        return false;
+    }
+    hoi4_sigs::ApplyHoi4OverrideTable(pe, ov_all, s);
+    if (!hoi4_sigs::IsSubsystemForceDisabled("all") ||
+        !hoi4_sigs::IsSubsystemForceDisabled("render") ||
+        !hoi4_sigs::IsSubsystemForceDisabled("supply")) {
+        printf("[FAIL] hoi4_sigs::IsSubsystemForceDisabled case-insensitive \"ALL\" kill-switch failed\n");
+        return false;
+    }
+
     sig_engine::OverrideTable empty_ov{};
     hoi4_sigs::ApplyHoi4OverrideTable(pe, empty_ov, s);
     if (hoi4_sigs::IsSubsystemForceDisabled("supply")) {
