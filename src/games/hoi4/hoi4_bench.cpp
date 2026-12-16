@@ -469,8 +469,4 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
     fclose(fp);
 }
 
-uint64_t GetTotalHoursSimulated() noexcept {
-    return g_total_hours.load(std::memory_order_relaxed);
-}
-
 } // namespace hoi4_bench
