@@ -1,17 +1,20 @@
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
+
 #include "hoi4_save_accel.h"
 #include "hoi4_tier2.h"
-#include "async_commit_spool.h"
+#include "physfs_async_save_spool.h"
 #include "physfs_vfs_cache.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
+
 #include <atomic>
 #include <cstring>
 #include <string>
-#include <unordered_map>
-#include <vector>
+#include <utility>
 
 namespace hoi4_save {
 
@@ -49,48 +52,39 @@ using FnMoveFileExW       = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
 using FnDeleteFileW       = BOOL(WINAPI*)(LPCWSTR);
 using FnExitProcess       = void(WINAPI*)(UINT);
 
-struct SpoolWriteHandle {
-    std::wstring         target_path;
-    std::vector<uint8_t> buf;
-    uint64_t             pos = 0u;
-    bool                 overflowed = false;
-};
+ckit::save::PhysfsAsyncSaveSpool g_spool{8u};
 
-constexpr size_t kMaxSpoolSaveBytes = 512u * 1024u * 1024u;
+// Unified PhysFS hook state (used only when Tier 2 virtual VFS overlay is enabled,
+// so Tier 2 read-overlay and async save spool share a single set of PhysFS export hooks).
+std::atomic<bool>     g_unified_mode{false};
+std::atomic<bool>     g_unified_spool_active{false};
+std::atomic<bool>     g_tier2_vfs_ready{false};
+std::atomic<bool>     g_unified_vfs_barrier_registered{false};
+std::atomic<uint32_t> g_unified_hooks_installed{0u};
+bool                (*g_is_mp_active_fn)() noexcept = nullptr;
 
-eng::save::AsyncCommitSpool g_spool{8u};
-SRWLOCK                     g_handles_lock = SRWLOCK_INIT;
-std::unordered_map<const void*, SpoolWriteHandle*> g_handles;
-std::atomic<uint32_t>       g_active_handles{0u};
-std::atomic<uint32_t>       g_pending_commits{0u};
-std::atomic<uint64_t>       g_barrier_flushes{0u};
-std::atomic<bool>           g_active{false};
-std::atomic<bool>           g_tier2_vfs_ready{false};
-std::atomic<uint32_t>       g_hooks_installed{0u};
-bool                      (*g_is_mp_active_fn)() noexcept = nullptr;
-
-FnPhysfsOpenWrite   g_orig_open_write   = nullptr;
+FnPhysfsOpenWrite   g_orig_open_write    = nullptr;
 FnPhysfsDoOpenWrite g_orig_do_open_write = nullptr;
-FnPhysfsWriteBytes  g_orig_write_bytes  = nullptr;
-FnPhysfsWrite       g_orig_write        = nullptr;
-FnPhysfsFlush       g_orig_flush        = nullptr;
-FnPhysfsTell        g_orig_tell         = nullptr;
-FnPhysfsSeek        g_orig_seek         = nullptr;
-FnPhysfsFileLength  g_orig_file_length  = nullptr;
-FnPhysfsClose       g_orig_close        = nullptr;
-FnPhysfsGetWriteDir g_get_write_dir     = nullptr;
-FnPhysfsOpenRead    g_orig_open_read    = nullptr;
-FnPhysfsReadBytes   g_orig_read_bytes   = nullptr;
-FnPhysfsRead        g_orig_read         = nullptr;
-FnPhysfsEof         g_orig_eof          = nullptr;
-FnPhysfsOpenAppend  g_orig_open_append  = nullptr;
-FnPhysfsDelete      g_orig_delete       = nullptr;
-FnPhysfsStat        g_orig_stat         = nullptr;
-FnPhysfsExists      g_orig_exists       = nullptr;
-FnPhysfsEnumerate   g_orig_enumerate    = nullptr;
-FnPhysfsEnumFiles   g_orig_enum_files   = nullptr;
-FnPhysfsFreeList    g_orig_free_list    = nullptr;
-FnPhysfsDeinit      g_orig_deinit       = nullptr;
+FnPhysfsWriteBytes  g_orig_write_bytes   = nullptr;
+FnPhysfsWrite       g_orig_write         = nullptr;
+FnPhysfsFlush       g_orig_flush         = nullptr;
+FnPhysfsTell        g_orig_tell          = nullptr;
+FnPhysfsSeek        g_orig_seek          = nullptr;
+FnPhysfsFileLength  g_orig_file_length   = nullptr;
+FnPhysfsClose       g_orig_close         = nullptr;
+FnPhysfsGetWriteDir g_get_write_dir      = nullptr;
+FnPhysfsOpenRead    g_orig_open_read     = nullptr;
+FnPhysfsReadBytes   g_orig_read_bytes    = nullptr;
+FnPhysfsRead        g_orig_read          = nullptr;
+FnPhysfsEof         g_orig_eof           = nullptr;
+FnPhysfsOpenAppend  g_orig_open_append   = nullptr;
+FnPhysfsDelete      g_orig_delete        = nullptr;
+FnPhysfsStat        g_orig_stat          = nullptr;
+FnPhysfsExists      g_orig_exists        = nullptr;
+FnPhysfsEnumerate   g_orig_enumerate     = nullptr;
+FnPhysfsEnumFiles   g_orig_enum_files    = nullptr;
+FnPhysfsFreeList    g_orig_free_list     = nullptr;
+FnPhysfsDeinit      g_orig_deinit        = nullptr;
 thread_local bool   t_tier2_enum_injected = false;
 std::atomic<FnMoveFileExW> g_orig_move_file_ex_w{nullptr};
 std::atomic<FnDeleteFileW> g_orig_delete_file_w{nullptr};
@@ -100,77 +94,13 @@ inline char ToLowerAscii(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
 }
 
-bool ContainsSaveGamesAscii(const char* s) noexcept {
-    if (!s || !s[0]) return true; // Empty/root enum may list save games dir
-    if ((s[0] == '/' || s[0] == '\\') && s[1] == '\0') return true;
-    static constexpr char kNeedle[] = "save games";
-    constexpr size_t kN = sizeof(kNeedle) - 1u;
-    for (const char* p = s; *p; ++p) {
-        size_t k = 0u;
-        while (k < kN && p[k] && ToLowerAscii(p[k]) == kNeedle[k]) ++k;
-        if (k == kN) return true;
-    }
-    return false;
-}
-
-bool ContainsSaveGamesWide(LPCWSTR s) noexcept {
-    if (!s) return false;
-    static constexpr char kNeedle[] = "save games";
-    constexpr size_t kN = sizeof(kNeedle) - 1u;
-    for (const wchar_t* p = s; *p; ++p) {
-        size_t k = 0u;
-        while (k < kN && p[k]) {
-            wchar_t wc = p[k];
-            if (wc >= L'A' && wc <= L'Z') wc = static_cast<wchar_t>(wc + 32);
-            if (wc != static_cast<wchar_t>(kNeedle[k])) break;
-            ++k;
-        }
-        if (k == kN) return true;
-    }
-    return false;
-}
-
-bool Utf8ToWide(const char* src, std::wstring& out) {
+bool WideToUtf8(const wchar_t* src, std::string& out) {
     out.clear();
     if (!src || !src[0]) return false;
-    const int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, nullptr, 0);
+    const int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, nullptr, 0, nullptr, nullptr);
     if (n <= 1) return false;
     out.resize(static_cast<size_t>(n - 1));
-    return MultiByteToWideChar(CP_UTF8, 0, src, -1, out.data(), n) == n;
-}
-
-bool BuildTargetSavePathW(const char* write_dir, const char* rel_fname, std::wstring& out) {
-    std::wstring wdir, wrel;
-    if (!Utf8ToWide(write_dir, wdir) || !Utf8ToWide(rel_fname, wrel)) return false;
-    for (wchar_t& ch : wdir) {
-        if (ch == L'/') ch = L'\\';
-    }
-    while (!wdir.empty() && wdir.back() == L'\\') wdir.pop_back();
-    size_t start = 0u;
-    while (start < wrel.size() && (wrel[start] == L'/' || wrel[start] == L'\\')) ++start;
-    if (start >= wrel.size()) return false;
-    std::wstring norm_rel = wrel.substr(start);
-    for (wchar_t& ch : norm_rel) {
-        if (ch == L'/') ch = L'\\';
-    }
-    out = wdir + L'\\' + norm_rel;
-    return !out.empty();
-}
-
-void EnsureParentDirExistsW(const std::wstring& file_path) {
-    const size_t slash = file_path.rfind(L'\\');
-    if (slash == std::wstring::npos || slash <= 2u) return;
-    std::wstring dir = file_path.substr(0u, slash);
-    CreateDirectoryW(dir.c_str(), nullptr);
-}
-
-SpoolWriteHandle* LookupSpoolHandle(const void* file) noexcept {
-    if (!file || g_active_handles.load(std::memory_order_acquire) == 0u) return nullptr;
-    AcquireSRWLockShared(&g_handles_lock);
-    auto it = g_handles.find(file);
-    SpoolWriteHandle* h = (it != g_handles.end()) ? it->second : nullptr;
-    ReleaseSRWLockShared(&g_handles_lock);
-    return h;
+    return WideCharToMultiByte(CP_UTF8, 0, src, -1, out.data(), n, nullptr, nullptr) == n;
 }
 
 void* ResolveHostExportByNameOrPrefix(uintptr_t host_base,
@@ -183,12 +113,16 @@ void* ResolveHostExportByNameOrPrefix(uintptr_t host_base,
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
             host_base + static_cast<size_t>(dos->e_lfanew));
         if (nt->Signature != IMAGE_NT_SIGNATURE ||
-            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return nullptr;
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+            return nullptr;
+        }
         const uint32_t img_sz = nt->OptionalHeader.SizeOfImage;
         const auto& dd = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
         if (!dd.VirtualAddress || dd.Size < sizeof(IMAGE_EXPORT_DIRECTORY) ||
-            dd.VirtualAddress >= img_sz) return nullptr;
-        const auto* exp = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(host_base + dd.VirtualAddress);
+            dd.VirtualAddress >= img_sz) {
+            return nullptr;
+        }
+        const auto* exp   = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(host_base + dd.VirtualAddress);
         const auto* names = reinterpret_cast<const uint32_t*>(host_base + exp->AddressOfNames);
         const auto* ords  = reinterpret_cast<const uint16_t*>(host_base + exp->AddressOfNameOrdinals);
         const auto* funcs = reinterpret_cast<const uint32_t*>(host_base + exp->AddressOfFunctions);
@@ -199,11 +133,11 @@ void* ResolveHostExportByNameOrPrefix(uintptr_t host_base,
             const uint32_t nrva = names[i];
             if (!nrva || nrva >= img_sz) continue;
             const char* sym = reinterpret_cast<const char*>(host_base + nrva);
-            bool eq = (plain && std::strcmp(sym, plain) == 0) ||
-                      (mangled_prefix && std::strncmp(sym, mangled_prefix, mlen) == 0);
+            const bool eq = (plain && std::strcmp(sym, plain) == 0) ||
+                            (mangled_prefix && std::strncmp(sym, mangled_prefix, mlen) == 0);
             if (!eq) continue;
             ++matches;
-            if (matches > 1u) return nullptr; // Fail closed on overloaded export
+            if (matches > 1u) return nullptr;
             const uint16_t ord = ords[i];
             if (ord >= exp->NumberOfFunctions) return nullptr;
             const uint32_t frva = funcs[ord];
@@ -227,65 +161,6 @@ bool InstallExportHook(const char* name, void* target, void* detour, void** out_
         name, addr, near_len, abs_len ? abs_len : 14u, detour, out_orig) && (*out_orig != nullptr);
 }
 
-void* __fastcall DetourPhysfsOpenWrite(const char* fname) {
-    const bool mp_active = g_is_mp_active_fn ? g_is_mp_active_fn() : false;
-    if (g_active.load(std::memory_order_acquire) &&
-        fname && g_get_write_dir &&
-        !mp_active &&
-        IsLocalHoi4SavePath(fname)) {
-        const char* wdir = g_get_write_dir();
-        std::wstring full_target;
-        if (wdir && wdir[0] && BuildTargetSavePathW(wdir, fname, full_target)) {
-            EnsureParentDirExistsW(full_target);
-            auto* h = new (std::nothrow) SpoolWriteHandle();
-            if (h) {
-                h->target_path = std::move(full_target);
-                h->buf.reserve(4u * 1024u * 1024u);
-                AcquireSRWLockExclusive(&g_handles_lock);
-                g_handles.emplace(h, h);
-                g_active_handles.fetch_add(1u, std::memory_order_release);
-                ReleaseSRWLockExclusive(&g_handles_lock);
-                return static_cast<void*>(h);
-            }
-        }
-    }
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
-        FlushSaveSpoolBarrier();
-    }
-    return g_orig_open_write(fname);
-}
-
-// HOI4 compiles PHYSFS_openWrite as `xor edx, edx; jmp doOpenWrite` and PHYSFS_openAppend as `mov edx, 1; jmp doOpenWrite`.
-void* __fastcall DetourPhysfsDoOpenWrite(const char* fname, int appending) {
-    if (appending == 0) {
-        const bool mp_active = g_is_mp_active_fn ? g_is_mp_active_fn() : false;
-        if (g_active.load(std::memory_order_acquire) &&
-            fname && g_get_write_dir &&
-            !mp_active &&
-            IsLocalHoi4SavePath(fname)) {
-            const char* wdir = g_get_write_dir();
-            std::wstring full_target;
-            if (wdir && wdir[0] && BuildTargetSavePathW(wdir, fname, full_target)) {
-                EnsureParentDirExistsW(full_target);
-                auto* h = new (std::nothrow) SpoolWriteHandle();
-                if (h) {
-                    h->target_path = std::move(full_target);
-                    h->buf.reserve(4u * 1024u * 1024u);
-                    AcquireSRWLockExclusive(&g_handles_lock);
-                    g_handles.emplace(h, h);
-                    g_active_handles.fetch_add(1u, std::memory_order_release);
-                    ReleaseSRWLockExclusive(&g_handles_lock);
-                    return static_cast<void*>(h);
-                }
-            }
-        }
-    }
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
-        FlushSaveSpoolBarrier();
-    }
-    return g_orig_do_open_write(fname, appending);
-}
-
 void* DecodeTailJmpDoOpenWrite(void* open_write_fn) noexcept {
     if (!open_write_fn) return nullptr;
     __try {
@@ -302,43 +177,68 @@ void* DecodeTailJmpDoOpenWrite(void* open_write_fn) noexcept {
     }
 }
 
+void* TryOpenUnifiedSpool(const char* fname) {
+    const bool mp_active = g_is_mp_active_fn ? g_is_mp_active_fn() : false;
+    if (g_unified_spool_active.load(std::memory_order_acquire) &&
+        fname && g_get_write_dir && !mp_active && IsLocalHoi4SavePath(fname)) {
+        const char* wdir = g_get_write_dir();
+        if (wdir && wdir[0]) {
+            return g_spool.OpenSpoolHandle(wdir, fname);
+        }
+    }
+    return nullptr;
+}
+
+void MaybeUnifiedBarrierAscii(const char* fname) noexcept {
+    if (g_spool.HasPendingCommits() &&
+        ckit::save::PhysfsAsyncSaveSpool::ContainsSaveGamesAscii(fname)) {
+        FlushSaveSpoolBarrier();
+    }
+}
+
+void MaybeUnifiedBarrierWide(LPCWSTR wpath) noexcept {
+    if (g_spool.HasPendingCommits() &&
+        ckit::save::PhysfsAsyncSaveSpool::ContainsSaveGamesWide(wpath)) {
+        FlushSaveSpoolBarrier();
+    }
+}
+
+void* __fastcall DetourPhysfsOpenWrite(const char* fname) {
+    if (void* h = TryOpenUnifiedSpool(fname)) {
+        return h;
+    }
+    MaybeUnifiedBarrierAscii(fname);
+    return g_orig_open_write(fname);
+}
+
+// HOI4 compiles PHYSFS_openWrite as `xor edx, edx; jmp doOpenWrite` and PHYSFS_openAppend as `mov edx, 1; jmp doOpenWrite`.
+void* __fastcall DetourPhysfsDoOpenWrite(const char* fname, int appending) {
+    if (appending == 0) {
+        if (void* h = TryOpenUnifiedSpool(fname)) {
+            return h;
+        }
+    }
+    MaybeUnifiedBarrierAscii(fname);
+    return g_orig_do_open_write(fname, appending);
+}
+
 int64_t __fastcall DetourPhysfsWriteBytes(void* file, const void* buf, uint64_t len) {
-    if (SpoolWriteHandle* h = LookupSpoolHandle(file)) {
-        if (len == 0u) return 0;
-        if (!buf || h->overflowed) return -1;
-        const uint64_t end_pos = h->pos + len;
-        if (end_pos < h->pos || end_pos > kMaxSpoolSaveBytes) {
-            h->overflowed = true;
-            return -1;
-        }
-        try {
-            if (end_pos > h->buf.size()) {
-                h->buf.resize(static_cast<size_t>(end_pos));
-            }
-            std::memcpy(h->buf.data() + static_cast<size_t>(h->pos), buf, static_cast<size_t>(len));
-            h->pos = end_pos;
-            return static_cast<int64_t>(len);
-        } catch (...) {
-            h->overflowed = true;
-            return -1;
-        }
+    if (g_spool.IsSpoolHandle(file)) {
+        return g_spool.WriteBytes(file, buf, len);
     }
     return g_orig_write_bytes(file, buf, len);
 }
 
 int64_t __fastcall DetourPhysfsWrite(void* file, const void* buf, uint32_t obj_sz, uint32_t obj_cnt) {
-    if (SpoolWriteHandle* h = LookupSpoolHandle(file)) {
-        if (obj_sz == 0u || obj_cnt == 0u) return 0;
-        const uint64_t total = static_cast<uint64_t>(obj_sz) * static_cast<uint64_t>(obj_cnt);
-        const int64_t written = DetourPhysfsWriteBytes(file, buf, total);
-        return (written == static_cast<int64_t>(total)) ? static_cast<int64_t>(obj_cnt) : -1;
+    if (g_spool.IsSpoolHandle(file)) {
+        return g_spool.WriteObjects(file, buf, obj_sz, obj_cnt);
     }
     return g_orig_write(file, buf, obj_sz, obj_cnt);
 }
 
 int __fastcall DetourPhysfsFlush(void* file) {
     if (hoi4_tier2::IsVirtualReadHandle(file)) return 1;
-    if (LookupSpoolHandle(file)) return 1;
+    if (g_spool.IsSpoolHandle(file)) return g_spool.FlushHandle(file);
     return g_orig_flush(file);
 }
 
@@ -346,8 +246,8 @@ int64_t __fastcall DetourPhysfsTell(void* file) {
     if (hoi4_tier2::IsVirtualReadHandle(file)) {
         return hoi4_tier2::VfsTell(file);
     }
-    if (SpoolWriteHandle* h = LookupSpoolHandle(file)) {
-        return static_cast<int64_t>(h->pos);
+    if (g_spool.IsSpoolHandle(file)) {
+        return g_spool.TellHandle(file);
     }
     return g_orig_tell(file);
 }
@@ -356,17 +256,8 @@ int __fastcall DetourPhysfsSeek(void* file, uint64_t pos) {
     if (hoi4_tier2::IsVirtualReadHandle(file)) {
         return hoi4_tier2::VfsSeek(file, pos);
     }
-    if (SpoolWriteHandle* h = LookupSpoolHandle(file)) {
-        if (pos > kMaxSpoolSaveBytes) return 0;
-        try {
-            if (pos > h->buf.size()) {
-                h->buf.resize(static_cast<size_t>(pos), 0u);
-            }
-            h->pos = pos;
-            return 1;
-        } catch (...) {
-            return 0;
-        }
+    if (g_spool.IsSpoolHandle(file)) {
+        return g_spool.SeekHandle(file, pos);
     }
     return g_orig_seek(file, pos);
 }
@@ -375,8 +266,8 @@ int64_t __fastcall DetourPhysfsFileLength(void* file) {
     if (hoi4_tier2::IsVirtualReadHandle(file)) {
         return hoi4_tier2::VfsFileLength(file);
     }
-    if (SpoolWriteHandle* h = LookupSpoolHandle(file)) {
-        return static_cast<int64_t>(h->buf.size());
+    if (g_spool.IsSpoolHandle(file)) {
+        return g_spool.FileLengthHandle(file);
     }
     return g_orig_file_length(file);
 }
@@ -385,42 +276,10 @@ int __fastcall DetourPhysfsClose(void* file) {
     if (hoi4_tier2::IsVirtualReadHandle(file)) {
         return hoi4_tier2::VfsClose(file);
     }
-    SpoolWriteHandle* h = nullptr;
-    if (file && g_active_handles.load(std::memory_order_acquire) != 0u) {
-        AcquireSRWLockExclusive(&g_handles_lock);
-        auto it = g_handles.find(file);
-        if (it != g_handles.end()) {
-            h = it->second;
-            g_handles.erase(it);
-            g_active_handles.fetch_sub(1u, std::memory_order_release);
-        }
-        ReleaseSRWLockExclusive(&g_handles_lock);
+    if (g_spool.IsSpoolHandle(file)) {
+        return g_spool.CloseSpoolHandle(file);
     }
-    if (!h) {
-        return g_orig_close(file);
-    }
-
-    bool ok = false;
-    if (!h->overflowed) {
-        eng::save::ShardedSavePayload payload{};
-        payload.shards.resize(1u);
-        payload.shards[0].bytes       = std::move(h->buf);
-        payload.shards[0].start_index = 0u;
-        payload.shards[0].end_index   = 1u;
-
-        eng::save::SaveCommitRequest req{};
-        req.target_path = std::move(h->target_path);
-        req.payload     = std::move(payload);
-        req.mode        = eng::save::SaveCommitMode::AsyncBackground;
-        g_pending_commits.fetch_add(1u, std::memory_order_acq_rel);
-        req.on_complete = [](bool, uint64_t) {
-            g_pending_commits.fetch_sub(1u, std::memory_order_release);
-        };
-        // AsyncCommitSpool::submit invokes on_complete(false, 0) on every failure path.
-        ok = g_spool.submit(std::move(req));
-    }
-    delete h;
-    return ok ? 1 : 0;
+    return g_orig_close(file);
 }
 
 void* __fastcall DetourPhysfsOpenRead(const char* fname) {
@@ -429,9 +288,7 @@ void* __fastcall DetourPhysfsOpenRead(const char* fname) {
             return vh;
         }
     }
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierAscii(fname);
     return g_orig_open_read(fname);
 }
 
@@ -457,16 +314,12 @@ int __fastcall DetourPhysfsEof(void* file) {
 }
 
 void* __fastcall DetourPhysfsOpenAppend(const char* fname) {
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierAscii(fname);
     return g_orig_open_append(fname);
 }
 
 int __fastcall DetourPhysfsDelete(const char* fname) {
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierAscii(fname);
     return g_orig_delete(fname);
 }
 
@@ -474,9 +327,7 @@ int __fastcall DetourPhysfsStat(const char* fname, void* st) {
     if (g_tier2_vfs_ready.load(std::memory_order_acquire) && hoi4_tier2::IsVirtualVfsPath(fname)) {
         return hoi4_tier2::VfsStat(fname, st);
     }
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierAscii(fname);
     return g_orig_stat(fname, st);
 }
 
@@ -484,9 +335,7 @@ int __fastcall DetourPhysfsExists(const char* fname) {
     if (g_tier2_vfs_ready.load(std::memory_order_acquire) && hoi4_tier2::IsVirtualVfsPath(fname)) {
         return hoi4_tier2::VfsExists(fname);
     }
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(fname)) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierAscii(fname);
     return g_orig_exists(fname);
 }
 
@@ -512,9 +361,7 @@ int __fastcall Tier2EnumWrapCb(void* data, const char* origdir, const char* fnam
 }
 
 int __fastcall DetourPhysfsEnumerate(const char* dir, void* cb, void* data) {
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(dir)) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierAscii(dir);
     const char* vname = (cb && g_tier2_vfs_ready.load(std::memory_order_acquire))
         ? hoi4_tier2::GetVirtualFileNameForDir(dir) : nullptr;
     if (vname) {
@@ -535,9 +382,7 @@ int __fastcall DetourPhysfsEnumerate(const char* dir, void* cb, void* data) {
 }
 
 char** __fastcall DetourPhysfsEnumFiles(const char* dir) {
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u && ContainsSaveGamesAscii(dir)) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierAscii(dir);
     const bool want_inject = g_tier2_vfs_ready.load(std::memory_order_acquire) &&
                              (hoi4_tier2::GetVirtualFileNameForDir(dir) != nullptr);
     const bool prev_flag = t_tier2_enum_injected;
@@ -571,25 +416,20 @@ int __fastcall DetourPhysfsDeinit() {
 }
 
 BOOL WINAPI DetourMoveFileExW(LPCWSTR lpExisting, LPCWSTR lpNew, DWORD dwFlags) {
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u &&
-        (ContainsSaveGamesWide(lpExisting) || ContainsSaveGamesWide(lpNew))) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierWide(lpExisting);
+    MaybeUnifiedBarrierWide(lpNew);
     const FnMoveFileExW orig = g_orig_move_file_ex_w.load(std::memory_order_acquire);
     return orig ? orig(lpExisting, lpNew, dwFlags) : FALSE;
 }
 
 BOOL WINAPI DetourDeleteFileW(LPCWSTR lpFileName) {
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u &&
-        ContainsSaveGamesWide(lpFileName)) {
-        FlushSaveSpoolBarrier();
-    }
+    MaybeUnifiedBarrierWide(lpFileName);
     const FnDeleteFileW orig = g_orig_delete_file_w.load(std::memory_order_acquire);
     return orig ? orig(lpFileName) : FALSE;
 }
 
 void WINAPI DetourExitProcess(UINT uExitCode) {
-    g_active.store(false, std::memory_order_release);
+    g_unified_spool_active.store(false, std::memory_order_release);
     FlushSaveSpoolBarrier();
     const FnExitProcess orig = g_orig_exit_process.load(std::memory_order_acquire);
     if (orig) {
@@ -633,34 +473,51 @@ bool IsLocalHoi4SavePath(const char* fname) noexcept {
 }
 
 bool IsSpoolHandle(const void* file) noexcept {
-    return LookupSpoolHandle(file) != nullptr;
+    return g_spool.IsSpoolHandle(file);
 }
 
 bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     if ((!cfg.async_save_spool && !cfg.enable_tier2_vfs) || !host_base) return false;
-    g_is_mp_active_fn = cfg.is_mp_active_fn;
 
-    void* p_open_write   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openWrite",   "?PHYSFS_openWrite@@");
-    void* p_write_bytes  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_writeBytes",  "?PHYSFS_writeBytes@@");
-    void* p_write        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_write",       "?PHYSFS_write@@");
-    void* p_flush        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_flush",       "?PHYSFS_flush@@");
-    void* p_tell         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_tell",        "?PHYSFS_tell@@");
-    void* p_seek         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_seek",        "?PHYSFS_seek@@");
-    void* p_file_len     = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_fileLength",  "?PHYSFS_fileLength@@");
-    void* p_close        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_close",       "?PHYSFS_close@@");
-    void* p_get_wdir     = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_getWriteDir", "?PHYSFS_getWriteDir@@");
-    void* p_open_read    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openRead",    "?PHYSFS_openRead@@");
-    void* p_read_bytes   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_readBytes",   "?PHYSFS_readBytes@@");
-    void* p_read         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_read",        "?PHYSFS_read@@");
-    void* p_eof          = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_eof",         "?PHYSFS_eof@@");
-    void* p_open_append  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openAppend",  "?PHYSFS_openAppend@@");
-    void* p_delete       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_delete",      "?PHYSFS_delete@@");
-    void* p_stat         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_stat",        "?PHYSFS_stat@@");
-    void* p_exists       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_exists",      "?PHYSFS_exists@@");
-    void* p_enumerate    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerate",   "?PHYSFS_enumerate@@");
+    if (!cfg.enable_tier2_vfs) {
+        ckit::save::PhysfsAsyncSaveSpoolConfig sp_cfg{};
+        sp_cfg.max_queue_depth              = 8u;
+        sp_cfg.max_spool_bytes              = 512u * 1024u * 1024u;
+        sp_cfg.initial_reserve_bytes        = 4u * 1024u * 1024u;
+        sp_cfg.hook_win32_file_barriers     = true;
+        sp_cfg.install_exit_process_barrier = true;
+        sp_cfg.register_vfs_save_barrier    = true;
+        sp_cfg.flush_before_open_write      = false;
+        sp_cfg.should_spool_path            = &IsLocalHoi4SavePath;
+        sp_cfg.is_bypass_active             = cfg.is_mp_active_fn;
+        return g_spool.InstallHooks(host_base, sp_cfg);
+    }
+
+    g_unified_mode.store(true, std::memory_order_release);
+    g_is_mp_active_fn = cfg.is_mp_active_fn;
+    g_spool.ConfigureLimits(512u * 1024u * 1024u, 4u * 1024u * 1024u);
+
+    void* p_open_write   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openWrite",      "?PHYSFS_openWrite@@");
+    void* p_write_bytes  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_writeBytes",     "?PHYSFS_writeBytes@@");
+    void* p_write        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_write",          "?PHYSFS_write@@");
+    void* p_flush        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_flush",          "?PHYSFS_flush@@");
+    void* p_tell         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_tell",           "?PHYSFS_tell@@");
+    void* p_seek         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_seek",           "?PHYSFS_seek@@");
+    void* p_file_len     = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_fileLength",     "?PHYSFS_fileLength@@");
+    void* p_close        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_close",          "?PHYSFS_close@@");
+    void* p_get_wdir     = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_getWriteDir",    "?PHYSFS_getWriteDir@@");
+    void* p_open_read    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openRead",       "?PHYSFS_openRead@@");
+    void* p_read_bytes   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_readBytes",      "?PHYSFS_readBytes@@");
+    void* p_read         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_read",           "?PHYSFS_read@@");
+    void* p_eof          = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_eof",            "?PHYSFS_eof@@");
+    void* p_open_append  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_openAppend",     "?PHYSFS_openAppend@@");
+    void* p_delete       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_delete",         "?PHYSFS_delete@@");
+    void* p_stat         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_stat",           "?PHYSFS_stat@@");
+    void* p_exists       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_exists",         "?PHYSFS_exists@@");
+    void* p_enumerate    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerate",      "?PHYSFS_enumerate@@");
     void* p_enum_files   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerateFiles", "?PHYSFS_enumerateFiles@@");
-    void* p_free_list    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_freeList",    "?PHYSFS_freeList@@");
-    void* p_deinit       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_deinit",      "?PHYSFS_deinit@@");
+    void* p_free_list    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_freeList",       "?PHYSFS_freeList@@");
+    void* p_deinit       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_deinit",         "?PHYSFS_deinit@@");
 
     uint32_t hooks = 0u;
     void* orig = nullptr;
@@ -714,19 +571,17 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     if (p_open_read && InstallExportHook("PHYSFS_openRead(PhysfsLayer)", p_open_read, reinterpret_cast<void*>(&DetourPhysfsOpenRead), &orig)) {
         g_orig_open_read = reinterpret_cast<FnPhysfsOpenRead>(orig); ++hooks;
     }
-    if (cfg.enable_tier2_vfs) {
-        if (p_read_bytes && InstallExportHook("PHYSFS_readBytes(Tier2Vfs)", p_read_bytes, reinterpret_cast<void*>(&DetourPhysfsReadBytes), &orig)) {
-            g_orig_read_bytes = reinterpret_cast<FnPhysfsReadBytes>(orig); ++hooks;
-        }
-        if (p_read && InstallExportHook("PHYSFS_read(Tier2Vfs)", p_read, reinterpret_cast<void*>(&DetourPhysfsRead), &orig)) {
-            g_orig_read = reinterpret_cast<FnPhysfsRead>(orig); ++hooks;
-        }
-        if (p_eof && InstallExportHook("PHYSFS_eof(Tier2Vfs)", p_eof, reinterpret_cast<void*>(&DetourPhysfsEof), &orig)) {
-            g_orig_eof = reinterpret_cast<FnPhysfsEof>(orig); ++hooks;
-        }
-        if (p_free_list && InstallExportHook("PHYSFS_freeList(Tier2Vfs)", p_free_list, reinterpret_cast<void*>(&DetourPhysfsFreeList), &orig)) {
-            g_orig_free_list = reinterpret_cast<FnPhysfsFreeList>(orig); ++hooks;
-        }
+    if (p_read_bytes && InstallExportHook("PHYSFS_readBytes(Tier2Vfs)", p_read_bytes, reinterpret_cast<void*>(&DetourPhysfsReadBytes), &orig)) {
+        g_orig_read_bytes = reinterpret_cast<FnPhysfsReadBytes>(orig); ++hooks;
+    }
+    if (p_read && InstallExportHook("PHYSFS_read(Tier2Vfs)", p_read, reinterpret_cast<void*>(&DetourPhysfsRead), &orig)) {
+        g_orig_read = reinterpret_cast<FnPhysfsRead>(orig); ++hooks;
+    }
+    if (p_eof && InstallExportHook("PHYSFS_eof(Tier2Vfs)", p_eof, reinterpret_cast<void*>(&DetourPhysfsEof), &orig)) {
+        g_orig_eof = reinterpret_cast<FnPhysfsEof>(orig); ++hooks;
+    }
+    if (p_free_list && InstallExportHook("PHYSFS_freeList(Tier2Vfs)", p_free_list, reinterpret_cast<void*>(&DetourPhysfsFreeList), &orig)) {
+        g_orig_free_list = reinterpret_cast<FnPhysfsFreeList>(orig); ++hooks;
     }
     if (spool_ready && !hooked_do_open && p_open_append && InstallExportHook("PHYSFS_openAppend(SaveBarrier)", p_open_append, reinterpret_cast<void*>(&DetourPhysfsOpenAppend), &orig)) {
         g_orig_open_append = reinterpret_cast<FnPhysfsOpenAppend>(orig); ++hooks;
@@ -751,7 +606,6 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     }
 
     if (spool_ready) {
-        // Win32 IAT barriers on MoveFileExW & DeleteFileW for atomic temp->final save renames
         {
             const uintptr_t slot = eng::patch::ResolveIatSlotSafe(host_base, "kernel32.dll", "MoveFileExW");
             void* pre = nullptr;
@@ -778,7 +632,6 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
                 }
             }
         }
-        // Drain queued saves before ExitProcess terminates the spool worker thread.
         {
             const uintptr_t slot = eng::patch::ResolveIatSlotSafe(host_base, "kernel32.dll", "ExitProcess");
             void* pre = nullptr;
@@ -794,10 +647,10 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
         }
 
         ckit::vfs::SetSaveGamesBarrierCallback(&FlushSaveSpoolBarrier);
+        g_unified_vfs_barrier_registered.store(true, std::memory_order_release);
     }
 
     const bool tier2_vfs_ready =
-        cfg.enable_tier2_vfs &&
         g_orig_open_read != nullptr &&
         (g_orig_read_bytes != nullptr || g_orig_read != nullptr) &&
         g_orig_eof != nullptr &&
@@ -809,41 +662,45 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
         g_orig_exists != nullptr &&
         (g_orig_enumerate != nullptr || (g_orig_enum_files != nullptr && g_orig_free_list != nullptr));
     g_tier2_vfs_ready.store(tier2_vfs_ready, std::memory_order_release);
-    if (cfg.enable_tier2_vfs && !tier2_vfs_ready) {
+    if (!tier2_vfs_ready) {
         hoi4_tier2::SetVfsHooksReady(false);
     }
 
-    g_hooks_installed.store(hooks, std::memory_order_release);
-    g_active.store(spool_ready, std::memory_order_release);
+    g_unified_hooks_installed.store(hooks, std::memory_order_release);
+    g_unified_spool_active.store(spool_ready, std::memory_order_release);
     return spool_ready || tier2_vfs_ready;
 }
 
 void FlushSaveSpoolBarrier() noexcept {
-    if (g_pending_commits.load(std::memory_order_acquire) != 0u) {
-        g_barrier_flushes.fetch_add(1u, std::memory_order_relaxed);
-    }
-    g_spool.barrier_flush();
+    g_spool.FlushBarrier();
 }
 
 void ShutdownSaveAccel(bool process_terminating) noexcept {
-    g_active.store(false, std::memory_order_release);
+    g_unified_spool_active.store(false, std::memory_order_release);
     g_tier2_vfs_ready.store(false, std::memory_order_release);
-    ckit::vfs::SetSaveGamesBarrierCallback(nullptr);
-    g_spool.shutdown(process_terminating);
+    if (g_unified_vfs_barrier_registered.exchange(false, std::memory_order_acq_rel)) {
+        ckit::vfs::SetSaveGamesBarrierCallback(nullptr);
+    }
+    g_spool.Shutdown(process_terminating);
 }
 
 SaveAccelStats GetSaveAccelStats() noexcept {
+    const auto st = g_spool.Stats();
     SaveAccelStats out{};
-    out.hooks_installed = g_hooks_installed.load(std::memory_order_relaxed);
-    out.active          = g_active.load(std::memory_order_acquire) || (out.hooks_installed > 0u);
-    out.barrier_flushes = g_barrier_flushes.load(std::memory_order_relaxed);
-    const auto t = g_spool.telemetry();
-    out.commits_submitted   = t.jobs_submitted;
-    out.commits_completed   = t.jobs_completed;
-    out.commits_failed      = t.jobs_failed;
-    out.last_raw_bytes      = t.last_raw_bytes;
-    out.last_handoff_us     = t.last_handoff_us;
-    out.last_disk_commit_us = t.last_disk_commit_us;
+    if (g_unified_mode.load(std::memory_order_acquire)) {
+        out.active          = g_unified_spool_active.load(std::memory_order_acquire) || st.active;
+        out.hooks_installed = g_unified_hooks_installed.load(std::memory_order_relaxed);
+    } else {
+        out.active          = st.active;
+        out.hooks_installed = st.hooks_installed;
+    }
+    out.commits_submitted   = st.commits_submitted;
+    out.commits_completed   = st.commits_completed;
+    out.commits_failed      = st.commits_failed;
+    out.barrier_flushes     = st.barrier_flushes;
+    out.last_raw_bytes      = st.last_raw_bytes;
+    out.last_handoff_us     = st.last_handoff_us;
+    out.last_disk_commit_us = st.last_disk_commit_us;
     return out;
 }
 
@@ -873,50 +730,40 @@ bool RunSaveSpoolBarrierUnitTest() {
     const DWORD dlen = GetTempPathW(MAX_PATH, tmp_dir);
     if (dlen == 0u || dlen >= MAX_PATH - 64u) return false;
 
-    const std::wstring target_path =
-        std::wstring(tmp_dir) + L"hoi4_save_barrier_test_" +
-        std::to_wstring(GetCurrentProcessId()) + L".hoi4";
+    std::string tmp_dir_utf8;
+    if (!WideToUtf8(tmp_dir, tmp_dir_utf8)) return false;
+
+    const std::string rel_name =
+        "hoi4_save_barrier_test_" + std::to_string(GetCurrentProcessId()) + ".hoi4";
+    std::wstring target_path;
+    if (!ckit::save::PhysfsAsyncSaveSpool::NormalizeUtf8SavePathW(
+            tmp_dir_utf8.c_str(), rel_name.c_str(), target_path)) {
+        return false;
+    }
     DeleteFileW(target_path.c_str());
 
     static constexpr char kExpected[] = "HOI4txt\n# async_save_spool quit barrier integrity payload\n";
     constexpr size_t kExpectedLen = sizeof(kExpected) - 1u;
 
     const auto stats_before = GetSaveAccelStats();
-    std::atomic<bool> callback_ok{false};
-    std::atomic<uint64_t> callback_bytes{0u};
+    void* h = g_spool.OpenSpoolHandle(tmp_dir_utf8.c_str(), rel_name.c_str());
+    if (!h || !IsSpoolHandle(h)) return false;
 
-    eng::save::ShardedSavePayload payload{};
-    payload.shards.resize(1u);
-    payload.shards[0].bytes.assign(
-        reinterpret_cast<const uint8_t*>(kExpected),
-        reinterpret_cast<const uint8_t*>(kExpected) + kExpectedLen);
-    payload.shards[0].start_index = 0u;
-    payload.shards[0].end_index   = 1u;
-
-    eng::save::SaveCommitRequest req{};
-    req.target_path = target_path;
-    req.payload     = std::move(payload);
-    req.mode        = eng::save::SaveCommitMode::AsyncBackground;
-    req.transform_fn = [](const eng::save::ShardedSavePayload& p, std::vector<uint8_t>& out) {
-        Sleep(25u); // Ensure job is still queued/in-flight when FlushSaveSpoolBarrier() enters
-        out = p.shards[0].bytes;
-        return true;
-    };
-    g_pending_commits.fetch_add(1u, std::memory_order_acq_rel);
-    req.on_complete = [&](bool ok, uint64_t bytes) {
-        callback_ok.store(ok, std::memory_order_release);
-        callback_bytes.store(bytes, std::memory_order_release);
-        g_pending_commits.fetch_sub(1u, std::memory_order_release);
-    };
-
-    if (!g_spool.submit(std::move(req))) {
+    const bool io_ok =
+        (g_spool.WriteBytes(h, kExpected, kExpectedLen) == static_cast<int64_t>(kExpectedLen)) &&
+        (g_spool.TellHandle(h) == static_cast<int64_t>(kExpectedLen)) &&
+        (g_spool.FileLengthHandle(h) == static_cast<int64_t>(kExpectedLen)) &&
+        (g_spool.FlushHandle(h) == 1);
+    const bool closed_ok = (g_spool.CloseSpoolHandle(h) == 1) && !IsSpoolHandle(h);
+    if (!io_ok || !closed_ok) {
+        FlushSaveSpoolBarrier();
         DeleteFileW(target_path.c_str());
         return false;
     }
 
     FlushSaveSpoolBarrier();
 
-    const bool pending_zero = (g_pending_commits.load(std::memory_order_acquire) == 0u);
+    const bool pending_zero = !g_spool.HasPendingCommits();
     const auto stats_after  = GetSaveAccelStats();
 
     bool file_ok = false;
@@ -935,10 +782,9 @@ bool RunSaveSpoolBarrierUnitTest() {
     DeleteFileW(target_path.c_str());
 
     return pending_zero &&
-           callback_ok.load(std::memory_order_acquire) &&
-           callback_bytes.load(std::memory_order_acquire) == kExpectedLen &&
+           stats_after.commits_submitted >= stats_before.commits_submitted + 1u &&
            stats_after.commits_completed >= stats_before.commits_completed + 1u &&
-           stats_after.barrier_flushes >= stats_before.barrier_flushes + 1u &&
+           stats_after.commits_failed == stats_before.commits_failed &&
            file_ok;
 }
 

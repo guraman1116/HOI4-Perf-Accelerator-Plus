@@ -14,11 +14,6 @@ struct CollapseAccelContext {
     uint32_t              main_thread_id        = 0u;
 };
 
-struct CollapseAccelStats {
-    uint32_t hooks_installed = 0u;
-    uint64_t bundles_entered = 0u;
-};
-
 bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx);
 
 void SetCollapseMainThreadId(uint32_t tid) noexcept;
@@ -27,8 +22,6 @@ void SetCollapseMainThreadId(uint32_t tid) noexcept;
 // thread using an SEH __try/__finally scope so both C++ and Win32 SEH unwinds stay balanced.
 void RunWithCollapseTheatreBundle(void (*body)(void*), void* ctx);
 uint64_t RunWithCollapseTheatreBundleU64(uint64_t (*body)(void*), void* ctx);
-
-CollapseAccelStats GetCollapseAccelStats() noexcept;
 
 bool RunCollapseAccelUnitTests();
 

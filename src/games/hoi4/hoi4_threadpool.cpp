@@ -36,9 +36,9 @@ static_assert(sizeof(PaddedAtomic<uint64_t>) == 64u, "PaddedAtomic<uint64_t> mus
 static_assert(sizeof(PaddedAtomic<uint32_t>) == 64u, "PaddedAtomic<uint32_t> must be 64B");
 
 // Hot read-only globals (written once at init, kept isolated from dirty atomics)
-alignas(64) uint32_t g_off_task_impl               = 0x18u;
-uint32_t             g_off_task_state              = 0x60u;
-uint32_t             g_off_worker_prio             = 0x3Cu;
+alignas(64) uint32_t g_off_task_impl               = 0u;
+uint32_t             g_off_task_state              = 0u;
+uint32_t             g_off_worker_prio             = 0u;
 uint32_t             g_perf_normal_slots           = 7u;
 uint64_t             g_tsc_per_us                  = 3500ULL;
 uint64_t             g_spin_hold_perf_tsc          = 0ULL;
@@ -106,24 +106,6 @@ inline int32_t QueuedItemCount(const volatile int32_t* head, const volatile int3
 thread_local bool     t_is_ecore_worker = false;
 thread_local uint64_t t_last_work_tsc   = 0ULL;
 
-uint64_t CalibrateTscPerUs() noexcept {
-    LARGE_INTEGER freq{}, q0{}, q1{};
-    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 3500ULL;
-    QueryPerformanceCounter(&q0);
-    const uint64_t t0 = __rdtsc();
-    // Spin ~2ms for accurate TSC calibration without Sleep() timer-resolution jitter
-    const int64_t target_qpc = q0.QuadPart + (freq.QuadPart / 500LL);
-    do {
-        _mm_pause();
-        QueryPerformanceCounter(&q1);
-    } while (q1.QuadPart < target_qpc);
-    const uint64_t t1 = __rdtsc();
-    const double us = static_cast<double>(q1.QuadPart - q0.QuadPart) * 1000000.0 /
-                      static_cast<double>(freq.QuadPart);
-    if (us <= 10.0 || t1 <= t0) return 3500ULL;
-    const uint64_t per_us = static_cast<uint64_t>(static_cast<double>(t1 - t0) / us);
-    return std::clamp<uint64_t>(per_us, 1000ULL, 10000ULL);
-}
 std::atomic<uint32_t> g_pinned_perf{0};
 std::atomic<uint32_t> g_pinned_eff{0};
 std::atomic<uint32_t> g_normal_worker_seq{0};
@@ -149,69 +131,19 @@ inline void RecordPoolWorkTimestamp(uint64_t now) noexcept {
     }
 }
 
-__forceinline void IncWaitCalls() noexcept {
+template <PaddedAtomic<uint64_t>* Counter>
+__forceinline void IncTlsBatched(uint32_t delta = 1u) noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_wait_calls.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_wait_calls.fetch_add(64u, std::memory_order_relaxed);
+    const uint32_t prev = t_cnt;
+    const uint32_t next = prev + delta;
+    if (prev == 0u) {
+        Counter->fetch_add(delta, std::memory_order_relaxed);
         t_cnt = 1u;
-    }
-}
-
-__forceinline void IncWaitFastHits() noexcept {
-    thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_wait_fast_hits.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_wait_fast_hits.fetch_add(64u, std::memory_order_relaxed);
+    } else if (next >= 65u) {
+        Counter->fetch_add(next - 1u, std::memory_order_relaxed);
         t_cnt = 1u;
-    }
-}
-
-__forceinline void IncFastPopHits() noexcept {
-    thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_fast_pop_hits.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_fast_pop_hits.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
-}
-
-__forceinline void IncWaitpkgSpins() noexcept {
-    thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_waitpkg_spins.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_waitpkg_spins.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
-}
-
-__forceinline void IncWaitSpinHits() noexcept {
-    thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_wait_spin_hits.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_wait_spin_hits.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
-}
-
-__forceinline void IncWaitYieldLoops() noexcept {
-    thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_wait_yield_loops.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_wait_yield_loops.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
+    } else {
+        t_cnt = next;
     }
 }
 
@@ -229,41 +161,6 @@ inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
         }
     }
     return false;
-}
-
-__forceinline void IncWorkerWakeNFixed() noexcept {
-    thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_worker_wake_n_fixed.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_worker_wake_n_fixed.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
-}
-
-__forceinline void IncWorkerWake0Fixed() noexcept {
-    thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_worker_wake0_fixed.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_worker_wake0_fixed.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
-}
-
-__forceinline void IncWorkerCascadeWakes(uint32_t delta) noexcept {
-    thread_local uint32_t t_cnt = 0u;
-    const uint32_t prev = t_cnt;
-    t_cnt = prev + delta;
-    if (prev == 0u) {
-        g_worker_cascade_wakes.fetch_add(delta, std::memory_order_relaxed);
-        t_cnt = 1u;
-    } else if (t_cnt >= 65u) {
-        g_worker_cascade_wakes.fetch_add(t_cnt - 1u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
 }
 
 // Bounded mode==0 WorkerWake (wake 1) fixing vanilla 0x25620CA fallthrough-to-wake-all storm.
@@ -346,7 +243,7 @@ void __fastcall DetourWorkerWake(void* lane_ptr, int32_t mode) {
     uint8_t* slots = *reinterpret_cast<uint8_t* const volatile*>(lane);
     if (!slots) return;
 
-    IncWorkerWake0Fixed();
+    IncTlsBatched<&g_worker_wake0_fixed>();
     (void)WakeWorkerMode0Bounded(slots, num_slots, g_fn_worker_wake_slot);
 }
 
@@ -414,7 +311,7 @@ void __fastcall DetourWorkerWakeN(void* lane_ptr, int32_t count) {
     uint8_t* slots = *reinterpret_cast<uint8_t* const volatile*>(lane);
     if (!slots) return;
 
-    IncWorkerWakeNFixed();
+    IncTlsBatched<&g_worker_wake_n_fixed>();
     // P-Core Immediate + E-Core Cascade Wake:
     // Main Thread wakes up to max(g_perf_normal_slots, 4) slots immediately (zero multi-hop delay
     // on short/medium batches); woken workers cascade-wake remaining sleeping E-core slots on large batches.
@@ -460,7 +357,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
             uint8_t* const slots = *reinterpret_cast<uint8_t* const volatile*>(lane);
             const int32_t woke = slots ? CascadeWakeDemandBounded(slots, count, rem, g_fn_worker_wake_slot) : 0;
             if (woke > 0) {
-                IncWorkerCascadeWakes(static_cast<uint32_t>(woke));
+                IncTlsBatched<&g_worker_cascade_wakes>(static_cast<uint32_t>(woke));
             }
             return;
         }
@@ -486,7 +383,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         }
         if (!popped) return false;
 
-        IncFastPopHits();
+        IncTlsBatched<&g_fast_pop_hits>();
         RecordPoolWorkTimestamp(__rdtsc());
         cascade_wake_if_more_work();
         return true;
@@ -506,7 +403,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                                      ((now - recent_tsc) < g_recent_work_window_tsc);
         if (active_tick || recently_active) {
             if (g_has_waitpkg) {
-                IncWaitpkgSpins();
+                IncTlsBatched<&g_waitpkg_spins>();
             }
             const uint64_t deadline  = now + hold_tsc;
             const uint64_t chunk_tsc = 20ULL * g_tsc_per_us;
@@ -595,7 +492,7 @@ __declspec(noinline)
 void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept {
     const bool use_waitpkg = g_has_waitpkg;
     if (use_waitpkg) {
-        IncWaitpkgSpins();
+        IncTlsBatched<&g_waitpkg_spins>();
     }
     const uint64_t tpu      = (g_tsc_per_us >= 500ULL && g_tsc_per_us <= 20000ULL) ? g_tsc_per_us : 3500ULL;
     const uint64_t t0       = __rdtsc();
@@ -607,12 +504,12 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
     if (eng::waitpkg::SpinHoldWithWaitpkg(
             state_ptr, p1_end, chunk25, use_waitpkg, 1u /* C0.1 */,
             [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
-        IncWaitSpinHits();
+        IncTlsBatched<&g_wait_spin_hits>();
         return;
     }
 
     while (static_cast<uint8_t>(*state_ptr - 2u) > 1u) {
-        IncWaitYieldLoops();
+        IncTlsBatched<&g_wait_yield_loops>();
         SwitchToThread();
         if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
         const uint64_t now = __rdtsc();
@@ -639,11 +536,11 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
             (void)_umwait(0u /* C0.2 */, __rdtsc() + chunk100);
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
             if ((++rounds & 3u) == 0u) {
-                IncWaitYieldLoops();
+                IncTlsBatched<&g_wait_yield_loops>();
                 SwitchToThread();
             }
         } else {
-            IncWaitYieldLoops();
+            IncTlsBatched<&g_wait_yield_loops>();
             SwitchToThread();
         }
     }
@@ -653,7 +550,7 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
 // Workers write state in {2, 3} without signaling an OS primitive, so waits are strictly TSC-bounded
 // with SwitchToThread fallback (100% deadlock-free).
 void __fastcall DetourTaskWait(const void* task) {
-    IncWaitCalls();
+    IncTlsBatched<&g_wait_calls>();
     if (!task) return;
 
     const auto* impl = *reinterpret_cast<const uint8_t* const*>(
@@ -662,7 +559,7 @@ void __fastcall DetourTaskWait(const void* task) {
 
     const volatile uint8_t* state_ptr = reinterpret_cast<const volatile uint8_t*>(impl + g_off_task_state);
     if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) {
-        IncWaitFastHits();
+        IncTlsBatched<&g_wait_fast_hits>();
         return;
     }
 
@@ -673,40 +570,40 @@ void __fastcall DetourTaskWait(const void* task) {
 // Bounded per-call WAITPKG barrier wait for CGameState::DoAIHourlyUpdates yield site (RBX = CTask*).
 // Bounded to ~400us (WAITPKG) / ~64us (PAUSE) before yielding so the host loop can still pump UI
 void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
-    IncWaitCalls();
+    IncTlsBatched<&g_wait_calls>();
     if (!task) {
-        IncWaitYieldLoops();
+        IncTlsBatched<&g_wait_yield_loops>();
         SwitchToThread();
         return;
     }
     const auto* impl = *reinterpret_cast<const uint8_t* const*>(
         reinterpret_cast<const uint8_t*>(task) + g_off_task_impl);
     if (!impl) {
-        IncWaitFastHits();
+        IncTlsBatched<&g_wait_fast_hits>();
         return;
     }
     const volatile uint8_t* state_ptr = reinterpret_cast<const volatile uint8_t*>(impl + g_off_task_state);
     if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) {
-        IncWaitFastHits();
+        IncTlsBatched<&g_wait_fast_hits>();
         return;
     }
 
     const uint64_t tpu = (g_tsc_per_us >= 500ULL && g_tsc_per_us <= 20000ULL) ? g_tsc_per_us : 3500ULL;
     const uint64_t t0  = __rdtsc();
     if (g_has_waitpkg) {
-        IncWaitpkgSpins();
+        IncTlsBatched<&g_waitpkg_spins>();
         const uint64_t p1_end = t0 + 100ULL * tpu;
         if (eng::waitpkg::SpinHoldWithWaitpkg(
                 state_ptr, p1_end, 25ULL * tpu, true, 1u /* C0.1 */,
                 [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
-            IncWaitSpinHits();
+            IncTlsBatched<&g_wait_spin_hits>();
             return;
         }
         const uint64_t p2_end = t0 + 400ULL * tpu;
         if (eng::waitpkg::SpinHoldWithWaitpkg(
                 state_ptr, p2_end, 75ULL * tpu, true, 0u /* C0.2 */,
                 [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
-            IncWaitSpinHits();
+            IncTlsBatched<&g_wait_spin_hits>();
             return;
         }
     } else {
@@ -714,12 +611,12 @@ void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
         if (eng::waitpkg::SpinHoldWithWaitpkg(
                 state_ptr, p1_end, 16ULL * tpu, false, 1u,
                 [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
-            IncWaitSpinHits();
+            IncTlsBatched<&g_wait_spin_hits>();
             return;
         }
     }
 
-    IncWaitYieldLoops();
+    IncTlsBatched<&g_wait_yield_loops>();
     SwitchToThread();
 }
 
@@ -890,12 +787,15 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
     const auto& s = hoi4_sigs::g_sigs;
 
     bool any = false;
-    g_tsc_per_us                  = CalibrateTscPerUs();
+    const auto& topo              = eng::os::GetTopologyInfo();
+    g_tsc_per_us                  = (topo.tsc_khz >= 500000ULL && topo.tsc_khz <= 20000000ULL)
+                                        ? std::clamp<uint64_t>(topo.tsc_khz / 1000ULL, 1000ULL, 10000ULL)
+                                        : 3500ULL;
     g_has_waitpkg                 = eng::waitpkg::HasWaitpkg();
     g_recent_work_window_tsc      = g_tsc_per_us * 2000ULL; // ~2ms activity-driven spin-hold window
     g_last_work_update_stride_tsc = g_tsc_per_us * 100ULL;  // throttle shared atomic store to <=10kHz
     g_perf_normal_slots = static_cast<uint32_t>(
-        std::max<int32_t>(eng::os::ComputeSafeNormalWorkerCap(eng::os::GetTopologyInfo()), 2));
+        std::max<int32_t>(eng::os::ComputeSafeNormalWorkerCap(topo), 2));
 
     if (cfg.task_wait_backoff && s.rva_task_wait && s.near_task_wait >= 5 &&
         s.off_task_impl != 0 && s.off_task_state != 0) {

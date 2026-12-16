@@ -279,18 +279,43 @@ void InitPlugin(HMODULE hMod) {
         }
         LogLine(msg);
     }
+    if (s.auto_wildcard_rescued > 0u) {
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "[SIGS] AutoWildcard fallback active: auto_wildcard_rescued=%u",
+                    s.auto_wildcard_rescued);
+        LogLine(msg);
+    }
+    if (s.override_active) {
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "[OVERRIDE] hoi4_overrides.json active: syms=%u offs=%u disabled=%u hash=0x%016llX%s%s%s",
+                    s.override_syms_applied, s.override_offs_applied, s.override_disabled_count,
+                    static_cast<unsigned long long>(s.override_hash),
+                    s.override_summary[0] ? " [" : "",
+                    s.override_summary,
+                    s.override_summary[0] ? "]" : "");
+        LogLine(msg);
+    }
+
+    auto sub_disabled = [](const char* primary, const char* alias = nullptr) noexcept -> bool {
+        if (hoi4_sigs::IsSubsystemForceDisabled("all")) return true;
+        if (primary && hoi4_sigs::IsSubsystemForceDisabled(primary)) return true;
+        if (alias && hoi4_sigs::IsSubsystemForceDisabled(alias)) return true;
+        return false;
+    };
 
     const bool pin_hybrid = GetPrivateProfileIntA("threadpool", "pin_hybrid_cores", 1, ini) != 0;
-    if (pin_hybrid && eng::os::IsAsymmetricTopology()) {
+    if (!sub_disabled("threadpool") && pin_hybrid && eng::os::IsAsymmetricTopology()) {
         eng::os::SteerSimThreadToPerfCores(true);
     }
-    if (GetPrivateProfileIntA("threadpool", "anti_bg_throttle", 1, ini) != 0 &&
+    if (!sub_disabled("threadpool") &&
+        GetPrivateProfileIntA("threadpool", "anti_bg_throttle", 1, ini) != 0 &&
         !eng::os::GetTopologyInfo().is_wine_proton) {
         eng::os::DisableBackgroundTimerThrottleAndBoostPriority();
     }
 
     bool slab_ok = false;
-    if (GetPrivateProfileIntA("memory", "mimalloc_slab", 1, ini) != 0 &&
+    if (!sub_disabled("slab", "mimalloc") &&
+        GetPrivateProfileIntA("memory", "mimalloc_slab", 1, ini) != 0 &&
         s.rva_crt_heap_ptr && s.iat_heap_alloc && s.iat_heap_free && s.iat_heap_realloc && s.iat_heap_size) {
         eng::slab::SlabBinding bind{};
         bind.host_base            = hoi4_base;
@@ -308,7 +333,8 @@ void InitPlugin(HMODULE hMod) {
     bool vfs_ok = false;
     bool seq_ok = false;
     bool ff_ok  = false;
-    if (GetPrivateProfileIntA("loading", "startup_vfs_cache", 1, ini) != 0) {
+    if (!sub_disabled("vfs", "startup") &&
+        GetPrivateProfileIntA("loading", "startup_vfs_cache", 1, ini) != 0) {
         g_startup_vfs_cache = new ckit::vfs::PhysfsVfsCache();
         ckit::vfs::VfsPathPolicy pol{};
         char game_dir[MAX_PATH]{};
@@ -350,7 +376,9 @@ void InitPlugin(HMODULE hMod) {
     st_cfg.pe_timestamp           = s.pe_timestamp;
     st_cfg.pe_size_of_image       = s.pe_size_of_image;
     st_cfg.vfs_cache              = g_startup_vfs_cache;
-    const bool startup_ok = hoi4_startup::InitStartupAccel(hoi4_base, st_cfg);
+    const bool startup_ok = sub_disabled("startup")
+        ? false
+        : hoi4_startup::InitStartupAccel(hoi4_base, st_cfg);
 
     // Tier 2 Breaking Logic & Compatibility Options (all OFF by default = 100% vanilla bit-exact)
     hoi4_tier2::Tier2Config t2_cfg{};
@@ -362,7 +390,9 @@ void InitPlugin(HMODULE hMod) {
     t2_cfg.ai_strategy_sleep     = static_cast<uint32_t>(GetPrivateProfileIntA("tier2_breaking", "tier2_ai_strategy_sleep", 0, ini));
     t2_cfg.defines_preset        = static_cast<uint32_t>(GetPrivateProfileIntA("tier2_breaking", "tier2_defines_preset", 0, ini));
     t2_cfg.supply_interval_hours = static_cast<uint32_t>(GetPrivateProfileIntA("tier2_breaking", "tier2_supply_interval_hours", 1, ini));
-    const bool tier2_ok = hoi4_tier2::InitTier2(hoi4_base, s, t2_cfg);
+    const bool tier2_ok = sub_disabled("tier2")
+        ? false
+        : hoi4_tier2::InitTier2(hoi4_base, s, t2_cfg);
 
     // Zero-stutter asynchronous background save-commit pipeline (atomic temp + FlushFileBuffers + MoveFileExW)
     // Also owns unified PhysFS export hooks so Tier 2 virtual defines overlay never double-hooks PhysFS.
@@ -370,7 +400,9 @@ void InitPlugin(HMODULE hMod) {
     save_cfg.async_save_spool = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
     save_cfg.enable_tier2_vfs = hoi4_tier2::IsVfsOverlayActive();
     save_cfg.is_mp_active_fn  = &hoi4_frame::IsMpTransferRecentlyActive;
-    const bool save_ok = hoi4_save::InitSaveAccel(hoi4_base, save_cfg);
+    const bool save_ok = sub_disabled("save")
+        ? false
+        : hoi4_save::InitSaveAccel(hoi4_base, save_cfg);
 
     // Multiplayer save-transfer v2 (low-burst init, RFC6298 RTT backoff, per-chunk early RTO, optional HPAZ Zstd)
     hoi4_mp::MpAccelConfig mp_cfg{};
@@ -393,7 +425,9 @@ void InitPlugin(HMODULE hMod) {
     mp_cfg.zstd_payload           = GetPrivateProfileIntA("mp_transfer", "mp_zstd_payload", 0, ini) != 0;
     mp_cfg.zstd_level             = static_cast<int32_t>(GetPrivateProfileIntA("mp_transfer", "mp_zstd_level", 3, ini));
     mp_cfg.mp_activity_cb         = &hoi4_frame::NotifyMpTransferActive;
-    const bool mp_ok = hoi4_mp::InitMpAccel(hoi4_base, mp_cfg);
+    const bool mp_ok = sub_disabled("mp")
+        ? false
+        : hoi4_mp::InitMpAccel(hoi4_base, mp_cfg);
 
     // ThreadPool Tamer (CTask::Wait + Init cap + WorkerEntry P/E pinning + P-WCH TryPop scout backoff)
     hoi4_tp::ThreadPoolConfig tp_cfg{};
@@ -406,7 +440,9 @@ void InitPlugin(HMODULE hMod) {
     tp_cfg.worker_wake_n_fix     = GetPrivateProfileIntA("threadpool", "worker_wake_n_fix", 1, ini) != 0;
     tp_cfg.worker_wake_storm_fix = GetPrivateProfileIntA("threadpool", "worker_wake_storm_fix", 1, ini) != 0;
     tp_cfg.worker_wake_cascade   = GetPrivateProfileIntA("threadpool", "worker_wake_cascade", 1, ini) != 0;
-    const bool tp_ok = hoi4_tp::InitThreadPoolAccel(hoi4_base, tp_cfg, g_log_ch);
+    const bool tp_ok = sub_disabled("threadpool")
+        ? false
+        : hoi4_tp::InitThreadPoolAccel(hoi4_base, tp_cfg, g_log_ch);
 
     // FrameGovernor v2 (MP-Aware Speed 1..5 cap + Lag-Behind Rescue + EntityAnim throttle + VSync unthrottle)
     hoi4_frame::FrameGovConfig fg_cfg{};
@@ -424,7 +460,9 @@ void InitPlugin(HMODULE hMod) {
     fg_cfg.mp_lag_rescue_max_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "mp_lag_rescue_max_render_ms", 66, ini));
     fg_cfg.entity_anim_interval_ms     = static_cast<double>(GetPrivateProfileIntA("frame_governor", "entity_anim_interval_ms", 0, ini));
     fg_cfg.mp_govern_when_paused       = GetPrivateProfileIntA("frame_governor", "mp_govern_when_paused", 0, ini) != 0;
-    const bool fg_ok = hoi4_frame::InitFrameGovernor(hoi4_base, fg_cfg);
+    const bool fg_ok = sub_disabled("frame_gov", "frame_governor")
+        ? false
+        : hoi4_frame::InitFrameGovernor(hoi4_base, fg_cfg);
     hoi4_telemetry::InitTelemetry(g_log_dir, profile_a, avx2_active, hoi4_frame::NowMs());
 
     // Simulation & Render-Cull Hotspots (39 total hooks, 100% 0-RVA, 0-atomic hot paths)
@@ -490,14 +528,50 @@ void InitPlugin(HMODULE hMod) {
     sim_cfg.sim_leaf_inlines           = ReadIniBoolCompat("sim_accel", "sim_leaf_fastpaths", "wave_e5_sim_leaves", true, ini);
     sim_cfg.air_hotspot_opt            = ReadIniBoolCompat("sim_accel", "air_score_and_wings_opt", "wave_e5_air_hotspots", true, ini);
     sim_cfg.lpt_static_shadow_steal = GetPrivateProfileIntA("threadpool", "lpt_static_shadow_steal", 1, ini) != 0;
+    sim_cfg.enable_late_accel       = !sub_disabled("late_accel");
+    sim_cfg.enable_lpt_sched        = !sub_disabled("lpt_sched", "threadpool");
+    sim_cfg.enable_collapse_accel   = !sub_disabled("collapse");
+    sim_cfg.enable_supply_pwch      = !sub_disabled("supply", "supply_pwch");
+    sim_cfg.enable_kswi_jit         = !sub_disabled("kswi_jit", "script_accel");
+    sim_cfg.enable_jzmc_accel       = !sub_disabled("jzmc", "script_accel");
+    sim_cfg.enable_unit_ai_accel    = !sub_disabled("unit_ai");
+    sim_cfg.enable_render_accel     = !sub_disabled("render");
+    if (sub_disabled("supply")) {
+        sim_cfg.supply_heap_floyd_sift  = false;
+        sim_cfg.supply_helpers_accel    = false;
+        sim_cfg.supply_motor_simd       = false;
+        sim_cfg.unit_supply_shadow_scan = false;
+        sim_cfg.supply_memo_fastpath    = false;
+        sim_cfg.supply_dijkstra_engine  = false;
+        sim_cfg.supply_motor_bsearch    = false;
+        sim_cfg.supply_lambdas_opt      = false;
+        sim_cfg.score_accum_opt         = false;
+    }
+    if (sub_disabled("script_accel")) {
+        sim_cfg.script_const_fastpath  = false;
+        sim_cfg.varmap_find_accel      = false;
+        sim_cfg.varmap_write_fastpath  = false;
+        sim_cfg.varmap_clear_sso       = false;
+        sim_cfg.formula_micro_jit      = false;
+        sim_cfg.bool_trigger_micro_jit = false;
+        sim_cfg.rvm_fast_opt           = false;
+        sim_cfg.scriptval_micro_opt    = false;
+    }
+    if (sub_disabled("render")) {
+        sim_cfg.frustum_cull_simd    = false;
+        sim_cfg.parallel_render_sort = false;
+    }
     sim_cfg.mp_activity_cb          = &hoi4_frame::NotifyMpTransferActive;
     sim_cfg.is_ecore_fn             = &hoi4_tp::IsCurrentThreadECoreWorker;
     sim_cfg.get_pool_split_fn       = &hoi4_tp::GetWorkerPoolSplit;
-    const bool sim_ok = hoi4_sim::InitSimAccel(hoi4_base, sim_cfg);
+    const bool sim_ok = sub_disabled("sim_cache", "sim_accel")
+        ? false
+        : hoi4_sim::InitSimAccel(hoi4_base, sim_cfg);
 
     // SIMD zlib-ng v2.2.4 drop-in bridge over HOI4 legacy scalar zlib 1.2.8 (3-6x save/load/MP!)
     uint32_t zng_hooks = 0u;
-    if (GetPrivateProfileIntA("compression", "zlib_ng_bridge", 1, ini) != 0) {
+    if (!sub_disabled("zlib", "compression") &&
+        GetPrivateProfileIntA("compression", "zlib_ng_bridge", 1, ini) != 0) {
         ckit::zng::ZlibTargetAddresses za{};
         if (s.rva_zlib_deflate_init2) za.deflate_init2 = hoi4_base + s.rva_zlib_deflate_init2;
         if (s.rva_zlib_deflate)       za.deflate       = hoi4_base + s.rva_zlib_deflate;
@@ -521,7 +595,9 @@ void InitPlugin(HMODULE hMod) {
     b_cfg.auto_exit_hours = static_cast<uint32_t>(GetPrivateProfileIntA("general", "auto_exit_hours", 0, ini));
     b_cfg.dll_dir         = g_log_dir;
     b_cfg.on_first_tick   = &ReclaimStartupVfsOnFirstTick;
-    const bool bench_ok = hoi4_bench::InitHourlyBench(hoi4_base, b_cfg, hoi4_frame::NowMs());
+    const bool bench_ok = sub_disabled("bench")
+        ? false
+        : hoi4_bench::InitHourlyBench(hoi4_base, b_cfg, hoi4_frame::NowMs());
 
     eng::patch::EndHookBatch();
     eng::patch::SealNearPool();

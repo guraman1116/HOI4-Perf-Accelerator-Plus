@@ -36,7 +36,7 @@ constexpr uint32_t kTlsMemoDefaultCap   = 32768u;
 constexpr uint32_t kTlsMemoMaxCap       = 65536u;
 
 const uint8_t* const* g_gamestate_slot        = nullptr;
-uint32_t              g_off_gs_tag_to_idx     = 0x340u;
+uint32_t              g_off_gs_tag_to_idx     = 0u;
 const void*           g_pdx_new_del_alloc     = nullptr;
 const void*           g_small_alloc_vtbl      = nullptr;
 
@@ -1488,7 +1488,7 @@ void InstallSupplyPwchHooks(uintptr_t base,
     if (base == 0u) return;
 
     g_gamestate_slot    = sigs.rva_gamestate_ptr ? reinterpret_cast<const uint8_t* const*>(base + sigs.rva_gamestate_ptr) : nullptr;
-    g_off_gs_tag_to_idx = sigs.off_gs_tag_to_idx ? sigs.off_gs_tag_to_idx : 0x340u;
+    g_off_gs_tag_to_idx = sigs.off_gs_tag_to_idx;
     g_pdx_new_del_alloc = sigs.rva_pdx_new_del_alloc ? reinterpret_cast<const void*>(base + sigs.rva_pdx_new_del_alloc) : nullptr;
     g_small_alloc_vtbl  = sigs.rva_small_alloc_vtbl ? reinterpret_cast<const void*>(base + sigs.rva_small_alloc_vtbl) : nullptr;
 

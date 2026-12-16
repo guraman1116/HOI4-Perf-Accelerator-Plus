@@ -65,6 +65,14 @@ struct SimAccelConfig {
     bool crt_memcmp_sse2            = true; // Static CRT memcmp unaligned baseline-SSE2 replacement
     bool sim_leaf_inlines           = true; // SupRouteMinVals + UnitStrCap + AirBaseMetricVfunc leaves
     bool air_hotspot_opt            = true; // CCountry::CalcAirScore + CAirTheater::CollectMissionWings
+    bool enable_late_accel          = true;
+    bool enable_lpt_sched           = true;
+    bool enable_collapse_accel      = true;
+    bool enable_supply_pwch         = true;
+    bool enable_kswi_jit            = true;
+    bool enable_jzmc_accel          = true;
+    bool enable_unit_ai_accel       = true;
+    bool enable_render_accel        = true;
     void (*mp_activity_cb)()     = nullptr;
     bool (*is_ecore_fn)() noexcept = nullptr;
     void (*get_pool_split_fn)(uint32_t& out_p_slots, uint32_t& out_e_slots) noexcept = nullptr;

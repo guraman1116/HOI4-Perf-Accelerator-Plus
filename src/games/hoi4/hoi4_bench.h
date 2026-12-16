@@ -14,6 +14,4 @@ bool InitHourlyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_
 
 void WriteSummaryReport(const char* dll_dir, const char* pe_summary);
 
-uint64_t GetTotalHoursSimulated() noexcept;
-
 } // namespace hoi4_bench

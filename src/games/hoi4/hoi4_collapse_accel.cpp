@@ -60,7 +60,6 @@ uint32_t              g_off_ctry_access_mgr = 0u;
 uint32_t              g_off_access_list[5]{};
 
 std::atomic<uint32_t> g_main_tid{0u};
-std::atomic<uint64_t> g_bundles_entered{0u};
 uint32_t              g_hooks_installed     = 0u;
 
 thread_local bool t_in_end_bundle = false;
@@ -79,8 +78,6 @@ bool CanEnterTheatreBundle() noexcept {
     const uint8_t locked1 = *(reinterpret_cast<const uint8_t*>(g_theatre_refcount) + 5u);
     const uint8_t locked2 = *(reinterpret_cast<const uint8_t*>(g_theatre_refcount2) + 5u);
     if (locked1 != 0u || locked2 != 0u) return false;
-
-    g_bundles_entered.fetch_add(1u, std::memory_order_relaxed);
     return true;
 }
 
@@ -425,7 +422,6 @@ bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx) {
         g_main_tid.store(ctx.main_thread_id, std::memory_order_relaxed);
     }
     g_hooks_installed = 0u;
-    g_bundles_entered.store(0u, std::memory_order_relaxed);
 
     if (s.rva_theatre_begin_bundle && s.rva_theatre_end_bundle &&
         s.rva_theatre_batch_refcount && s.rva_theatre_batch_refcount2) {
@@ -500,13 +496,6 @@ bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx) {
     }
 
     return g_hooks_installed > 0u;
-}
-
-CollapseAccelStats GetCollapseAccelStats() noexcept {
-    CollapseAccelStats st{};
-    st.hooks_installed = g_hooks_installed;
-    st.bundles_entered = g_bundles_entered.load(std::memory_order_relaxed);
-    return st;
 }
 
 bool RunCollapseAccelUnitTests() {
