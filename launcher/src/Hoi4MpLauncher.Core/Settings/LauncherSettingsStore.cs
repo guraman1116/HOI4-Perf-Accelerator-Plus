@@ -8,7 +8,7 @@ public sealed class LauncherSettings
 {
     public const string DefaultManifestUrl =
         "https://github.com/guraman1116/HOI4-Perf-Accelerator-Plus/releases/latest/download/manifest.json";
-    public const string DefaultCoreVersionTag = "v1.0.4";
+    public const string DefaultCoreVersionTag = "v1.0.5";
 
     public string? ManualHoi4Directory { get; set; }
     public string SelectedPresetId { get; set; } = PresetIds.MpStandard;

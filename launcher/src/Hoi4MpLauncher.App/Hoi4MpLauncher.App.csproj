@@ -9,7 +9,7 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>Hoi4MpLauncher</AssemblyName>
     <RootNamespace>Hoi4MpLauncher.App</RootNamespace>
-    <Version>1.0.4</Version>
+    <Version>1.0.5</Version>
     <Product>HOI4 MP Perf Launcher</Product>
   </PropertyGroup>
 
