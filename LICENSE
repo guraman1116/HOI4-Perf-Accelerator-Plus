@@ -28,3 +28,5 @@ Third-Party Notices:
   Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler; zlib-ng contributors.
 - libdeflate v1.23 (src/third_party/libdeflate/) is licensed under the MIT License.
   Copyright 2016 Eric Biggers.
+- Facebook Zstandard v1.5.7 (src/third_party/zstd/) is dual-licensed under the BSD-3-Clause License and GPL-2.0.
+  Copyright (c) Meta Platforms, Inc. and affiliates.

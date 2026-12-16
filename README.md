@@ -1,11 +1,26 @@
-# HOI4 Performance Accelerator `v1.2.0` (`1.20.1+ / 1.20.2+ x64`)
+# HOI4-Perf-Accelerator-Plus (`v1.2.0` Core + MP Launcher & Extensions)
 
-**English** | [简体中文](README_CN.md)
+**English** | [日本語 (MP Launcher ガイド)](README_JA.md) | [简体中文](README_CN.md)
 
-[![Build & Test](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml)
+[![Latest Release](https://img.shields.io/github/v/release/guraman1116/HOI4-Perf-Accelerator-Plus?label=Release&color=brightgreen)](https://github.com/guraman1116/HOI4-Perf-Accelerator-Plus/releases/latest)
+[![Build & Test](https://github.com/guraman1116/HOI4-Perf-Accelerator-Plus/actions/workflows/build.yml/badge.svg)](https://github.com/guraman1116/HOI4-Perf-Accelerator-Plus/actions/workflows/build.yml)
 [![HOI4 Version](https://img.shields.io/badge/HOI4-Steam%201.20.1%2B%20(0--RVA)-blue)](#installation)
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
-[![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
+[![License](https://img.shields.io/badge/License-MIT%20%2F%20GPL--3.0-yellow)](LICENSE)
+
+> **Fork Notice**: This repository is an extended multiplayer-focused fork of [`nsYW/HOI4-Perf-Accelerator`](https://github.com/nsYW/HOI4-Perf-Accelerator). It preserves all upstream 0-RVA, 100% bit-exact optimizations while adding a self-contained WPF launcher, managed proxy clean-mode switching, Frame Governor v2, runtime AVX2 kernels, MP Transfer v2 (with opt-in transparent Zstd compression), and GitHub Releases auto-update.
+
+### Fork Additions ("+Plus")
+- **Custom MP Launcher (`Hoi4MpLauncher.exe`)**: Self-contained .NET 8 WPF app with Steam/HOI4 auto-detection, hardware diagnosis & preset recommendations (`MP Standard`, `MP Low-Spec Rescue`, `MP Congested Net`, `Vanilla Clean`), mod playset share codes, diagnostic ZIP export, and SHA-256 verified GitHub Releases auto-update (`manifest.json`).
+- **Managed Proxy Loader (`version.dll`)**: Supports **Vanilla Clean** mode (zero plugin load for public/vanilla lobbies) and protects unmanaged third-party `version.dll` files from accidental overwrite.
+- **Frame Governor v2**: Speed-4 cap, 0 ms input wake, MP lobby 15 FPS cap, and $C^2$ Lag-Behind Rescue degradation for slower clients.
+- **Runtime AVX2 Bit-Exact Kernels**: 7 CPUID-dispatched AVX2 kernels with automatic SSE2 fallback, maintaining Win7 SP1 clean static IAT and 0 real non-stack aligned SIMD memory operands.
+- **MP Transfer v2 & Opt-In Zstd (`HPAZ`)**: Low-burst pacing, RFC 6298 SRTT/RTTVAR, delay-based backoff, selective early RTO, and opt-in Zstd v1.5.7 save-payload compression for all-modded friend lobbies (100% vanilla-compatible when toggled OFF).
+- **JSONL Telemetry**: Structured tick-window and MP-transfer metrics consumed by the launcher's Diagnostics tab.
+
+---
+
+## Upstream Core Overview (`v1.2.0` / `1.20.1+ / 1.20.2+ x64`)
 
 A native Windows x64 C++20 performance plugin for **Hearts of Iron IV `1.20.1+` (Windows x64 / Steam Proton — Steam and future x64 builds via 100% Pure 0-RVA dynamic semantic resolution)**.
 
@@ -124,8 +139,15 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
 ### Requirements
 - **Hearts of Iron IV Steam `1.20.1+` (Windows x64 / Steam Proton)** — and future x64 patches automatically via **100% 0-RVA semantic resolution** (if core validation ever fails on an unrecognized build, the plugin exits cleanly without modifying memory).
 
-### Steps
-1. Download `HOI4-Perf-Accelerator-win64.zip` from the latest [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) (or from [`release/`](release/)).
+### Recommended: MP Launcher Package (Windows x64)
+1. Download `Hoi4MpLauncher-vX.Y.Z-win-x64.zip` from the latest [GitHub Releases](https://github.com/guraman1116/HOI4-Perf-Accelerator-Plus/releases/latest).
+2. Extract all files into any folder (do not run from inside the ZIP) and launch `Hoi4MpLauncher.exe` (no separate .NET runtime required).
+3. Pick a preset (or `Vanilla Clean` for unmodded lobbies) and click **Launch HOI4**. Future core DLL updates can be applied from **Settings → Check & Apply Update**.
+   - Note: Keep the **Zstd compression** toggle **OFF** if any player in the lobby is running vanilla without this plugin.
+   - See [README_JA.md](README_JA.md) for the full Japanese launcher guide.
+
+### Manual DLL Installation
+1. Download `version.dll` and `hoi4_perf_accel.dll` from the latest [GitHub Releases](https://github.com/guraman1116/HOI4-Perf-Accelerator-Plus/releases/latest).
 2. Extract into your HOI4 installation directory (`<HOI4_DIR>`, where `hoi4.exe` lives):
    - **Standard HOI4 (no existing `version.dll` in `<HOI4_DIR>`)**: Extract both `version.dll` and the `plugins/` folder directly into `<HOI4_DIR>`. The bundled `version.dll` is a minimal open-source proxy loader that forwards all 17 Windows `System32\version.dll` APIs transparently and loads `<HOI4_DIR>\plugins\*.dll` only inside `hoi4.exe`.
    - **Already using a third-party `version.dll` plugin loader**: **Keep your existing `version.dll` without overwriting it**, and copy only `plugins\hoi4_perf_accel.dll` and `plugins\hoi4_perf_accel.ini` into `<HOI4_DIR>\plugins\`.
@@ -154,17 +176,23 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
 
 ## Building from Source
 
-Requires Windows x64, **Visual Studio 2019 / 2022 / 2026 C++ Build Tools (MSVC x64)**, and **CMake** (`src\build.bat` prefers `Ninja` and falls back to `NMake Makefiles`):
+Requires Windows x64, **Visual Studio 2019 / 2022 / 2026 C++ Build Tools (MSVC x64)**, **CMake**, and (for the launcher) **.NET 8 SDK**:
 
 ```bat
-git clone --recursive https://github.com/nsYW/HOI4-Perf-Accelerator.git
-cd HOI4-Perf-Accelerator\src
+git clone --recursive https://github.com/guraman1116/HOI4-Perf-Accelerator-Plus.git
+cd HOI4-Perf-Accelerator-Plus\src
 build.bat
 ```
 
-Run the offline verification suite:
+Run the offline & live PE verification suite:
 ```bat
 src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
+```
+
+Build, test, and publish the standalone WPF launcher (`launcher\publish\win-x64\Hoi4MpLauncher.exe`):
+```powershell
+dotnet test launcher\Hoi4MpLauncher.sln -c Release
+powershell -ExecutionPolicy Bypass -File launcher\publish.ps1 -BundleCoreDlls
 ```
 
 ---
@@ -189,3 +217,4 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
   - [Microsoft mimalloc v2.1.9](src/third_party/mimalloc/LICENSE) (MIT License)
   - [zlib-ng v2.2.4](src/third_party/zlib-ng/LICENSE.md) (zlib License)
   - [libdeflate v1.23](src/third_party/libdeflate/COPYING) (MIT License)
+  - [Facebook Zstandard v1.5.7](src/third_party/zstd/LICENSE) (BSD-3-Clause / GPL-2.0 dual-licensed)
