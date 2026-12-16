@@ -222,7 +222,6 @@ bool RunBatch1LockContentionUnitTest() {
 }
 
 bool RunAutoWildcardAndOverrideUnitTests() {
-    // Build a synthetic mapped PE64 image (.text, .rdata, .data, .pdata).
     constexpr uint32_t kImgSize   = 0x6000u;
     constexpr uint32_t kTextRva   = 0x1000u;
     constexpr uint32_t kTextSize  = 0x2000u;
@@ -283,17 +282,8 @@ bool RunAutoWildcardAndOverrideUnitTests() {
     sec[3].PointerToRawData = kPdataRva;
     sec[3].Characteristics  = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
 
-    // Fill .text with 0xCC padding first.
     std::memset(syn.data() + kTextRva, 0xCC, kTextSize);
 
-    // Unique target function at 0x1100:
-    //   48 83 EC 28                 sub rsp, 0x28
-    //   48 8B 81 30 01 00 00        mov rax, [rcx+0x130]
-    //   48 8B 50 50                 mov rdx, [rax+0x50]
-    //   E8 40 03 00 00              call +0x340
-    //   83 7A 3C 00                 cmp dword ptr [rdx+0x3C], 0
-    //   48 83 C4 28                 add rsp, 0x28
-    //   C3                          ret
     constexpr uint32_t kFnUniqueRva = 0x1100u;
     static constexpr uint8_t kFnUniqueBytes[] = {
         0x48, 0x83, 0xEC, 0x28,
@@ -304,7 +294,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         0x48, 0x83, 0xC4, 0x28,
         0xC3
     };
-    // Old-build pattern (shifted stack frame + struct displacements + call target):
     static constexpr uint8_t kPatShiftedUnique[] = {
         0x48, 0x83, 0xEC, 0x20,
         0x48, 0x8B, 0x81, 0x28, 0x01, 0x00, 0x00,
@@ -315,7 +304,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         0xC3
     };
 
-    // Two structurally identical functions at 0x1200 and 0x1300 differing only by displacement -> MUST reject!
     constexpr uint32_t kFnAmbig1Rva = 0x1200u;
     constexpr uint32_t kFnAmbig2Rva = 0x1300u;
     static constexpr uint8_t kFnAmbig1Bytes[] = {
@@ -344,7 +332,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
     std::memcpy(syn.data() + kFnAmbig1Rva, kFnAmbig1Bytes, sizeof(kFnAmbig1Bytes));
     std::memcpy(syn.data() + kFnAmbig2Rva, kFnAmbig2Bytes, sizeof(kFnAmbig2Bytes));
 
-    // Populate .pdata RUNTIME_FUNCTION table (BeginAddress, EndAddress, UnwindInfoAddress=0)
     auto write_rf = [&](size_t idx, uint32_t beg, uint32_t end) {
         uint32_t rec[3] = { beg, end, 0u };
         std::memcpy(syn.data() + kPdataRva + idx * 12u, rec, sizeof(rec));
@@ -359,7 +346,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // 1a. Exact match must NOT trigger AutoWildcard fallback.
     bool used_fb = false;
     const uint32_t exact_hit = sig_engine::FindUniqueAutoWildcard(
         pe, kFnUniqueBytes, sizeof(kFnUniqueBytes), nullptr, &used_fb,
@@ -369,7 +355,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // 1b. Mutated-displacement pattern MUST be uniquely rescued via FindUniqueAutoWildcard.
     used_fb = false;
     const uint32_t rescued_hit = sig_engine::FindUniqueAutoWildcard(
         pe, kPatShiftedUnique, sizeof(kPatShiftedUnique), nullptr, &used_fb,
@@ -380,7 +365,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // 1c. Ambiguous pattern (matches both 0x1200 and 0x1300 after wildcarding) MUST be rejected.
     used_fb = false;
     const uint32_t ambig_hit = sig_engine::FindUniqueAutoWildcard(
         pe, kPatAmbigQuery, sizeof(kPatAmbigQuery), nullptr, &used_fb,
@@ -391,7 +375,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // 1d. BatchResolveAutoWildcardMisses rescues unique miss and rejects ambiguous miss in one pass.
     sig_engine::AutoWildcardBatchItem batch[2]{};
     batch[0].pat       = kPatShiftedUnique;
     batch[0].len       = sizeof(kPatShiftedUnique);
@@ -409,7 +392,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // 2. OverrideTable::ParseFromString + ApplyHoi4OverrideTable tests.
     sig_engine::PeFingerprint fp{};
     if (!sig_engine::ComputePeFingerprint(pe, fp, false, nullptr)) {
         printf("[FAIL] ComputePeFingerprint failed on synthetic PE\n");
@@ -418,8 +400,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
     char hdr_hex[65]{};
     fp.header_sha256.ToHexLower(hdr_hex);
 
-    // 2a. Valid override JSON matching PE fingerprint: rescue var_map_find, force-zero rva_supply_heap_sift,
-    //     override off_task_impl & off_gs_tag_to_idx, and force-disable supply + kswi_jit.
     char valid_json[1024]{};
     _snprintf_s(valid_json, sizeof(valid_json), _TRUNCATE,
                 "{"
@@ -474,7 +454,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // 2b. Mismatched size_of_image MUST be rejected.
     char bad_sz_json[512]{};
     _snprintf_s(bad_sz_json, sizeof(bad_sz_json), _TRUNCATE,
                 "{\"size_of_image\":%u,\"pe_sha256\":\"%s\",\"sym_overrides\":{\"var_map_find\":\"0x%X\"}}",
@@ -485,7 +464,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // 2c. Mismatched PE SHA-256 MUST be rejected.
     char bad_sha_hex[65]{};
     std::memcpy(bad_sha_hex, hdr_hex, 65u);
     bad_sha_hex[0] = (bad_sha_hex[0] == 'a') ? 'b' : 'a';
@@ -499,7 +477,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // 2d. Out-of-bounds symbol RVA MUST be rejected when verified against PeView.
     char bad_rva_json[512]{};
     _snprintf_s(bad_rva_json, sizeof(bad_rva_json), _TRUNCATE,
                 "{\"size_of_image\":%u,\"pe_sha256\":\"%s\",\"sym_overrides\":{\"var_map_find\":\"0x%X\"}}",
@@ -510,7 +487,6 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
-    // Reset active disabled-subsystem state cleanly before live tests.
     sig_engine::OverrideTable empty_ov{};
     hoi4_sigs::ApplyHoi4OverrideTable(pe, empty_ov, s);
     if (hoi4_sigs::IsSubsystemForceDisabled("supply")) {

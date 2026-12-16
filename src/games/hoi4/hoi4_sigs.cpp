@@ -601,7 +601,6 @@ struct ParallelRawAobCache {
             }
         }
 
-        // Pass 2 (0-hit AutoWildcard fallback): strictly skipped when Pass 1 resolved all patterns (0.00 ms overhead).
         bool any_miss = false;
         for (const Entry& e : entries) {
             if (e.hit_count == 0u) {
@@ -10451,13 +10450,11 @@ void ApplyHoi4OverrideTable(const sig_engine::PeView& pe,
         }
     };
 
-    // 1. All Body-Contracted hooked RVAs (applied AFTER Body-Contract verification so hotfixes win).
 #define HOI4_APPLY_CONTRACT_OV(nm, rf, nf, dh1, dh2, bh1, bh2) \
     apply_hooked(nm, #rf, out.rf, out.nf);
     HOI4_BODY_CONTRACT_SLOTS(HOI4_APPLY_CONTRACT_OV)
 #undef HOI4_APPLY_CONTRACT_OV
 
-    // 2. Remaining hooked (rva_*, near_*) slots outside Body-Contract table.
 #define HOI4_APPLY_HOOK_OV(nm, rf, nf) apply_hooked(nm, #rf, out.rf, out.nf);
     HOI4_APPLY_HOOK_OV("task_wait",          rva_task_wait,          near_task_wait)
     HOI4_APPLY_HOOK_OV("worker_entry",       rva_worker_entry,       near_worker_entry)
@@ -10486,7 +10483,6 @@ void ApplyHoi4OverrideTable(const sig_engine::PeView& pe,
     HOI4_APPLY_HOOK_OV("locked_remove_ptr",  rva_locked_remove_ptr,  near_locked_remove_ptr)
 #undef HOI4_APPLY_HOOK_OV
 
-    // 3. Major non-near RVA slots (IAT, globals, zlib bridge, helpers, mid-function patch sites).
 #define HOI4_APPLY_RVA_OV(nm, rf) apply_rva_only(nm, #rf, out.rf);
     HOI4_APPLY_RVA_OV("iat_heap_alloc",          iat_heap_alloc)
     HOI4_APPLY_RVA_OV("iat_heap_free",           iat_heap_free)
@@ -10557,7 +10553,6 @@ void ApplyHoi4OverrideTable(const sig_engine::PeView& pe,
     HOI4_APPLY_RVA_OV("mod_children_resize",     rva_mod_children_resize)
 #undef HOI4_APPLY_RVA_OV
 
-    // 4. Struct offsets & extracted constants (off_overrides).
     auto apply_off = [&](const char* key, uint32_t& field) noexcept {
         uint32_t v = 0u;
         if (ov.LookupOff(key, v)) {
@@ -10604,7 +10599,6 @@ void ApplyHoi4OverrideTable(const sig_engine::PeView& pe,
         AuditCoreStructOffsets(out);
     }
 
-    // 5. Subsystem force-disable directives.
     try {
         g_override_disabled_subsystems = ov.force_disable_subsystems;
     } catch (...) {

@@ -5,7 +5,7 @@
 namespace sig_engine {
 struct PeView;
 struct OverrideTable;
-} // namespace sig_engine
+}
 
 namespace hoi4_sigs {
 
