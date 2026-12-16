@@ -1,0 +1,126 @@
+<Page x:Class="Hoi4MpLauncher.App.Views.Pages.SettingsPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Title="設定"
+      Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <ScrollViewer VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="0,2,0,8">
+            <ui:TextBlock Text="設定"
+                          FontTypography="BodyStrong"
+                          Margin="0,0,0,10" />
+
+            <!-- HOI4 Directory -->
+            <ui:CardControl Margin="0,0,0,6"
+                            Icon="{ui:SymbolIcon Folder24}"
+                            ToolTip="hoi4.exe が存在する HOI4 インストールフォルダ"
+                            ToolTipService.InitialShowDelay="200">
+                <ui:CardControl.Header>
+                    <TextBlock Text="HOI4 フォルダ"
+                               FontSize="13.5"
+                               VerticalAlignment="Center" />
+                </ui:CardControl.Header>
+                <StackPanel Orientation="Horizontal">
+                    <ui:TextBox Text="{Binding Hoi4Directory, UpdateSourceTrigger=PropertyChanged}"
+                                Width="236"
+                                PlaceholderText="自動検出または指定..." />
+                    <ui:Button Icon="{ui:SymbolIcon Search20}"
+                               Command="{Binding AutoDetectHoi4Command}"
+                               Margin="6,0,0,0"
+                               Padding="8,6"
+                               ToolTip="Steam ライブラリから自動検出" />
+                    <ui:Button Icon="{ui:SymbolIcon FolderOpen20}"
+                               Command="{Binding BrowseHoi4DirectoryCommand}"
+                               Margin="6,0,0,0"
+                               Padding="8,6"
+                               ToolTip="フォルダを参照..." />
+                </StackPanel>
+            </ui:CardControl>
+
+            <!-- Local DLL Directory -->
+            <ui:CardControl Margin="0,0,0,6"
+                            Icon="{ui:SymbolIcon Box24}"
+                            ToolTip="version.dll / hoi4_perf_accel.dll の配置元フォルダ"
+                            ToolTipService.InitialShowDelay="200">
+                <ui:CardControl.Header>
+                    <TextBlock Text="ローカル DLL"
+                               FontSize="13.5"
+                               VerticalAlignment="Center" />
+                </ui:CardControl.Header>
+                <StackPanel Orientation="Horizontal">
+                    <ui:TextBox Text="{Binding LocalDllDirectory, UpdateSourceTrigger=PropertyChanged}"
+                                Width="278"
+                                PlaceholderText="既定フォルダ..." />
+                    <ui:Button Icon="{ui:SymbolIcon FolderOpen20}"
+                               Command="{Binding BrowseLocalDllDirectoryCommand}"
+                               Margin="6,0,0,0"
+                               Padding="8,6"
+                               ToolTip="フォルダを参照..." />
+                </StackPanel>
+            </ui:CardControl>
+
+            <!-- Core DLL Update (Expander hides Manifest URL until needed) -->
+            <ui:CardExpander Margin="0,0,0,6"
+                             Icon="{ui:SymbolIcon ArrowDownload24}"
+                             IsExpanded="False"
+                             ToolTip="{Binding UpdateTooltipText}"
+                             ToolTipService.InitialShowDelay="200">
+                <ui:CardExpander.Header>
+                    <DockPanel LastChildFill="False">
+                        <TextBlock DockPanel.Dock="Left"
+                                   Text="コア DLL 更新"
+                                   FontSize="13.5"
+                                   VerticalAlignment="Center" />
+                        <ui:Button DockPanel.Dock="Right"
+                                   Content="更新確認"
+                                   Command="{Binding CheckAndApplyUpdateCommand}"
+                                   IsEnabled="{Binding IsNotBusy}"
+                                   Margin="0,0,8,0" />
+                    </DockPanel>
+                </ui:CardExpander.Header>
+                <ui:TextBox Text="{Binding ManifestUrl, UpdateSourceTrigger=PropertyChanged}"
+                            PlaceholderText="manifest.json URL"
+                            ToolTip="自動アップデート用 manifest.json URL" />
+            </ui:CardExpander>
+
+            <!-- Steam Launch Wrapper -->
+            <ui:CardControl Margin="0,0,0,6"
+                            Icon="{ui:SymbolIcon Code24}"
+                            ToolTip="{Binding WrapTooltipText}"
+                            ToolTipService.InitialShowDelay="200"
+                            ToolTipService.ShowDuration="20000">
+                <ui:CardControl.Header>
+                    <TextBlock Text="Steam 起動オプション"
+                               FontSize="13.5"
+                               VerticalAlignment="Center" />
+                </ui:CardControl.Header>
+                <ui:Button Content="コマンドをコピー"
+                           Icon="{ui:SymbolIcon Copy20}"
+                           Command="{Binding CopyWrapOptionCommand}" />
+            </ui:CardControl>
+
+            <!-- Clean Uninstall / Restore Vanilla -->
+            <ui:CardControl Margin="0,0,0,10"
+                            Icon="{ui:SymbolIcon Delete24}"
+                            ToolTip="管理下の version.dll・plugins\hoi4_perf_accel.dll・launch_state.ini を安全に削除します（管理外の未知 version.dll は保護されます）。"
+                            ToolTipService.InitialShowDelay="200"
+                            ToolTipService.ShowDuration="15000">
+                <ui:CardControl.Header>
+                    <TextBlock Text="バニラ復元"
+                               FontSize="13.5"
+                               VerticalAlignment="Center" />
+                </ui:CardControl.Header>
+                <ui:Button Content="復元"
+                           Appearance="Danger"
+                           Command="{Binding UninstallProxyCommand}" />
+            </ui:CardControl>
+
+            <ui:Button Content="保存"
+                       HorizontalAlignment="Right"
+                       Command="{Binding SaveSettingsCommand}"
+                       ToolTip="パスと更新 URL 設定を保存して再検証"
+                       ToolTipService.InitialShowDelay="200" />
+        </StackPanel>
+    </ScrollViewer>
+</Page>

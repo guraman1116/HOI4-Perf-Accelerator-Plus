@@ -1,0 +1,171 @@
+<Page x:Class="Hoi4MpLauncher.App.Views.Pages.HomePage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Title="ホーム"
+      Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+      ScrollViewer.CanContentScroll="False">
+    <StackPanel VerticalAlignment="Top">
+        <!-- Preset Header + Hover-only Hardware Diagnosis -->
+        <DockPanel Margin="0,2,0,10">
+            <ui:TextBlock DockPanel.Dock="Left"
+                          Text="プリセット"
+                          FontTypography="BodyStrong"
+                          VerticalAlignment="Center" />
+            <Border DockPanel.Dock="Right"
+                    Background="Transparent"
+                    Padding="6,4"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Center"
+                    ToolTip="{Binding HardwareTooltipText}"
+                    ToolTipService.InitialShowDelay="150"
+                    ToolTipService.ShowDuration="20000">
+                <ui:SymbolIcon Symbol="Info16"
+                               FontSize="15"
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}" />
+            </Border>
+        </DockPanel>
+
+        <!-- Base Presets (Complete Vanilla / MP Standard) -->
+        <Border Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="4">
+            <ListBox ItemsSource="{Binding Presets}"
+                     SelectedItem="{Binding SelectedPreset, Mode=TwoWay}"
+                     BorderThickness="0"
+                     Background="Transparent"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                <ListBox.ItemContainerStyle>
+                    <Style TargetType="ListBoxItem" BasedOn="{StaticResource WinUIListItemStyle}">
+                        <Setter Property="ToolTip" Value="{Binding TooltipText}" />
+                        <Setter Property="ToolTipService.InitialShowDelay" Value="200" />
+                        <Setter Property="ToolTipService.ShowDuration" Value="15000" />
+                    </Style>
+                </ListBox.ItemContainerStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <DockPanel LastChildFill="False">
+                            <TextBlock DockPanel.Dock="Left"
+                                       Text="{Binding ShortDisplayName}"
+                                       FontSize="14"
+                                       VerticalAlignment="Center" />
+                            <TextBlock DockPanel.Dock="Right"
+                                       Text="推奨"
+                                       FontSize="11.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                       VerticalAlignment="Center"
+                                       Visibility="{Binding IsRecommended, Converter={StaticResource BoolToVis}}" />
+                        </DockPanel>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+        </Border>
+
+        <!-- Composable Options (Enabled when MP Standard is selected) -->
+        <ui:TextBlock Text="オプション"
+                      FontTypography="BodyStrong"
+                      Margin="0,16,0,10" />
+
+        <Border Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                IsEnabled="{Binding IsAccelOptionsEnabled}">
+            <Border.Style>
+                <Style TargetType="Border">
+                    <Setter Property="Opacity" Value="1.0" />
+                    <Style.Triggers>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.5" />
+                        </Trigger>
+                    </Style.Triggers>
+                </Style>
+            </Border.Style>
+            <StackPanel>
+                <!-- Low-Spec / Processing Load Reduction Toggle -->
+                <DockPanel Background="Transparent"
+                           Margin="16,11"
+                           ToolTip="{Binding LowSpecTooltipText}"
+                           ToolTipService.InitialShowDelay="200"
+                           ToolTipService.ShowDuration="15000"
+                           ToolTipService.ShowOnDisabled="True">
+                    <ui:ToggleSwitch DockPanel.Dock="Right"
+                                     IsChecked="{Binding LowSpecRescueEnabled, Mode=TwoWay}"
+                                     VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ui:SymbolIcon Symbol="Gauge20"
+                                       FontSize="18"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       Margin="0,0,12,0"
+                                       VerticalAlignment="Center" />
+                        <TextBlock Text="処理負荷軽減"
+                                   FontSize="14"
+                                   VerticalAlignment="Center" />
+                        <TextBlock Text="推奨"
+                                   FontSize="11.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"
+                                   Margin="8,0,0,0"
+                                   VerticalAlignment="Center"
+                                   Visibility="{Binding IsLowSpecRecommended, Converter={StaticResource BoolToVis}}" />
+                    </StackPanel>
+                </DockPanel>
+
+                <Rectangle Height="1"
+                           Fill="{DynamicResource DividerStrokeColorDefaultBrush}"
+                           Margin="16,0" />
+
+                <!-- Network Stabilization Toggle -->
+                <DockPanel Background="Transparent"
+                           Margin="16,11"
+                           ToolTip="{Binding NetworkStabilizeTooltipText}"
+                           ToolTipService.InitialShowDelay="200"
+                           ToolTipService.ShowDuration="15000"
+                           ToolTipService.ShowOnDisabled="True">
+                    <ui:ToggleSwitch DockPanel.Dock="Right"
+                                     IsChecked="{Binding NetworkStabilizeEnabled, Mode=TwoWay}"
+                                     VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ui:SymbolIcon Symbol="Wifi120"
+                                       FontSize="18"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       Margin="0,0,12,0"
+                                       VerticalAlignment="Center" />
+                        <TextBlock Text="回線安定化"
+                                   FontSize="14"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </DockPanel>
+
+                <Rectangle Height="1"
+                           Fill="{DynamicResource DividerStrokeColorDefaultBrush}"
+                           Margin="16,0" />
+
+                <!-- Save Transfer Zstd Compression Toggle -->
+                <DockPanel Background="Transparent"
+                           Margin="16,11"
+                           ToolTip="{Binding ZstdTooltipText}"
+                           ToolTipService.InitialShowDelay="200"
+                           ToolTipService.ShowDuration="15000"
+                           ToolTipService.ShowOnDisabled="True">
+                    <ui:ToggleSwitch DockPanel.Dock="Right"
+                                     IsChecked="{Binding ZstdPayloadEnabled, Mode=TwoWay}"
+                                     VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ui:SymbolIcon Symbol="Archive20"
+                                       FontSize="18"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       Margin="0,0,12,0"
+                                       VerticalAlignment="Center" />
+                        <TextBlock Text="セーブ転送 Zstd 圧縮"
+                                   FontSize="14"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </DockPanel>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</Page>

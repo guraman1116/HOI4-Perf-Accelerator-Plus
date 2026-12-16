@@ -1,0 +1,144 @@
+<Page x:Class="Hoi4MpLauncher.App.Views.Pages.ModsPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Title="Mod"
+      Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Minimal Toolbar -->
+        <DockPanel Grid.Row="0" Margin="0,2,0,10">
+            <ui:TextBlock DockPanel.Dock="Left"
+                          Text="有効な Mod"
+                          FontTypography="BodyStrong"
+                          VerticalAlignment="Center" />
+            <StackPanel DockPanel.Dock="Right"
+                        Orientation="Horizontal"
+                        HorizontalAlignment="Right">
+                <ui:Button Icon="{ui:SymbolIcon ArrowSync20}"
+                           Command="{Binding RefreshModsCommand}"
+                           Padding="8,6"
+                           Margin="0,0,6,0"
+                           ToolTip="dlc_load.json を再読込"
+                           ToolTipService.InitialShowDelay="200" />
+                <ui:Button Content="共有コードをコピー"
+                           Icon="{ui:SymbolIcon Copy20}"
+                           Command="{Binding GenerateShareCodeCommand}"
+                           ToolTip="現在の有効 Mod から共有コードを生成してコピー"
+                           ToolTipService.InitialShowDelay="200" />
+            </StackPanel>
+        </DockPanel>
+
+        <!-- Active Mods List (1 line per mod; hover for descriptor & workshop ID) -->
+        <Border Grid.Row="1"
+                Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                BorderThickness="1"
+                CornerRadius="8"
+                Padding="4">
+            <Grid>
+                <ListBox ItemsSource="{Binding CurrentMods}"
+                         BorderThickness="0"
+                         Background="Transparent"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                         Visibility="{Binding HasMods, Converter={StaticResource BoolToVis}}">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem" BasedOn="{StaticResource WinUIListItemStyle}">
+                            <Setter Property="Padding" Value="12,7" />
+                            <Setter Property="ToolTipService.InitialShowDelay" Value="200" />
+                            <Setter Property="ToolTipService.ShowDuration" Value="15000" />
+                            <Setter Property="ToolTip">
+                                <Setter.Value>
+                                    <MultiBinding StringFormat="{}{0}&#x0a;Workshop ID: {1}">
+                                        <Binding Path="Descriptor" />
+                                        <Binding Path="WorkshopId" TargetNullValue="-" />
+                                    </MultiBinding>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <TextBlock Text="{Binding Name}"
+                                       FontSize="13.5"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" />
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+
+                <TextBlock Text="有効な Mod はありません"
+                           FontSize="13"
+                           Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                           HorizontalAlignment="Center"
+                           VerticalAlignment="Center"
+                           Visibility="{Binding HasNoMods, Converter={StaticResource BoolToVis}}" />
+            </Grid>
+        </Border>
+
+        <!-- Compact Share Code Import & Conditional Missing Mods -->
+        <StackPanel Grid.Row="2" Margin="0,10,0,0">
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right"
+                            Orientation="Horizontal"
+                            Margin="8,0,0,0">
+                    <ui:Button Content="検証"
+                               Command="{Binding ValidateShareCodeCommand}"
+                               Margin="0,0,6,0"
+                               ToolTip="共有コードを解析して未購読 Mod を確認"
+                               ToolTipService.InitialShowDelay="200" />
+                    <ui:Button Content="適用"
+                               Appearance="Primary"
+                               Command="{Binding ApplyImportedPlaysetCommand}"
+                               IsEnabled="{Binding CanApplyImportedPlayset}"
+                               ToolTip="検証済みプレイセットを dlc_load.json へ適用（既存ファイルの .bak を自動作成）"
+                               ToolTipService.InitialShowDelay="200" />
+                </StackPanel>
+                <ui:TextBox Text="{Binding ImportShareCodeInput, UpdateSourceTrigger=PropertyChanged}"
+                            PlaceholderText="共有コードを貼り付け..."
+                            ClearButtonEnabled="True" />
+            </DockPanel>
+
+            <!-- Missing Mods List (Hidden unless missing mods are detected) -->
+            <Border Margin="0,8,0,0"
+                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="8,6"
+                    Visibility="{Binding HasMissingMods, Converter={StaticResource BoolToVis}}">
+                <ScrollViewer MaxHeight="104" VerticalScrollBarVisibility="Auto">
+                    <ItemsControl ItemsSource="{Binding MissingMods}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel Margin="0,2"
+                                           Background="Transparent"
+                                           ToolTip="{Binding Descriptor}"
+                                           ToolTipService.InitialShowDelay="200">
+                                    <ui:Button DockPanel.Dock="Right"
+                                               Content="Workshop"
+                                               Icon="{ui:SymbolIcon Open20}"
+                                               Padding="10,4"
+                                               Command="{Binding DataContext.OpenWorkshopPageCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                                               CommandParameter="{Binding}"
+                                               ToolTip="Steam Workshop ページを開く" />
+                                    <TextBlock Text="{Binding Name}"
+                                               FontSize="13"
+                                               Foreground="{DynamicResource SystemFillColorCriticalBrush}"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center"
+                                               Margin="0,0,8,0" />
+                                </DockPanel>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </ScrollViewer>
+            </Border>
+        </StackPanel>
+    </Grid>
+</Page>

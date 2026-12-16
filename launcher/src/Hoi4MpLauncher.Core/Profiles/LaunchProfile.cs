@@ -164,4 +164,61 @@ public sealed record LaunchProfile
         return BuiltInPresets.FirstOrDefault(p => string.Equals(p.Id, id, StringComparison.OrdinalIgnoreCase))
             ?? BuiltInPresets.First(p => p.Id == PresetIds.MpStandard);
     }
+
+    public static LaunchProfile Compose(
+        LaunchProfile baseProfile,
+        bool lowSpecRescue,
+        bool networkStabilize)
+    {
+        if (baseProfile.IsCleanMode)
+            return baseProfile;
+
+        var result = baseProfile;
+
+        if (lowSpecRescue)
+        {
+            result = result with
+            {
+                MpAllSpeedGovernor = true,
+                MpTargetRenderMs = 33,
+                MpInteractiveRenderMs = 16,
+                MpInputHoldMs = 250,
+                MpLagRescueEnable = true,
+                MpLagRescueDutyPct = 45,
+                MpLagRescueMaxRenderMs = 66,
+                EntityAnimIntervalMs = 80,
+                MpGovernWhenPaused = false
+            };
+        }
+
+        if (networkStabilize)
+        {
+            result = result with
+            {
+                MpCongestionProfile = 1,
+                MpInitInFlightChunks = 8,
+                MpMaxInFlightChunks = 20,
+                MpInitBurstChunks = 4,
+                MpMinInFlightChunks = 4,
+                MpRttBackoffEnable = true,
+                MpRttInflateRatioPct = 140,
+                MpRttInflateMarginMs = 25,
+                MpPerChunkRtoEnable = true,
+                MpPerChunkRtoMinSec = 2.5,
+                MpPerChunkRtoMaxSec = 8.0,
+                MpRetransmitTimeoutSec = 10,
+                MpZstdLevel = 5
+            };
+        }
+
+        string effectiveId = (lowSpecRescue, networkStabilize) switch
+        {
+            (true, true) => "mp_low_spec_congested",
+            (true, false) => PresetIds.MpLowSpecRescue,
+            (false, true) => PresetIds.MpCongestedNet,
+            _ => baseProfile.Id
+        };
+
+        return result with { Id = effectiveId };
+    }
 }

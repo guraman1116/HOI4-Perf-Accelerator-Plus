@@ -96,4 +96,28 @@ public sealed class IniGeneratorTests
             if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void Compose_CombinesLowSpecAndNetworkStabilizeAndIgnoresTogglesInCleanMode()
+    {
+        var gen = new IniGenerator();
+        var standard = LaunchProfile.GetById(PresetIds.MpStandard);
+
+        var combined = LaunchProfile.Compose(standard, lowSpecRescue: true, networkStabilize: true);
+        Assert.Equal("mp_low_spec_congested", combined.Id);
+
+        var ini = gen.GenerateActiveIni(combined, zstdPayloadOverride: false);
+        Assert.Contains("mp_target_render_ms = 33", ini);
+        Assert.Contains("mp_lag_rescue_duty_pct = 45", ini);
+        Assert.Contains("entity_anim_interval_ms = 80", ini);
+        Assert.Contains("mp_congestion_profile = 1", ini);
+        Assert.Contains("mp_max_in_flight_chunks = 20", ini);
+        Assert.Contains("mp_rtt_inflate_ratio_pct = 140", ini);
+        Assert.Contains("mp_zstd_payload = 0", ini);
+        Assert.Contains("mp_zstd_level = 5", ini);
+
+        var clean = LaunchProfile.Compose(LaunchProfile.GetById(PresetIds.VanillaClean), lowSpecRescue: true, networkStabilize: true);
+        Assert.True(clean.IsCleanMode);
+        Assert.Equal(PresetIds.VanillaClean, clean.Id);
+    }
 }

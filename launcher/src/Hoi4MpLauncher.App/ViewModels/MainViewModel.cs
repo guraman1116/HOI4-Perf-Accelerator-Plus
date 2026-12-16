@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
+using System.Text;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Hoi4MpLauncher.Core.Deployment;
@@ -9,6 +11,7 @@ using Hoi4MpLauncher.Core.Launch;
 using Hoi4MpLauncher.Core.Mods;
 using Hoi4MpLauncher.Core.Profiles;
 using Hoi4MpLauncher.Core.Settings;
+using Wpf.Ui.Controls;
 
 namespace Hoi4MpLauncher.App.ViewModels;
 
@@ -17,9 +20,11 @@ public sealed partial class PresetItemViewModel : ObservableObject
     public LaunchProfile Profile { get; }
     public string Id => Profile.Id;
     public string DisplayName => Profile.DisplayName;
+    public string ShortDisplayName { get; }
     public string TargetAudience => Profile.TargetAudience;
     public string Description => Profile.Description;
     public bool IsCleanMode => Profile.IsCleanMode;
+    public string TooltipText { get; }
 
     [ObservableProperty]
     private bool _isRecommended;
@@ -28,6 +33,49 @@ public sealed partial class PresetItemViewModel : ObservableObject
     {
         Profile = profile;
         _isRecommended = isRecommended;
+        bool isJapanese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("ja", StringComparison.OrdinalIgnoreCase);
+        ShortDisplayName = ResolveLocalizedName(profile, isJapanese);
+        string generalTarget = ResolveGeneralTargetAudience(profile);
+        TooltipText = $"{ShortDisplayName}\n対象: {generalTarget}\n{profile.Description}";
+    }
+
+    private static string ResolveLocalizedName(LaunchProfile profile, bool isJapanese)
+    {
+        if (isJapanese)
+        {
+            return profile.Id switch
+            {
+                PresetIds.VanillaClean => "完全バニラ",
+                PresetIds.MpStandard => "マルチ標準",
+                PresetIds.MpLowSpecRescue => "マルチ低スペック",
+                PresetIds.MpCongestedNet => "マルチ回線安定",
+                _ => ExtractShortName(profile.DisplayName)
+            };
+        }
+
+        return profile.Id switch
+        {
+            PresetIds.VanillaClean => "Vanilla Clean",
+            PresetIds.MpStandard => "MP Standard",
+            PresetIds.MpLowSpecRescue => "MP Low-Spec",
+            PresetIds.MpCongestedNet => "MP Congested Net",
+            _ => ExtractShortName(profile.DisplayName)
+        };
+    }
+
+    private static string ResolveGeneralTargetAudience(LaunchProfile profile) => profile.Id switch
+    {
+        PresetIds.VanillaClean => "バニラ互換・動作確認向け",
+        PresetIds.MpStandard => "標準〜高スペック・安定回線向け",
+        PresetIds.MpLowSpecRescue => "低〜中スペック・処理負荷軽減向け",
+        PresetIds.MpCongestedNet => "回線不安定・高遅延向け",
+        _ => profile.TargetAudience
+    };
+
+    private static string ExtractShortName(string displayName)
+    {
+        int idx = displayName.IndexOfAny(['（', '(']);
+        return idx > 0 ? displayName[..idx].Trim() : displayName;
     }
 }
 
@@ -46,6 +94,8 @@ public sealed partial class MainViewModel : ObservableObject
 
     private LauncherSettings _settings;
     private PlaysetValidationResult? _lastPlaysetValidation;
+    private CancellationTokenSource? _notificationCts;
+    private bool _isInitializing;
 
     // UI bridge delegates wired by MainWindow
     public Func<string, bool>? ConfirmUnknownProxyOverwrite { get; set; }
@@ -54,15 +104,36 @@ public sealed partial class MainViewModel : ObservableObject
     public Action<string>? CopyToClipboardAction { get; set; }
     public Action<string>? RevealFileInExplorerAction { get; set; }
 
-    // Header
+    // Core version & status
     [ObservableProperty] private string _coreVersionTag = LauncherSettings.DefaultCoreVersionTag;
     [ObservableProperty] private string _coreShortHash = "--------";
     [ObservableProperty] private string _statusBannerText = "準備完了";
 
     public string HeaderCoreBadge => $"Core {CoreVersionTag}  |  #{CoreShortHash}";
 
-    partial void OnCoreVersionTagChanged(string value) => OnPropertyChanged(nameof(HeaderCoreBadge));
-    partial void OnCoreShortHashChanged(string value) => OnPropertyChanged(nameof(HeaderCoreBadge));
+    partial void OnCoreVersionTagChanged(string value)
+    {
+        OnPropertyChanged(nameof(HeaderCoreBadge));
+        OnPropertyChanged(nameof(VersionTooltipText));
+        OnPropertyChanged(nameof(UpdateTooltipText));
+    }
+
+    partial void OnCoreShortHashChanged(string value)
+    {
+        OnPropertyChanged(nameof(HeaderCoreBadge));
+        OnPropertyChanged(nameof(VersionTooltipText));
+        OnPropertyChanged(nameof(UpdateTooltipText));
+    }
+
+    partial void OnStatusBannerTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(VersionTooltipText));
+    }
+
+    // Transient InfoBar notification (only shown on user actions / warnings / errors)
+    [ObservableProperty] private bool _isNotificationOpen;
+    [ObservableProperty] private string _notificationMessage = string.Empty;
+    [ObservableProperty] private InfoBarSeverity _notificationSeverity = InfoBarSeverity.Informational;
 
     // Dashboard: Hardware & Presets
     [ObservableProperty] private string _cpuSummary = "診断中...";
@@ -72,24 +143,60 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _recommendationHeadline = string.Empty;
     [ObservableProperty] private string _syncStatusText = "未同期";
     [ObservableProperty] private PresetItemViewModel? _selectedPreset;
+    [ObservableProperty] private bool _lowSpecRescueEnabled;
+    [ObservableProperty] private bool _networkStabilizeEnabled;
     [ObservableProperty] private bool _zstdPayloadEnabled = true;
+    [ObservableProperty] private bool _isLowSpecRecommended;
 
-    public bool IsZstdToggleEnabled => SelectedPreset is not null && !SelectedPreset.IsCleanMode;
+    public bool IsAccelOptionsEnabled => SelectedPreset is not null && !SelectedPreset.IsCleanMode;
+    public bool IsZstdToggleEnabled => IsAccelOptionsEnabled;
+
+    partial void OnSyncStatusTextChanged(string value) => OnPropertyChanged(nameof(VersionTooltipText));
 
     partial void OnSelectedPresetChanged(PresetItemViewModel? value)
     {
+        OnPropertyChanged(nameof(IsAccelOptionsEnabled));
         OnPropertyChanged(nameof(IsZstdToggleEnabled));
-        if (value is not null)
+        OnPropertyChanged(nameof(LaunchTooltipText));
+        NotifyCompatibilityPropertiesChanged();
+        if (!_isInitializing && value is not null)
         {
             _settings.SelectedPresetId = value.Id;
             _settingsStore.Save(_settings);
         }
     }
 
+    partial void OnLowSpecRescueEnabledChanged(bool value)
+    {
+        OnPropertyChanged(nameof(LaunchTooltipText));
+        NotifyCompatibilityPropertiesChanged();
+        if (!_isInitializing)
+        {
+            _settings.LowSpecRescueEnabled = value;
+            _settingsStore.Save(_settings);
+        }
+    }
+
+    partial void OnNetworkStabilizeEnabledChanged(bool value)
+    {
+        OnPropertyChanged(nameof(LaunchTooltipText));
+        NotifyCompatibilityPropertiesChanged();
+        if (!_isInitializing)
+        {
+            _settings.NetworkStabilizeEnabled = value;
+            _settingsStore.Save(_settings);
+        }
+    }
+
     partial void OnZstdPayloadEnabledChanged(bool value)
     {
-        _settings.ZstdPayloadEnabled = value;
-        _settingsStore.Save(_settings);
+        OnPropertyChanged(nameof(LaunchTooltipText));
+        NotifyCompatibilityPropertiesChanged();
+        if (!_isInitializing)
+        {
+            _settings.ZstdPayloadEnabled = value;
+            _settingsStore.Save(_settings);
+        }
     }
 
     public ObservableCollection<PresetItemViewModel> Presets { get; } = [];
@@ -99,16 +206,29 @@ public sealed partial class MainViewModel : ObservableObject
     public ObservableCollection<MissingModInfo> MissingMods { get; } = [];
     [ObservableProperty] private string _exportedShareCode = string.Empty;
     [ObservableProperty] private string _importShareCodeInput = string.Empty;
-    [ObservableProperty] private string _importStatusText = "共有コードを貼り付けて「検証」を押してください。";
+    [ObservableProperty] private string _importStatusText = string.Empty;
     [ObservableProperty] private bool _canApplyImportedPlayset;
+
+    public string ModCountLabel => CurrentMods.Count == 1 ? "1 Mod" : $"{CurrentMods.Count} Mods";
+    public bool HasMods => CurrentMods.Count > 0;
+    public bool HasNoMods => CurrentMods.Count == 0;
+    public bool HasMissingMods => MissingMods.Count > 0;
+    public bool HasImportStatus => !string.IsNullOrWhiteSpace(ImportStatusText);
+
+    partial void OnImportStatusTextChanged(string value) => OnPropertyChanged(nameof(HasImportStatus));
 
     // Diagnostics tab
     [ObservableProperty] private string _diagnosisHeadline = "テレメトリ未読込";
-    [ObservableProperty] private string _cpuMetricsText = "-";
-    [ObservableProperty] private string _networkMetricsText = "-";
+    [ObservableProperty] private string _cpuMetricsText = "データなし";
+    [ObservableProperty] private string _networkMetricsText = "データなし";
     [ObservableProperty] private string _zstdMetricsText = "-";
+    [ObservableProperty] private string _cpuMetricCompact = "データなし";
+    [ObservableProperty] private string _networkMetricCompact = "データなし";
+    [ObservableProperty] private string _zstdMetricCompact = "-";
     [ObservableProperty] private string _telemetryRecommendedPresetId = PresetIds.MpStandard;
     [ObservableProperty] private bool _hasTelemetryData;
+    private bool _telemetryCpuBottleneck;
+    private bool _telemetryNetworkCongestion;
 
     // Settings tab
     [ObservableProperty] private string _hoi4Directory = string.Empty;
@@ -118,7 +238,136 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _steamWrapSnippet = string.Empty;
     [ObservableProperty] private bool _isBusy;
     public bool IsNotBusy => !IsBusy;
+
     partial void OnIsBusyChanged(bool value) => OnPropertyChanged(nameof(IsNotBusy));
+    partial void OnHoi4DirectoryChanged(string value) => OnPropertyChanged(nameof(VersionTooltipText));
+    partial void OnSteamWrapSnippetChanged(string value) => OnPropertyChanged(nameof(WrapTooltipText));
+
+    // Hover-only detailed ToolTips
+    public string HardwareTooltipText =>
+        $"ハードウェア自動診断\n" +
+        $"CPU: {CpuSummary} ({Avx2Summary})\n" +
+        $"RAM: {RamSummary}\n" +
+        $"GPU: {GpuSummary}\n" +
+        $"{RecommendationHeadline}";
+
+    public string VersionTooltipText
+    {
+        get
+        {
+            var hoi4Text = string.IsNullOrWhiteSpace(Hoi4Directory) ? "未設定" : Hoi4Directory;
+            return $"Core: {CoreVersionTag} (#{CoreShortHash})\n" +
+                   $"DLL: {SyncStatusText}\n" +
+                   $"HOI4: {hoi4Text}\n" +
+                   $"状態: {StatusBannerText}";
+        }
+    }
+
+    public string ModsTooltipText
+    {
+        get
+        {
+            if (CurrentMods.Count == 0)
+                return "有効な Mod はありません（クリックして Mod 画面へ）";
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"有効な Mod ({CurrentMods.Count} 件) — クリックして開く");
+            int limit = Math.Min(CurrentMods.Count, 12);
+            for (int i = 0; i < limit; i++)
+            {
+                sb.Append("・").Append(CurrentMods[i].Name);
+                if (i < limit - 1 || CurrentMods.Count > limit)
+                    sb.AppendLine();
+            }
+            if (CurrentMods.Count > limit)
+            {
+                sb.Append($"…他 {CurrentMods.Count - limit} 件");
+            }
+            return sb.ToString();
+        }
+    }
+
+    public bool IsVanillaMpCompatible => SelectedPreset is null || SelectedPreset.IsCleanMode || !ZstdPayloadEnabled;
+    public bool IsVanillaMpIncompatible => !IsVanillaMpCompatible;
+    public string VanillaCompatibilityLabel => IsVanillaMpCompatible ? "バニラMP互換" : "バニラMP非互換";
+
+    public string VanillaCompatibilityTooltipText
+    {
+        get
+        {
+            var presetName = SelectedPreset?.ShortDisplayName ?? "未選択";
+            bool isClean = SelectedPreset?.IsCleanMode == true;
+
+            string statusLine;
+            string presetDetail;
+            string zstdDetail;
+
+            if (isClean)
+            {
+                statusLine = "完全バニラとの MP 互換性: 互換（完全バニラ）";
+                presetDetail = $"プリセット: {presetName}（DLL 未ロード / mode=clean）";
+                zstdDetail = "セーブ転送 Zstd 圧縮: 無効";
+            }
+            else if (!ZstdPayloadEnabled)
+            {
+                statusLine = "完全バニラとの MP 互換性: 互換";
+                presetDetail = $"プリセット: {BuildActiveOptionSummary(presetName)}（プロトコル互換）";
+                zstdDetail = "セーブ転送 Zstd 圧縮: OFF（未導入プレイヤーと接続可能）";
+            }
+            else
+            {
+                statusLine = "完全バニラとの MP 互換性: 非互換（未導入プレイヤー不可）";
+                presetDetail = $"プリセット: {BuildActiveOptionSummary(presetName)}（加速有効）";
+                zstdDetail = "セーブ転送 Zstd 圧縮: ON（未導入プレイヤーと遊ぶ場合は OFF）";
+            }
+
+            string modDetail = CurrentMods.Count > 0
+                ? $"有効な Mod: {CurrentMods.Count} 件（Mod 構成は参加者間で一致が必要）"
+                : "有効な Mod: 0 件";
+
+            return $"{statusLine}\n・{presetDetail}\n・{zstdDetail}\n・{modDetail}";
+        }
+    }
+
+    public string LaunchTooltipText
+    {
+        get
+        {
+            var presetName = SelectedPreset?.ShortDisplayName ?? "未選択";
+            if (SelectedPreset?.IsCleanMode == true)
+            {
+                return $"Steam 経由で HOI4 を起動\nプリセット: {presetName}\nオプション: 無効（完全バニラ）";
+            }
+
+            return $"Steam 経由で HOI4 を起動\n" +
+                   $"プリセット: {presetName}\n" +
+                   $"処理負荷軽減: {(LowSpecRescueEnabled ? "ON" : "OFF")} / 回線安定化: {(NetworkStabilizeEnabled ? "ON" : "OFF")}\n" +
+                   $"セーブ転送 Zstd 圧縮: {(ZstdPayloadEnabled ? "ON" : "OFF")}";
+        }
+    }
+
+    public string LowSpecTooltipText =>
+        "非操作時の描画を 30fps に抑えつつ入力時は即 60fps 復帰し、CPU 負荷上昇時（Duty 45%〜）に段階的な救済と 3D アニメ間引きを行います。\n低〜中スペック環境・処理落ち対策向け。";
+
+    public string NetworkStabilizeTooltipText =>
+        "転送開始時のバーストと同時チャンク数を抑え、RTT 上昇時の早期バックオフとチャンク別早期再送を強化します（Zstd 有効時は圧縮レベル 5）。\n回線不安定・高遅延環境向け。";
+
+    public string ZstdTooltipText =>
+        "MP セーブ転送データを透過 Zstd 圧縮します。\n未導入プレイヤーと遊ぶ場合は OFF にしてください。";
+
+    private string BuildActiveOptionSummary(string presetName)
+    {
+        var opts = new List<string>(2);
+        if (LowSpecRescueEnabled) opts.Add("処理負荷軽減");
+        if (NetworkStabilizeEnabled) opts.Add("回線安定化");
+        return opts.Count > 0 ? $"{presetName} + {string.Join(" / ", opts)}" : presetName;
+    }
+
+    public string WrapTooltipText =>
+        $"Steam のプロパティ → 起動オプション に貼り付けると、Steam の「プレイ」ボタンから直接起動できます。\n\n{SteamWrapSnippet}";
+
+    public string UpdateTooltipText =>
+        $"現在のバージョン: {CoreVersionTag} (#{CoreShortHash})\n展開すると manifest.json URL を編集できます。";
 
     public MainViewModel(
         LauncherSettingsStore settingsStore,
@@ -149,51 +398,121 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void InitializeState()
     {
-        CoreVersionTag = string.IsNullOrWhiteSpace(_settings.CoreVersionTag)
-            ? LauncherSettings.DefaultCoreVersionTag
-            : _settings.CoreVersionTag;
-        ManifestUrl = string.IsNullOrWhiteSpace(_settings.ManifestUrl)
-            ? LauncherSettings.DefaultManifestUrl
-            : _settings.ManifestUrl;
-        ZstdPayloadEnabled = _settings.ZstdPayloadEnabled;
-
-        // 1. Hardware diagnosis
-        var hw = _hardwareInspector.Inspect();
-        var hybridText = hw.IsHybridCpu ? $"Hybrid ({hw.PerfCoreCount}P+{hw.EffCoreCount}E)" : "Uniform";
-        CpuSummary = $"{hw.PhysicalCores}C / {hw.LogicalCores}T ({hybridText})";
-        RamSummary = hw.TotalRamMb > 0 ? $"{hw.TotalRamMb / 1024.0:F1} GB" : "不明";
-        GpuSummary = hw.GpuVramMb > 0
-            ? $"{hw.GpuName} ({hw.GpuVramMb / 1024.0:F1} GB{(hw.IsIntegratedGpuOnly ? " / iGPU" : string.Empty)})"
-            : hw.GpuName;
-        Avx2Summary = hw.Avx2Supported ? "AVX2 対応" : "SSE2 フォールバック";
-        RecommendationHeadline = hw.RecommendationReason;
-
-        Presets.Clear();
-        foreach (var p in LaunchProfile.BuiltInPresets)
+        _isInitializing = true;
+        try
         {
-            Presets.Add(new PresetItemViewModel(p, string.Equals(p.Id, hw.RecommendedPresetId, StringComparison.OrdinalIgnoreCase)));
+            CoreVersionTag = string.IsNullOrWhiteSpace(_settings.CoreVersionTag)
+                ? LauncherSettings.DefaultCoreVersionTag
+                : _settings.CoreVersionTag;
+            ManifestUrl = string.IsNullOrWhiteSpace(_settings.ManifestUrl)
+                ? LauncherSettings.DefaultManifestUrl
+                : _settings.ManifestUrl;
+            ZstdPayloadEnabled = _settings.ZstdPayloadEnabled;
+
+            // 1. Hardware diagnosis
+            var hw = _hardwareInspector.Inspect();
+            var hybridText = hw.IsHybridCpu ? $"Hybrid ({hw.PerfCoreCount}P+{hw.EffCoreCount}E)" : "Uniform";
+            CpuSummary = $"{hw.PhysicalCores}C / {hw.LogicalCores}T ({hybridText})";
+            RamSummary = hw.TotalRamMb > 0 ? $"{hw.TotalRamMb / 1024.0:F1} GB" : "不明";
+            GpuSummary = hw.GpuVramMb > 0
+                ? $"{hw.GpuName} ({hw.GpuVramMb / 1024.0:F1} GB{(hw.IsIntegratedGpuOnly ? " / iGPU" : string.Empty)})"
+                : hw.GpuName;
+            Avx2Summary = hw.Avx2Supported ? "AVX2 対応" : "SSE2 フォールバック";
+            RecommendationHeadline = hw.RecommendationReason;
+            OnPropertyChanged(nameof(HardwareTooltipText));
+
+            IsLowSpecRecommended = string.Equals(hw.RecommendedPresetId, PresetIds.MpLowSpecRescue, StringComparison.OrdinalIgnoreCase);
+
+            // Base presets only (Low-Spec Rescue & Network Stabilize are composable toggles under MP Standard)
+            Presets.Clear();
+            Presets.Add(new PresetItemViewModel(LaunchProfile.GetById(PresetIds.VanillaClean), isRecommended: false));
+            Presets.Add(new PresetItemViewModel(LaunchProfile.GetById(PresetIds.MpStandard), isRecommended: true));
+
+            // Migrate legacy 4-preset settings cleanly
+            bool migratedLowSpec = _settings.LowSpecRescueEnabled ||
+                                   string.Equals(_settings.SelectedPresetId, PresetIds.MpLowSpecRescue, StringComparison.OrdinalIgnoreCase);
+            bool migratedNetStable = _settings.NetworkStabilizeEnabled ||
+                                     string.Equals(_settings.SelectedPresetId, PresetIds.MpCongestedNet, StringComparison.OrdinalIgnoreCase);
+            LowSpecRescueEnabled = migratedLowSpec;
+            NetworkStabilizeEnabled = migratedNetStable;
+
+            var initialPresetId = string.Equals(_settings.SelectedPresetId, PresetIds.VanillaClean, StringComparison.OrdinalIgnoreCase)
+                ? PresetIds.VanillaClean
+                : PresetIds.MpStandard;
+            SelectedPreset = Presets.FirstOrDefault(p => string.Equals(p.Id, initialPresetId, StringComparison.OrdinalIgnoreCase))
+                ?? Presets.FirstOrDefault(p => p.Id == PresetIds.MpStandard);
+
+            // 2. Steam / HOI4 detection
+            DetectHoi4Path(_settings.ManualHoi4Directory, showWarningIfMissing: true);
+
+            // 3. Local DLL directory & hash badge
+            LocalDllDirectory = ResolveLocalDllDirectory(_settings.LocalDllDirectory) ?? string.Empty;
+            RefreshCoreHashAndSyncStatus();
+
+            // 4. Steam --wrap snippet
+            var exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "Hoi4MpLauncher.exe");
+            SteamWrapSnippet = GameLaunchService.BuildSteamLaunchOptionSnippet(exePath);
+
+            // 5. Initial Mod list & Telemetry (silent)
+            RefreshModsCore(notifyUser: false);
+            RefreshTelemetryCore(notifyUser: false);
         }
+        finally
+        {
+            _isInitializing = false;
+        }
+    }
 
-        var initialPresetId = string.IsNullOrWhiteSpace(_settings.SelectedPresetId)
-            ? hw.RecommendedPresetId
-            : _settings.SelectedPresetId;
-        SelectedPreset = Presets.FirstOrDefault(p => string.Equals(p.Id, initialPresetId, StringComparison.OrdinalIgnoreCase))
-            ?? Presets.FirstOrDefault(p => p.Id == PresetIds.MpStandard);
+    private void Notify(string message, InfoBarSeverity severity = InfoBarSeverity.Informational, bool autoClose = true)
+    {
+        StatusBannerText = message;
+        NotificationMessage = message;
+        NotificationSeverity = severity;
+        IsNotificationOpen = true;
 
-        // 2. Steam / HOI4 detection
-        DetectHoi4Path(_settings.ManualHoi4Directory);
+        _notificationCts?.Cancel();
+        _notificationCts?.Dispose();
+        _notificationCts = null;
 
-        // 3. Local DLL directory & hash badge
-        LocalDllDirectory = ResolveLocalDllDirectory(_settings.LocalDllDirectory) ?? string.Empty;
-        RefreshCoreHashAndSyncStatus();
+        if (autoClose && severity is InfoBarSeverity.Informational or InfoBarSeverity.Success)
+        {
+            var cts = new CancellationTokenSource();
+            _notificationCts = cts;
+            _ = AutoDismissNotificationAsync(cts);
+        }
+    }
 
-        // 4. Steam --wrap snippet
-        var exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "Hoi4MpLauncher.exe");
-        SteamWrapSnippet = GameLaunchService.BuildSteamLaunchOptionSnippet(exePath);
+    private async Task AutoDismissNotificationAsync(CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(4000, cts.Token);
+            if (!cts.IsCancellationRequested)
+            {
+                IsNotificationOpen = false;
+            }
+        }
+        catch (TaskCanceledException)
+        {
+            // Superseded by a newer notification
+        }
+    }
 
-        // 5. Initial Mod list & Telemetry
-        RefreshMods();
-        RefreshTelemetry();
+    private void NotifyCompatibilityPropertiesChanged()
+    {
+        OnPropertyChanged(nameof(IsVanillaMpCompatible));
+        OnPropertyChanged(nameof(IsVanillaMpIncompatible));
+        OnPropertyChanged(nameof(VanillaCompatibilityLabel));
+        OnPropertyChanged(nameof(VanillaCompatibilityTooltipText));
+    }
+
+    private void NotifyModPropertiesChanged()
+    {
+        OnPropertyChanged(nameof(ModCountLabel));
+        OnPropertyChanged(nameof(HasMods));
+        OnPropertyChanged(nameof(HasNoMods));
+        OnPropertyChanged(nameof(ModsTooltipText));
+        OnPropertyChanged(nameof(VanillaCompatibilityTooltipText));
     }
 
     public static string? ResolveLocalDllDirectory(string? configuredDir)
@@ -227,20 +546,25 @@ public sealed partial class MainViewModel : ObservableObject
         return !string.IsNullOrWhiteSpace(configuredDir) ? configuredDir : baseDir;
     }
 
-    private void DetectHoi4Path(string? manualDir)
+    private void DetectHoi4Path(string? manualDir, bool showWarningIfMissing = false)
     {
         var loc = _steamLocator.Locate(manualDir);
         if (loc.IsValid && !string.IsNullOrWhiteSpace(loc.Hoi4Directory))
         {
             Hoi4Directory = loc.Hoi4Directory;
             WorkshopDirectory = loc.WorkshopDirectory ?? string.Empty;
-            StatusBannerText = $"HOI4 検出完了 ({loc.DetectionSource}): {Hoi4Directory}";
+            StatusBannerText = $"HOI4 検出完了 ({loc.DetectionSource})";
         }
         else
         {
             Hoi4Directory = manualDir ?? string.Empty;
             WorkshopDirectory = string.Empty;
-            StatusBannerText = "HOI4 フォルダが自動検出できませんでした。Settings タブで手動指定してください。";
+            const string missingMsg = "HOI4 フォルダが自動検出できませんでした。設定画面で指定してください。";
+            StatusBannerText = missingMsg;
+            if (showWarningIfMissing)
+            {
+                Notify(missingMsg, InfoBarSeverity.Warning, autoClose: false);
+            }
         }
     }
 
@@ -265,12 +589,12 @@ public sealed partial class MainViewModel : ObservableObject
             {
                 var h = ProxyDeployer.ComputeSha256Hex(localPlugin);
                 CoreShortHash = ProxyDeployer.ShortHash(h);
-                SyncStatusText = $"ローカル DLL 待機中 (#{CoreShortHash}) — 起動時に自動配置されます";
+                SyncStatusText = $"ローカル DLL 待機中 (#{CoreShortHash}) — 起動時に自動配置";
             }
             else
             {
                 CoreShortHash = "--------";
-                SyncStatusText = "未配置（Settings でローカル DLL フォルダ指定または更新取得してください）";
+                SyncStatusText = "未配置（設定でローカル DLL フォルダ指定または更新取得）";
             }
         }
         catch
@@ -287,17 +611,20 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (SelectedPreset is null)
         {
-            StatusBannerText = "プリセットを選択してください。";
+            Notify("プリセットを選択してください。", InfoBarSeverity.Warning);
             return;
         }
 
         if (string.IsNullOrWhiteSpace(Hoi4Directory) || !File.Exists(Path.Combine(Hoi4Directory, "hoi4.exe")))
         {
-            StatusBannerText = "HOI4 フォルダ (hoi4.exe) が見つかりません。Settings タブで指定してください。";
+            Notify("HOI4 フォルダ (hoi4.exe) が見つかりません。設定画面で指定してください。", InfoBarSeverity.Error, autoClose: false);
             return;
         }
 
-        var profile = SelectedPreset.Profile;
+        var profile = LaunchProfile.Compose(
+            SelectedPreset.Profile,
+            LowSpecRescueEnabled,
+            NetworkStabilizeEnabled);
 
         // Deploy managed proxy & plugin DLLs if source DLLs are present
         string srcVer = Path.Combine(LocalDllDirectory, "version.dll");
@@ -314,7 +641,7 @@ public sealed partial class MainViewModel : ObservableObject
                 bool confirmed = ConfirmUnknownProxyOverwrite?.Invoke(msg) ?? false;
                 if (!confirmed)
                 {
-                    StatusBannerText = "未知の version.dll 保護のため起動をキャンセルしました。";
+                    Notify("未知の version.dll 保護のため起動をキャンセルしました。", InfoBarSeverity.Warning);
                     return;
                 }
 
@@ -323,7 +650,7 @@ public sealed partial class MainViewModel : ObservableObject
 
             if (deployResult.Status != DeployStatus.Success)
             {
-                StatusBannerText = deployResult.Message;
+                Notify(deployResult.Message, InfoBarSeverity.Error, autoClose: false);
                 return;
             }
 
@@ -332,7 +659,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         else if (!profile.IsCleanMode && !File.Exists(Path.Combine(Hoi4Directory, "version.dll")))
         {
-            StatusBannerText = "配置元の version.dll / hoi4_perf_accel.dll が見つかりません。Settings で指定してください。";
+            Notify("配置元の version.dll / hoi4_perf_accel.dll が見つかりません。設定画面で指定してください。", InfoBarSeverity.Error, autoClose: false);
             return;
         }
 
@@ -351,20 +678,24 @@ public sealed partial class MainViewModel : ObservableObject
         try
         {
             _gameLaunch.LaunchViaSteamUri();
-            StatusBannerText = profile.IsCleanMode
-                ? "Vanilla Clean (mode=clean) で Steam 経由起動しました。"
-                : $"{profile.DisplayName} (Zstd={(ZstdPayloadEnabled ? "ON" : "OFF")}) で Steam 経由起動しました。";
+            Notify(
+                profile.IsCleanMode
+                    ? $"{SelectedPreset.ShortDisplayName} で Steam 経由起動しました。"
+                    : $"{BuildActiveOptionSummary(SelectedPreset.ShortDisplayName)} (Zstd={(ZstdPayloadEnabled ? "ON" : "OFF")}) で起動しました。",
+                InfoBarSeverity.Success);
         }
         catch (Exception ex)
         {
-            StatusBannerText = $"Steam 起動に失敗しました: {ex.Message}";
+            Notify($"Steam 起動に失敗しました: {ex.Message}", InfoBarSeverity.Error, autoClose: false);
         }
     }
 
     // ==================== Mods Commands ====================
 
     [RelayCommand]
-    private void RefreshMods()
+    private void RefreshMods() => RefreshModsCore(notifyUser: true);
+
+    private void RefreshModsCore(bool notifyUser)
     {
         try
         {
@@ -373,11 +704,24 @@ public sealed partial class MainViewModel : ObservableObject
             CurrentMods.Clear();
             foreach (var m in exported.Mods)
                 CurrentMods.Add(m);
-            StatusBannerText = $"現在の有効 Mod: {CurrentMods.Count} 件";
+            NotifyModPropertiesChanged();
+
+            if (notifyUser)
+            {
+                Notify($"有効な Mod を再読込しました ({CurrentMods.Count} 件)。", InfoBarSeverity.Informational);
+            }
         }
         catch (Exception ex)
         {
-            StatusBannerText = $"Mod 読込エラー: {ex.Message}";
+            NotifyModPropertiesChanged();
+            if (notifyUser)
+            {
+                Notify($"Mod 読込エラー: {ex.Message}", InfoBarSeverity.Error, autoClose: false);
+            }
+            else
+            {
+                StatusBannerText = $"Mod 読込エラー: {ex.Message}";
+            }
         }
     }
 
@@ -390,11 +734,11 @@ public sealed partial class MainViewModel : ObservableObject
             var payload = _playsetSync.ExportPlayset(userDir);
             ExportedShareCode = PlaysetSyncService.EncodeShareCode(payload);
             CopyToClipboardAction?.Invoke(ExportedShareCode);
-            StatusBannerText = $"共有コードを生成しクリップボードへコピーしました ({payload.Mods.Count} Mod)。";
+            Notify($"共有コードをコピーしました ({payload.Mods.Count} Mod)。", InfoBarSeverity.Success);
         }
         catch (Exception ex)
         {
-            StatusBannerText = $"共有コード生成エラー: {ex.Message}";
+            Notify($"共有コード生成エラー: {ex.Message}", InfoBarSeverity.Error, autoClose: false);
         }
     }
 
@@ -403,13 +747,14 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(ExportedShareCode)) return;
         CopyToClipboardAction?.Invoke(ExportedShareCode);
-        StatusBannerText = "共有コードをコピーしました。";
+        Notify("共有コードをコピーしました。", InfoBarSeverity.Success);
     }
 
     [RelayCommand]
     private void ValidateShareCode()
     {
         MissingMods.Clear();
+        OnPropertyChanged(nameof(HasMissingMods));
         CanApplyImportedPlayset = false;
         _lastPlaysetValidation = null;
 
@@ -422,17 +767,22 @@ public sealed partial class MainViewModel : ObservableObject
 
             foreach (var m in validation.MissingMods)
                 MissingMods.Add(m);
+            OnPropertyChanged(nameof(HasMissingMods));
 
             CanApplyImportedPlayset = validation.IsReadyToApply;
             ImportStatusText = validation.IsReadyToApply
-                ? $"検証OK: 全 {validation.InstalledMods.Count} Mod がローカルに存在します。「プレイセット適用」を押してください。"
-                : $"未購読 / 未配置 Mod が {validation.MissingMods.Count} 件あります（下の一覧から Steam Workshop を開いて購読してください）。";
-            StatusBannerText = ImportStatusText;
+                ? $"検証OK: 全 {validation.InstalledMods.Count} Mod が揃っています。"
+                : $"未購読 / 未配置 Mod が {validation.MissingMods.Count} 件あります。";
+
+            Notify(
+                ImportStatusText,
+                validation.IsReadyToApply ? InfoBarSeverity.Success : InfoBarSeverity.Warning,
+                autoClose: validation.IsReadyToApply);
         }
         catch (Exception ex)
         {
             ImportStatusText = $"共有コード解析エラー: {ex.Message}";
-            StatusBannerText = ImportStatusText;
+            Notify(ImportStatusText, InfoBarSeverity.Error, autoClose: false);
         }
     }
 
@@ -446,7 +796,7 @@ public sealed partial class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            StatusBannerText = $"Workshop ページ起動失敗: {ex.Message}";
+            Notify($"Workshop ページ起動失敗: {ex.Message}", InfoBarSeverity.Error, autoClose: false);
         }
     }
 
@@ -455,7 +805,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (_lastPlaysetValidation is null || !_lastPlaysetValidation.IsReadyToApply)
         {
-            StatusBannerText = "未購読 Mod を解消してから再度「検証」を実行してください。";
+            Notify("未購読 Mod を解消してから再度「検証」を実行してください。", InfoBarSeverity.Warning);
             return;
         }
 
@@ -463,19 +813,21 @@ public sealed partial class MainViewModel : ObservableObject
         {
             var userDir = PlaysetSyncService.GetDefaultParadoxUserDataDir();
             var bak = _playsetSync.ApplyPlayset(userDir, _lastPlaysetValidation.Payload);
-            RefreshMods();
-            StatusBannerText = $"dlc_load.json を適用しました（バックアップ: {Path.GetFileName(bak)}）。";
+            RefreshModsCore(notifyUser: false);
+            Notify($"プレイセットを適用しました（バックアップ: {Path.GetFileName(bak)}）。", InfoBarSeverity.Success);
         }
         catch (Exception ex)
         {
-            StatusBannerText = $"プレイセット適用エラー: {ex.Message}";
+            Notify($"プレイセット適用エラー: {ex.Message}", InfoBarSeverity.Error, autoClose: false);
         }
     }
 
     // ==================== Diagnostics Commands ====================
 
     [RelayCommand]
-    private void RefreshTelemetry()
+    private void RefreshTelemetry() => RefreshTelemetryCore(notifyUser: true);
+
+    private void RefreshTelemetryCore(bool notifyUser)
     {
         string telemetryPath = Path.Combine(_settingsStore.LatestLogDirectory, "hoi4_mp_telemetry.jsonl");
         if (!File.Exists(telemetryPath) && !string.IsNullOrWhiteSpace(Hoi4Directory))
@@ -488,41 +840,68 @@ public sealed partial class MainViewModel : ObservableObject
         HasTelemetryData = summary.HasData;
         DiagnosisHeadline = summary.DiagnosisHeadline;
         TelemetryRecommendedPresetId = summary.RecommendedPresetId;
+        _telemetryCpuBottleneck = summary.CpuBottleneckDetected;
+        _telemetryNetworkCongestion = summary.NetworkCongestionDetected;
 
         if (summary.HasData)
         {
+            CpuMetricCompact = $"p50 {summary.AvgWorkMsP50:F1} ms · {summary.AvgFpsActual:F1} FPS";
             CpuMetricsText =
                 $"プロファイル: {summary.LastProfile} / AVX2: {(summary.Avx2Active ? "有効" : "SSE2")}\n" +
                 $"Tick work_ms — p50平均: {summary.AvgWorkMsP50:F1}ms / p95最大: {summary.MaxWorkMsP95:F1}ms / ピーク: {summary.PeakWorkMsMax:F1}ms\n" +
                 $"Duty Cycle — 平均: {summary.AvgDutyPctEma:F1}% / 最大: {summary.MaxDutyPctEma:F1}%  |  平均FPS: {summary.AvgFpsActual:F1}  |  Lag Rescue発動: {summary.LagRescueWindows}/{summary.TickWindowCount}回";
 
+            NetworkMetricCompact = summary.TransferCount > 0
+                ? $"{summary.TransferCount} 回 · min {summary.MinRttMs:F1} ms"
+                : "記録なし";
             NetworkMetricsText = summary.TransferCount > 0
                 ? $"転送回数: {summary.TransferCount}回  |  min_rtt: {summary.MinRttMs:F1}ms / 最大srtt: {summary.MaxSrttMs:F1}ms\n" +
                   $"RTTバックオフ: {summary.TotalRttBackoffs}回  |  早期選択再送: {summary.TotalEarlyRetransmits}回  |  バックプレッシャー停止: {summary.TotalBackpressurePauses}回"
                 : "MP セーブ転送イベントはまだ記録されていません。";
 
+            ZstdMetricCompact = summary.LastOrigBytes > 0
+                ? (summary.LastZstdUsed
+                    ? $"-{summary.ZstdReductionPct:F1}% ({summary.LastWireBytes / (1024.0 * 1024.0):F1} MB)"
+                    : $"非圧縮 ({summary.LastWireBytes / (1024.0 * 1024.0):F1} MB)")
+                : "-";
             ZstdMetricsText = summary.LastOrigBytes > 0
                 ? $"直近転送サイズ: {summary.LastOrigBytes / (1024.0 * 1024.0):F1} MB → {summary.LastWireBytes / (1024.0 * 1024.0):F1} MB " +
                   $"({(summary.LastZstdUsed ? $"-{summary.ZstdReductionPct:F1}% Zstd" : "非圧縮 / バニラ互換")})"
-                : "-";
+                : "データなし";
         }
         else
         {
+            CpuMetricCompact = "データなし";
+            NetworkMetricCompact = "データなし";
+            ZstdMetricCompact = "-";
             CpuMetricsText = "データなし";
             NetworkMetricsText = "データなし";
-            ZstdMetricsText = "-";
+            ZstdMetricsText = "データなし";
+        }
+
+        if (notifyUser)
+        {
+            Notify(summary.HasData ? "テレメトリを再読込しました。" : "テレメトリファイルが見つかりません。", InfoBarSeverity.Informational);
         }
     }
 
     [RelayCommand]
     private void ApplyTelemetryRecommendation()
     {
-        var target = Presets.FirstOrDefault(p => string.Equals(p.Id, TelemetryRecommendedPresetId, StringComparison.OrdinalIgnoreCase));
-        if (target is not null)
-        {
-            SelectedPreset = target;
-            StatusBannerText = $"診断推奨プリセット「{target.DisplayName}」を適用しました。";
-        }
+        var standard = Presets.FirstOrDefault(p => p.Id == PresetIds.MpStandard);
+        if (standard is null) return;
+
+        SelectedPreset = standard;
+
+        bool enableLowSpec = _telemetryCpuBottleneck ||
+                             string.Equals(TelemetryRecommendedPresetId, PresetIds.MpLowSpecRescue, StringComparison.OrdinalIgnoreCase);
+        bool enableNetStable = _telemetryNetworkCongestion ||
+                               string.Equals(TelemetryRecommendedPresetId, PresetIds.MpCongestedNet, StringComparison.OrdinalIgnoreCase);
+
+        if (enableLowSpec) LowSpecRescueEnabled = true;
+        if (enableNetStable) NetworkStabilizeEnabled = true;
+
+        Notify($"推奨設定（{BuildActiveOptionSummary(standard.ShortDisplayName)}）を適用しました。", InfoBarSeverity.Success);
     }
 
     [RelayCommand]
@@ -546,12 +925,12 @@ public sealed partial class MainViewModel : ObservableObject
                 OutputZipPath: zipPath);
 
             var result = _logBundleService.CreateDiagnosticZip(req);
-            StatusBannerText = $"診断ログ ZIP を保存しました ({result.IncludedEntries.Count} ファイル): {result.ZipPath}";
+            Notify($"診断 ZIP を保存しました ({result.IncludedEntries.Count} ファイル)。", InfoBarSeverity.Success);
             RevealFileInExplorerAction?.Invoke(result.ZipPath);
         }
         catch (Exception ex)
         {
-            StatusBannerText = $"診断 ZIP 作成エラー: {ex.Message}";
+            Notify($"診断 ZIP 作成エラー: {ex.Message}", InfoBarSeverity.Error, autoClose: false);
         }
     }
 
@@ -561,9 +940,13 @@ public sealed partial class MainViewModel : ObservableObject
     private void AutoDetectHoi4()
     {
         _settings.ManualHoi4Directory = null;
-        DetectHoi4Path(null);
+        DetectHoi4Path(null, showWarningIfMissing: true);
         RefreshCoreHashAndSyncStatus();
         SaveCurrentSettings();
+        if (!string.IsNullOrWhiteSpace(Hoi4Directory))
+        {
+            Notify($"HOI4 フォルダを検出しました: {Hoi4Directory}", InfoBarSeverity.Success);
+        }
     }
 
     [RelayCommand]
@@ -577,6 +960,7 @@ public sealed partial class MainViewModel : ObservableObject
             DetectHoi4Path(picked);
             RefreshCoreHashAndSyncStatus();
             SaveCurrentSettings();
+            Notify("HOI4 フォルダを更新しました。", InfoBarSeverity.Success);
         }
     }
 
@@ -590,6 +974,7 @@ public sealed partial class MainViewModel : ObservableObject
             _settings.LocalDllDirectory = picked;
             RefreshCoreHashAndSyncStatus();
             SaveCurrentSettings();
+            Notify("ローカル DLL フォルダを更新しました。", InfoBarSeverity.Success);
         }
     }
 
@@ -597,7 +982,7 @@ public sealed partial class MainViewModel : ObservableObject
     private void CopyWrapOption()
     {
         CopyToClipboardAction?.Invoke(SteamWrapSnippet);
-        StatusBannerText = "Steam 起動オプション (--wrap %command%) をコピーしました。";
+        Notify("Steam 起動オプション (--wrap %command%) をコピーしました。", InfoBarSeverity.Success);
     }
 
     [RelayCommand]
@@ -605,7 +990,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(ManifestUrl))
         {
-            StatusBannerText = "更新マニフェスト URL (manifest.json) を入力してください。";
+            Notify("更新マニフェスト URL (manifest.json) を入力してください。", InfoBarSeverity.Warning);
             return;
         }
 
@@ -613,17 +998,17 @@ public sealed partial class MainViewModel : ObservableObject
         try
         {
             SaveCurrentSettings();
-            StatusBannerText = "更新マニフェストを確認中...";
+            Notify("更新マニフェストを確認中...", InfoBarSeverity.Informational, autoClose: false);
             var check = await _releaseUpdater.CheckForUpdateAsync(ManifestUrl, CoreVersionTag);
             if (!check.Success || check.Manifest is null)
             {
-                StatusBannerText = check.Message;
+                Notify(check.Message, InfoBarSeverity.Error, autoClose: false);
                 return;
             }
 
             if (!check.UpdateAvailable)
             {
-                StatusBannerText = check.Message;
+                Notify(check.Message, InfoBarSeverity.Informational);
                 return;
             }
 
@@ -631,7 +1016,7 @@ public sealed partial class MainViewModel : ObservableObject
                 ? Path.Combine(_settingsStore.AppDataRoot, "core")
                 : LocalDllDirectory;
 
-            StatusBannerText = $"コア DLL ({check.Manifest.ReleaseTag}) をダウンロード＆SHA-256 検証中...";
+            Notify($"コア DLL ({check.Manifest.ReleaseTag}) をダウンロード＆検証中...", InfoBarSeverity.Informational, autoClose: false);
             var dl = await _releaseUpdater.UpdateCoreDllsAsync(check.Manifest, targetDir);
             if (dl.Success)
             {
@@ -639,8 +1024,12 @@ public sealed partial class MainViewModel : ObservableObject
                 CoreVersionTag = check.Manifest.ReleaseTag;
                 SaveCurrentSettings();
                 RefreshCoreHashAndSyncStatus();
+                Notify(dl.Message, InfoBarSeverity.Success);
             }
-            StatusBannerText = dl.Message;
+            else
+            {
+                Notify(dl.Message, InfoBarSeverity.Error, autoClose: false);
+            }
         }
         finally
         {
@@ -653,7 +1042,7 @@ public sealed partial class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(Hoi4Directory) || !Directory.Exists(Hoi4Directory))
         {
-            StatusBannerText = "HOI4 フォルダが指定されていません。";
+            Notify("HOI4 フォルダが指定されていません。", InfoBarSeverity.Warning);
             return;
         }
 
@@ -664,7 +1053,7 @@ public sealed partial class MainViewModel : ObservableObject
 
         var result = _proxyDeployer.Uninstall(Hoi4Directory);
         RefreshCoreHashAndSyncStatus();
-        StatusBannerText = result.Message;
+        Notify(result.Message, InfoBarSeverity.Success);
     }
 
     [RelayCommand]
@@ -673,7 +1062,7 @@ public sealed partial class MainViewModel : ObservableObject
         SaveCurrentSettings();
         DetectHoi4Path(string.IsNullOrWhiteSpace(Hoi4Directory) ? null : Hoi4Directory);
         RefreshCoreHashAndSyncStatus();
-        StatusBannerText = "設定を保存しました。";
+        Notify("設定を保存しました。", InfoBarSeverity.Success);
     }
 
     private void SaveCurrentSettings()
@@ -682,6 +1071,8 @@ public sealed partial class MainViewModel : ObservableObject
         _settings.LocalDllDirectory = string.IsNullOrWhiteSpace(LocalDllDirectory) ? null : LocalDllDirectory.Trim();
         _settings.ManifestUrl = ManifestUrl.Trim();
         _settings.CoreVersionTag = CoreVersionTag.Trim();
+        _settings.LowSpecRescueEnabled = LowSpecRescueEnabled;
+        _settings.NetworkStabilizeEnabled = NetworkStabilizeEnabled;
         _settings.ZstdPayloadEnabled = ZstdPayloadEnabled;
         if (SelectedPreset is not null)
             _settings.SelectedPresetId = SelectedPreset.Id;

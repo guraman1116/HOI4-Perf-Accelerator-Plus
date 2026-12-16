@@ -1,24 +1,42 @@
 using System.Diagnostics;
 using System.Windows;
 using Hoi4MpLauncher.App.ViewModels;
+using Hoi4MpLauncher.App.Views.Pages;
 using Microsoft.Win32;
+using Wpf.Ui.Abstractions;
+using Wpf.Ui.Appearance;
+using Wpf.Ui.Controls;
 
 namespace Hoi4MpLauncher.App;
 
-public partial class MainWindow : Window
+public partial class MainWindow : FluentWindow
 {
-    public MainWindow(MainViewModel viewModel)
+    private bool _initialNavigated;
+
+    public MainWindow(MainViewModel viewModel, INavigationViewPageProvider pageProvider)
     {
         InitializeComponent();
         DataContext = viewModel;
 
+        SystemThemeWatcher.Watch(this, WindowBackdropType.Mica, updateAccents: true);
+        RootNavigation.SetPageProviderService(pageProvider);
+
+        Loaded += (_, _) =>
+        {
+            if (!_initialNavigated)
+            {
+                _initialNavigated = true;
+                RootNavigation.Navigate(typeof(HomePage));
+            }
+        };
+
         viewModel.ConfirmUnknownProxyOverwrite = msg =>
-            MessageBox.Show(this, msg, "未知の version.dll を検出", MessageBoxButton.YesNo, MessageBoxImage.Warning)
-            == MessageBoxResult.Yes;
+            System.Windows.MessageBox.Show(this, msg, "未知の version.dll を検出", System.Windows.MessageBoxButton.YesNo, MessageBoxImage.Warning)
+            == System.Windows.MessageBoxResult.Yes;
 
         viewModel.ConfirmAction = msg =>
-            MessageBox.Show(this, msg, "確認", MessageBoxButton.YesNo, MessageBoxImage.Question)
-            == MessageBoxResult.Yes;
+            System.Windows.MessageBox.Show(this, msg, "確認", System.Windows.MessageBoxButton.YesNo, MessageBoxImage.Question)
+            == System.Windows.MessageBoxResult.Yes;
 
         viewModel.BrowseFolderDialog = title =>
         {
@@ -54,5 +72,10 @@ public partial class MainWindow : Window
                 // Ignore explorer launch errors
             }
         };
+    }
+
+    private void ModCountButton_Click(object sender, RoutedEventArgs e)
+    {
+        RootNavigation.Navigate(typeof(ModsPage));
     }
 }

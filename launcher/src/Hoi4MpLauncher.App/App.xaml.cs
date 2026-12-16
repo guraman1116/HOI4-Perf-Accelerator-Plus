@@ -1,6 +1,8 @@
 using System.IO;
 using System.Windows;
+using Hoi4MpLauncher.App.Services;
 using Hoi4MpLauncher.App.ViewModels;
+using Hoi4MpLauncher.App.Views.Pages;
 using Hoi4MpLauncher.Core.Deployment;
 using Hoi4MpLauncher.Core.Detection;
 using Hoi4MpLauncher.Core.Diagnostics;
@@ -9,6 +11,8 @@ using Hoi4MpLauncher.Core.Mods;
 using Hoi4MpLauncher.Core.Profiles;
 using Hoi4MpLauncher.Core.Settings;
 using Microsoft.Extensions.DependencyInjection;
+using Wpf.Ui.Abstractions;
+using Wpf.Ui.Appearance;
 
 namespace Hoi4MpLauncher.App;
 
@@ -33,6 +37,9 @@ public partial class App : Application
             Shutdown(exitCode);
             return;
         }
+
+        // Sync initial theme and accent color with Windows OS settings before showing window
+        ApplicationThemeManager.ApplySystemTheme();
 
         var mainWindow = _services.GetRequiredService<MainWindow>();
         MainWindow = mainWindow;
@@ -61,7 +68,13 @@ public partial class App : Application
         services.AddSingleton<GameLaunchService>();
         services.AddSingleton<TelemetryAnalyzer>();
         services.AddSingleton<LogBundleService>();
+
         services.AddSingleton<MainViewModel>();
+        services.AddSingleton<INavigationViewPageProvider, ServiceProviderPageProvider>();
+        services.AddSingleton<HomePage>();
+        services.AddSingleton<ModsPage>();
+        services.AddSingleton<DiagnosticsPage>();
+        services.AddSingleton<SettingsPage>();
         services.AddSingleton<MainWindow>();
     }
 
@@ -74,7 +87,14 @@ public partial class App : Application
         {
             var store = _services.GetRequiredService<LauncherSettingsStore>();
             var settings = store.Load();
-            var profile = LaunchProfile.GetById(settings.SelectedPresetId);
+            bool lowSpec = settings.LowSpecRescueEnabled ||
+                           string.Equals(settings.SelectedPresetId, PresetIds.MpLowSpecRescue, StringComparison.OrdinalIgnoreCase);
+            bool netStable = settings.NetworkStabilizeEnabled ||
+                             string.Equals(settings.SelectedPresetId, PresetIds.MpCongestedNet, StringComparison.OrdinalIgnoreCase);
+            var baseProfile = string.Equals(settings.SelectedPresetId, PresetIds.VanillaClean, StringComparison.OrdinalIgnoreCase)
+                ? LaunchProfile.GetById(PresetIds.VanillaClean)
+                : LaunchProfile.GetById(PresetIds.MpStandard);
+            var profile = LaunchProfile.Compose(baseProfile, lowSpec, netStable);
 
             var locator = _services.GetRequiredService<SteamPathLocator>();
             var loc = locator.Locate(settings.ManualHoi4Directory);
