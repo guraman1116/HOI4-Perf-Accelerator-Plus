@@ -42,13 +42,13 @@ const uint8_t*        g_trig_log_slot        = nullptr;
 const uint32_t*       g_hoi4_tls_index_slot  = nullptr;
 
 // Resolved struct offsets (with verified defaults)
-uint32_t g_off_gs_tag_to_idx     = 0x340u;
-uint32_t g_off_gs_countries      = 0x310u;
-uint32_t g_off_country_tech      = 0xF60u;
-uint32_t g_off_tech_id           = 0x38u;
-uint32_t g_off_ctech_entries_ptr = 0x88u;
-uint32_t g_off_ctech_entries_cnt = 0x94u;
-uint32_t g_off_entry_status      = 0x170u;
+uint32_t g_off_gs_tag_to_idx     = 0u;
+uint32_t g_off_gs_countries      = 0u;
+uint32_t g_off_country_tech      = 0u;
+uint32_t g_off_tech_id           = 0u;
+uint32_t g_off_ctech_entries_ptr = 0u;
+uint32_t g_off_ctech_entries_cnt = 0u;
+uint32_t g_off_entry_status      = 0u;
 
 uintptr_t g_addr_trigger_is_valid   = 0u;
 uintptr_t g_addr_trig_ret_false     = 0u;
@@ -209,7 +209,7 @@ __forceinline bool IsValidHostCodePtr(uintptr_t p) noexcept {
 }
 
 __forceinline const uint8_t* InlineResolveCountry(const uint8_t* gs, int32_t raw_tag) noexcept {
-    if (!gs || raw_tag <= 0) return nullptr;
+    if (!gs || raw_tag <= 0 || !g_off_gs_tag_to_idx || !g_off_gs_countries) return nullptr;
     const int32_t tag_cnt = *reinterpret_cast<const int32_t*>(gs + g_off_gs_tag_to_idx + 0x0Cu);
     if (raw_tag >= tag_cnt) return nullptr;
     const auto* tag_to_idx = *reinterpret_cast<const int32_t* const*>(gs + g_off_gs_tag_to_idx);
@@ -505,7 +505,8 @@ struct L2CompileCtx {
                             uintptr_t v22,
                             uint32_t true_lbl,
                             uint32_t false_lbl) {
-        if (!needs_country || !g_gamestate_slot || v3 != g_addr_trigger_is_valid || v22 == 0u) {
+        if (!needs_country || !g_gamestate_slot || !g_off_gs_tag_to_idx || !g_off_gs_countries ||
+            v3 != g_addr_trigger_is_valid || v22 == 0u) {
             return false;
         }
         const uintptr_t leaf_u = reinterpret_cast<uintptr_t>(leaf);
@@ -523,6 +524,10 @@ struct L2CompileCtx {
         }
 
         if (v22 == g_addr_has_tech_eval) {
+            if (!g_off_country_tech || !g_off_tech_id || !g_off_ctech_entries_ptr ||
+                !g_off_ctech_entries_cnt || !g_off_entry_status) {
+                return false;
+            }
             const uint8_t* const tech = *reinterpret_cast<const uint8_t* const*>(leaf + 0x68);
             if (reinterpret_cast<uintptr_t>(tech) < 0x10000ULL) return false;
             if (*reinterpret_cast<const uint8_t*>(tech + 0x40) == 0u) return false;
@@ -940,7 +945,7 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root, uint8_t mode, uint32_t&
 
     ctx.a.EmitPrologue();
 
-    if (ctx.needs_country) {
+    if (ctx.needs_country && g_off_gs_tag_to_idx && g_off_gs_countries) {
         // Hoist CGameState* -> rdi and CCountry* -> rsi ONCE at entry (safe on non-country scopes: leaves rsi = 0)
         const uint32_t skip_ctry = ctx.a.NewLabel();
         ctx.a.MovR64Imm64(L2Asm::RAX, reinterpret_cast<uint64_t>(g_gamestate_slot));
@@ -1542,13 +1547,13 @@ void InstallKswiJitHooks(uintptr_t base,
     g_trig_log_slot        = sigs.rva_trig_log_flag     ? reinterpret_cast<const uint8_t*>(base + sigs.rva_trig_log_flag)            : nullptr;
     g_hoi4_tls_index_slot  = sigs.rva_hoi4_tls_index    ? reinterpret_cast<const uint32_t*>(base + sigs.rva_hoi4_tls_index)          : nullptr;
 
-    g_off_gs_tag_to_idx     = sigs.off_gs_tag_to_idx     ? sigs.off_gs_tag_to_idx     : 0x340u;
-    g_off_gs_countries      = sigs.off_gs_countries      ? sigs.off_gs_countries      : 0x310u;
-    g_off_country_tech      = sigs.off_country_tech      ? sigs.off_country_tech      : 0xF60u;
-    g_off_tech_id           = sigs.off_tech_id           ? sigs.off_tech_id           : 0x38u;
-    g_off_ctech_entries_ptr = sigs.off_ctech_entries_ptr ? sigs.off_ctech_entries_ptr : 0x88u;
-    g_off_ctech_entries_cnt = sigs.off_ctech_entries_cnt ? sigs.off_ctech_entries_cnt : 0x94u;
-    g_off_entry_status      = sigs.off_entry_status      ? sigs.off_entry_status      : 0x170u;
+    g_off_gs_tag_to_idx     = sigs.off_gs_tag_to_idx;
+    g_off_gs_countries      = sigs.off_gs_countries;
+    g_off_country_tech      = sigs.off_country_tech;
+    g_off_tech_id           = sigs.off_tech_id;
+    g_off_ctech_entries_ptr = sigs.off_ctech_entries_ptr;
+    g_off_ctech_entries_cnt = sigs.off_ctech_entries_cnt;
+    g_off_entry_status      = sigs.off_entry_status;
 
     g_addr_trigger_is_valid   = sigs.rva_trigger_is_valid       ? (base + sigs.rva_trigger_is_valid)       : 0u;
     g_addr_trig_ret_false     = sigs.rva_trig_ret_false         ? (base + sigs.rva_trig_ret_false)         : 0u;
@@ -2113,6 +2118,21 @@ bool RunKswiJitUnitTests() {
         const auto prev_orig    = g_addr_orig_tag_eval;
         const auto prev_tag     = g_addr_tag_eval;
         const auto prev_tech    = g_addr_has_tech_eval;
+        const uint32_t prev_off_tag     = g_off_gs_tag_to_idx;
+        const uint32_t prev_off_ctry    = g_off_gs_countries;
+        const uint32_t prev_off_ctech   = g_off_country_tech;
+        const uint32_t prev_off_tid     = g_off_tech_id;
+        const uint32_t prev_off_eptr    = g_off_ctech_entries_ptr;
+        const uint32_t prev_off_ecnt    = g_off_ctech_entries_cnt;
+        const uint32_t prev_off_estat   = g_off_entry_status;
+
+        g_off_gs_tag_to_idx     = 0x340u;
+        g_off_gs_countries      = 0x310u;
+        g_off_country_tech      = 0xF60u;
+        g_off_tech_id           = 0x38u;
+        g_off_ctech_entries_ptr = 0x88u;
+        g_off_ctech_entries_cnt = 0x94u;
+        g_off_entry_status      = 0x170u;
 
         g_host_lo                = 0u;
         g_host_hi                = 0u;
@@ -2273,6 +2293,13 @@ bool RunKswiJitUnitTests() {
         g_addr_orig_tag_eval     = prev_orig;
         g_addr_tag_eval          = prev_tag;
         g_addr_has_tech_eval     = prev_tech;
+        g_off_gs_tag_to_idx      = prev_off_tag;
+        g_off_gs_countries       = prev_off_ctry;
+        g_off_country_tech       = prev_off_ctech;
+        g_off_tech_id            = prev_off_tid;
+        g_off_ctech_entries_ptr  = prev_off_eptr;
+        g_off_ctech_entries_cnt  = prev_off_ecnt;
+        g_off_entry_status       = prev_off_estat;
 
         delete[] lf_nbr; delete[] lf_war; delete[] lf_orig; delete[] lf_tag; delete[] lf_tech;
         delete[] fake_gs; delete[] ctry_src; delete[] ctry_tgt_a; delete[] ctry_tgt_b;

@@ -597,8 +597,8 @@ void __fastcall DetourSupplyHeapSiftDown2(SupplyHeapView* heap, int32_t idx) noe
 }
 
 const uint8_t* const* g_gamestate_slot  = nullptr;
-uint32_t g_off_gs_tag_to_idx            = 0x340u;
-uint32_t g_off_gs_countries             = 0x310u;
+uint32_t g_off_gs_tag_to_idx            = 0u;
+uint32_t g_off_gs_countries             = 0u;
 
 using FnTagGetIndex    = uint32_t(__fastcall*)(const uint32_t* tag);
 using FnTagGetCountry  = void*(__fastcall*)(const uint32_t* tag);
@@ -10041,10 +10041,10 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
+    g_off_gs_tag_to_idx = s.off_gs_tag_to_idx;
+    g_off_gs_countries  = s.off_gs_countries;
     if (s.rva_gamestate_ptr && s.off_gs_tag_to_idx) {
-        g_gamestate_slot   = reinterpret_cast<const uint8_t* const*>(host_base + s.rva_gamestate_ptr);
-        g_off_gs_tag_to_idx = s.off_gs_tag_to_idx;
-        if (s.off_gs_countries) g_off_gs_countries = s.off_gs_countries;
+        g_gamestate_slot = reinterpret_cast<const uint8_t* const*>(host_base + s.rva_gamestate_ptr);
     }
 
     if (cfg.sparse_remove_o1 && g_gamestate_slot &&
@@ -11953,7 +11953,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    if (cfg.wave27_stutter_and_workers) {
+    if (cfg.wave27_stutter_and_workers && cfg.enable_late_accel) {
         if (!g_fn_sv_guard_ctor_w25 && s.rva_sv_guard_ctor) {
             g_fn_sv_guard_ctor_w25 = reinterpret_cast<FnSvGuardCtorW25>(host_base + s.rva_sv_guard_ctor);
         }
@@ -12000,7 +12000,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    if (cfg.wave27_stutter_and_workers) {
+    if (cfg.wave27_stutter_and_workers && cfg.enable_lpt_sched) {
         LptSchedContext lpt_ctx{};
         lpt_ctx.is_ecore_fn         = cfg.is_ecore_fn;
         lpt_ctx.get_pool_split_fn   = cfg.get_pool_split_fn;
@@ -12011,7 +12011,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    if (cfg.wave27_stutter_and_workers) {
+    if (cfg.wave27_stutter_and_workers && cfg.enable_collapse_accel) {
         CollapseAccelContext cctx{};
         cctx.gamestate_slot       = g_gamestate_slot;
         cctx.tag_get_country_fn   = g_orig_tag_get_country
@@ -12027,7 +12027,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         }
     }
 
-    if (cfg.wave27_stutter_and_workers) {
+    if (cfg.wave27_stutter_and_workers && cfg.enable_supply_pwch) {
         hoi4_accel::SupplyPwchContext pwch_ctx{};
         pwch_ctx.calc_hub_cost_fn              = g_dijk_calc_hub_cost;
         pwch_ctx.arr4_push_fn                  = reinterpret_cast<hoi4_accel::SupplyPwchContext::FnArr4PushBack>(g_dijk_arr4_push_fn);
@@ -12049,7 +12049,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         if (inst > 0u) any = true;
     }
 
-    if (cfg.wave27_stutter_and_workers) {
+    if (cfg.wave27_stutter_and_workers && cfg.enable_kswi_jit) {
         uint32_t inst = 0u, fail = 0u;
         hoi4_accel::InstallKswiJitHooks(host_base, s, inst, fail);
         g_kswi_jit_hooked = inst;
@@ -12068,21 +12068,21 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     hoi4_accel::SetScriptValOptEnabled(cfg.scriptval_micro_opt);
     hoi4_accel::SetModAddBatchEnabled(cfg.mod_add_batch_opt);
 
-    if (cfg.wave27_stutter_and_workers) {
+    if (cfg.wave27_stutter_and_workers && cfg.enable_jzmc_accel) {
         uint32_t inst = 0u, fail = 0u;
         hoi4_accel::InstallJzmcAccelHooks(host_base, s, inst, fail);
         g_jzmc_accel_hooked = inst;
         if (inst > 0u) any = true;
     }
 
-    if (cfg.wave27_stutter_and_workers) {
+    if (cfg.wave27_stutter_and_workers && cfg.enable_unit_ai_accel) {
         uint32_t inst = 0u, fail = 0u;
         hoi4_accel::InstallUnitAiAccelHooks(host_base, s, inst, fail);
         g_unit_ai_accel_hooked = inst;
         if (inst > 0u) any = true;
     }
 
-    if (cfg.wave27_stutter_and_workers) {
+    if (cfg.wave27_stutter_and_workers && cfg.enable_render_accel) {
         uint32_t inst = 0u, fail = 0u;
         hoi4_accel::InstallRenderAccelHooks(host_base, s, inst, fail);
         g_render_accel_hooked = inst;

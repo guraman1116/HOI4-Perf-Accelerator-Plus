@@ -36,9 +36,9 @@ static_assert(sizeof(PaddedAtomic<uint64_t>) == 64u, "PaddedAtomic<uint64_t> mus
 static_assert(sizeof(PaddedAtomic<uint32_t>) == 64u, "PaddedAtomic<uint32_t> must be 64B");
 
 // Hot read-only globals (written once at init, kept isolated from dirty atomics)
-alignas(64) uint32_t g_off_task_impl               = 0x18u;
-uint32_t             g_off_task_state              = 0x60u;
-uint32_t             g_off_worker_prio             = 0x3Cu;
+alignas(64) uint32_t g_off_task_impl               = 0u;
+uint32_t             g_off_task_state              = 0u;
+uint32_t             g_off_worker_prio             = 0u;
 uint32_t             g_perf_normal_slots           = 7u;
 uint64_t             g_tsc_per_us                  = 3500ULL;
 uint64_t             g_spin_hold_perf_tsc          = 0ULL;

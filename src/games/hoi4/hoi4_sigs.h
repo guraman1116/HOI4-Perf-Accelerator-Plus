@@ -2,6 +2,11 @@
 #include <cstdint>
 #include <cstddef>
 
+namespace sig_engine {
+struct PeView;
+struct OverrideTable;
+} // namespace sig_engine
+
 namespace hoi4_sigs {
 
 constexpr size_t kMaxArrayInsertSites = 4;
@@ -925,6 +930,13 @@ struct ResolvedSigs {
     uint32_t body_contracts_checked      = 0;
     uint32_t body_contracts_slept        = 0;
     char     body_contract_slept_names[256]{};
+    uint32_t auto_wildcard_rescued       = 0;
+    bool     override_active             = false;
+    uint32_t override_syms_applied       = 0;
+    uint32_t override_offs_applied       = 0;
+    uint32_t override_disabled_count     = 0;
+    uint64_t override_hash               = 0;
+    char     override_summary[256]{};
 
     bool IsCoreReady() const noexcept {
         return iat_heap_alloc != 0 && rva_task_wait != 0 && rva_hourly_tick != 0;
@@ -936,6 +948,12 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
                      const wchar_t* cache_dir,
                      ResolvedSigs& out,
                      uint8_t body_contract_mode = 1u);
+
+bool IsSubsystemForceDisabled(const char* subsystem_name) noexcept;
+
+void ApplyHoi4OverrideTable(const sig_engine::PeView& pe,
+                            const sig_engine::OverrideTable& ov,
+                            ResolvedSigs& out) noexcept;
 
 bool DumpHoi4BodyContractsHeader(uintptr_t module_base,
                                  bool is_live_relocated,

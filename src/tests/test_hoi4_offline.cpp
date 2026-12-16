@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "hoi4_sigs.h"
+#include "sig_engine.h"
 #include "body_contract.h"
 #include "hoi4_startup.h"
 #include "hoi4_save_accel.h"
@@ -220,6 +221,307 @@ bool RunBatch1LockContentionUnitTest() {
     return true;
 }
 
+bool RunAutoWildcardAndOverrideUnitTests() {
+    // Build a synthetic mapped PE64 image (.text, .rdata, .data, .pdata).
+    constexpr uint32_t kImgSize   = 0x6000u;
+    constexpr uint32_t kTextRva   = 0x1000u;
+    constexpr uint32_t kTextSize  = 0x2000u;
+    constexpr uint32_t kRdataRva  = 0x3000u;
+    constexpr uint32_t kRdataSize = 0x1000u;
+    constexpr uint32_t kDataRva   = 0x4000u;
+    constexpr uint32_t kDataSize  = 0x1000u;
+    constexpr uint32_t kPdataRva  = 0x5000u;
+    constexpr uint32_t kPdataSize = 0x1000u;
+    std::vector<uint8_t> syn(kImgSize, 0u);
+
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(syn.data());
+    dos->e_magic  = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(syn.data() + dos->e_lfanew);
+    nt->Signature                       = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.Machine              = IMAGE_FILE_MACHINE_AMD64;
+    nt->FileHeader.NumberOfSections     = 4u;
+    nt->FileHeader.TimeDateStamp        = 0x6B198EE0u;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt->OptionalHeader.Magic            = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    nt->OptionalHeader.ImageBase        = 0x140000000ULL;
+    nt->OptionalHeader.SectionAlignment = 0x1000u;
+    nt->OptionalHeader.FileAlignment    = 0x200u;
+    nt->OptionalHeader.SizeOfImage      = kImgSize;
+    nt->OptionalHeader.SizeOfHeaders    = 0x400u;
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = kPdataRva;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size           = 3u * 12u;
+
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    std::memcpy(sec[0].Name, ".text", 5u);
+    sec[0].Misc.VirtualSize = kTextSize;
+    sec[0].VirtualAddress   = kTextRva;
+    sec[0].SizeOfRawData    = kTextSize;
+    sec[0].PointerToRawData = kTextRva;
+    sec[0].Characteristics  = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+
+    std::memcpy(sec[1].Name, ".rdata", 6u);
+    sec[1].Misc.VirtualSize = kRdataSize;
+    sec[1].VirtualAddress   = kRdataRva;
+    sec[1].SizeOfRawData    = kRdataSize;
+    sec[1].PointerToRawData = kRdataRva;
+    sec[1].Characteristics  = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+    std::memcpy(sec[2].Name, ".data", 5u);
+    sec[2].Misc.VirtualSize = kDataSize;
+    sec[2].VirtualAddress   = kDataRva;
+    sec[2].SizeOfRawData    = kDataSize;
+    sec[2].PointerToRawData = kDataRva;
+    sec[2].Characteristics  = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+
+    std::memcpy(sec[3].Name, ".pdata", 6u);
+    sec[3].Misc.VirtualSize = kPdataSize;
+    sec[3].VirtualAddress   = kPdataRva;
+    sec[3].SizeOfRawData    = kPdataSize;
+    sec[3].PointerToRawData = kPdataRva;
+    sec[3].Characteristics  = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+
+    // Fill .text with 0xCC padding first.
+    std::memset(syn.data() + kTextRva, 0xCC, kTextSize);
+
+    // Unique target function at 0x1100:
+    //   48 83 EC 28                 sub rsp, 0x28
+    //   48 8B 81 30 01 00 00        mov rax, [rcx+0x130]
+    //   48 8B 50 50                 mov rdx, [rax+0x50]
+    //   E8 40 03 00 00              call +0x340
+    //   83 7A 3C 00                 cmp dword ptr [rdx+0x3C], 0
+    //   48 83 C4 28                 add rsp, 0x28
+    //   C3                          ret
+    constexpr uint32_t kFnUniqueRva = 0x1100u;
+    static constexpr uint8_t kFnUniqueBytes[] = {
+        0x48, 0x83, 0xEC, 0x28,
+        0x48, 0x8B, 0x81, 0x30, 0x01, 0x00, 0x00,
+        0x48, 0x8B, 0x50, 0x50,
+        0xE8, 0x40, 0x03, 0x00, 0x00,
+        0x83, 0x7A, 0x3C, 0x00,
+        0x48, 0x83, 0xC4, 0x28,
+        0xC3
+    };
+    // Old-build pattern (shifted stack frame + struct displacements + call target):
+    static constexpr uint8_t kPatShiftedUnique[] = {
+        0x48, 0x83, 0xEC, 0x20,
+        0x48, 0x8B, 0x81, 0x28, 0x01, 0x00, 0x00,
+        0x48, 0x8B, 0x50, 0x48,
+        0xE8, 0x10, 0x02, 0x00, 0x00,
+        0x83, 0x7A, 0x34, 0x00,
+        0x48, 0x83, 0xC4, 0x20,
+        0xC3
+    };
+
+    // Two structurally identical functions at 0x1200 and 0x1300 differing only by displacement -> MUST reject!
+    constexpr uint32_t kFnAmbig1Rva = 0x1200u;
+    constexpr uint32_t kFnAmbig2Rva = 0x1300u;
+    static constexpr uint8_t kFnAmbig1Bytes[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08,
+        0x48, 0x8B, 0x99, 0x10, 0x01, 0x00, 0x00,
+        0x48, 0x8B, 0x43, 0x18,
+        0x48, 0x8B, 0x5C, 0x24, 0x08,
+        0xC3
+    };
+    static constexpr uint8_t kFnAmbig2Bytes[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08,
+        0x48, 0x8B, 0x99, 0x18, 0x01, 0x00, 0x00,
+        0x48, 0x8B, 0x43, 0x20,
+        0x48, 0x8B, 0x5C, 0x24, 0x08,
+        0xC3
+    };
+    static constexpr uint8_t kPatAmbigQuery[] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08,
+        0x48, 0x8B, 0x99, 0x24, 0x01, 0x00, 0x00,
+        0x48, 0x8B, 0x43, 0x28,
+        0x48, 0x8B, 0x5C, 0x24, 0x08,
+        0xC3
+    };
+
+    std::memcpy(syn.data() + kFnUniqueRva, kFnUniqueBytes, sizeof(kFnUniqueBytes));
+    std::memcpy(syn.data() + kFnAmbig1Rva, kFnAmbig1Bytes, sizeof(kFnAmbig1Bytes));
+    std::memcpy(syn.data() + kFnAmbig2Rva, kFnAmbig2Bytes, sizeof(kFnAmbig2Bytes));
+
+    // Populate .pdata RUNTIME_FUNCTION table (BeginAddress, EndAddress, UnwindInfoAddress=0)
+    auto write_rf = [&](size_t idx, uint32_t beg, uint32_t end) {
+        uint32_t rec[3] = { beg, end, 0u };
+        std::memcpy(syn.data() + kPdataRva + idx * 12u, rec, sizeof(rec));
+    };
+    write_rf(0u, kFnUniqueRva, kFnUniqueRva + static_cast<uint32_t>(sizeof(kFnUniqueBytes)));
+    write_rf(1u, kFnAmbig1Rva, kFnAmbig1Rva + static_cast<uint32_t>(sizeof(kFnAmbig1Bytes)));
+    write_rf(2u, kFnAmbig2Rva, kFnAmbig2Rva + static_cast<uint32_t>(sizeof(kFnAmbig2Bytes)));
+
+    sig_engine::PeView pe;
+    if (!pe.InitFromMappedImage(reinterpret_cast<uintptr_t>(syn.data()), false)) {
+        printf("[FAIL] Synthetic PeView::InitFromMappedImage failed\n");
+        return false;
+    }
+
+    // 1a. Exact match must NOT trigger AutoWildcard fallback.
+    bool used_fb = false;
+    const uint32_t exact_hit = sig_engine::FindUniqueAutoWildcard(
+        pe, kFnUniqueBytes, sizeof(kFnUniqueBytes), nullptr, &used_fb,
+        sig_engine::AutoWildcardScanMode::TextExactRva);
+    if (exact_hit != kFnUniqueRva || used_fb) {
+        printf("[FAIL] AutoWildcard exact-hit check failed (rva=0x%X fb=%d)\n", exact_hit, used_fb ? 1 : 0);
+        return false;
+    }
+
+    // 1b. Mutated-displacement pattern MUST be uniquely rescued via FindUniqueAutoWildcard.
+    used_fb = false;
+    const uint32_t rescued_hit = sig_engine::FindUniqueAutoWildcard(
+        pe, kPatShiftedUnique, sizeof(kPatShiftedUnique), nullptr, &used_fb,
+        sig_engine::AutoWildcardScanMode::TextExactRva);
+    if (rescued_hit != kFnUniqueRva || !used_fb) {
+        printf("[FAIL] AutoWildcard mutated-displacement rescue failed (rva=0x%X fb=%d)\n",
+               rescued_hit, used_fb ? 1 : 0);
+        return false;
+    }
+
+    // 1c. Ambiguous pattern (matches both 0x1200 and 0x1300 after wildcarding) MUST be rejected.
+    used_fb = false;
+    const uint32_t ambig_hit = sig_engine::FindUniqueAutoWildcard(
+        pe, kPatAmbigQuery, sizeof(kPatAmbigQuery), nullptr, &used_fb,
+        sig_engine::AutoWildcardScanMode::TextExactRva);
+    if (ambig_hit != 0u || used_fb) {
+        printf("[FAIL] AutoWildcard failed to reject ambiguous pattern (rva=0x%X fb=%d)\n",
+               ambig_hit, used_fb ? 1 : 0);
+        return false;
+    }
+
+    // 1d. BatchResolveAutoWildcardMisses rescues unique miss and rejects ambiguous miss in one pass.
+    sig_engine::AutoWildcardBatchItem batch[2]{};
+    batch[0].pat       = kPatShiftedUnique;
+    batch[0].len       = sizeof(kPatShiftedUnique);
+    batch[0].hit_count = 0u;
+    batch[1].pat       = kPatAmbigQuery;
+    batch[1].len       = sizeof(kPatAmbigQuery);
+    batch[1].hit_count = 0u;
+    const size_t batch_rescued = sig_engine::BatchResolveAutoWildcardMisses(
+        pe, batch, 2u, sig_engine::AutoWildcardScanMode::TextExactRva);
+    if (batch_rescued != 1u ||
+        batch[0].hit_count != 1u || batch[0].hit_rva != kFnUniqueRva || !batch[0].used_fallback ||
+        batch[1].hit_count < 2u || batch[1].hit_rva != 0u || batch[1].used_fallback) {
+        printf("[FAIL] BatchResolveAutoWildcardMisses invariant failed (rescued=%zu b0=%u/0x%X b1=%u/0x%X)\n",
+               batch_rescued, batch[0].hit_count, batch[0].hit_rva, batch[1].hit_count, batch[1].hit_rva);
+        return false;
+    }
+
+    // 2. OverrideTable::ParseFromString + ApplyHoi4OverrideTable tests.
+    sig_engine::PeFingerprint fp{};
+    if (!sig_engine::ComputePeFingerprint(pe, fp, false, nullptr)) {
+        printf("[FAIL] ComputePeFingerprint failed on synthetic PE\n");
+        return false;
+    }
+    char hdr_hex[65]{};
+    fp.header_sha256.ToHexLower(hdr_hex);
+
+    // 2a. Valid override JSON matching PE fingerprint: rescue var_map_find, force-zero rva_supply_heap_sift,
+    //     override off_task_impl & off_gs_tag_to_idx, and force-disable supply + kswi_jit.
+    char valid_json[1024]{};
+    _snprintf_s(valid_json, sizeof(valid_json), _TRUNCATE,
+                "{"
+                "\"status\":\"VERIFIED\","
+                "\"size_of_image\":%u,"
+                "\"pe_sha256\":\"%s\","
+                "\"sym_overrides\":{"
+                "\"var_map_find\":\"0x%X\","
+                "\"rva_supply_heap_sift\":0"
+                "},"
+                "\"off_overrides\":{"
+                "\"off_task_impl\":\"0x20\","
+                "\"off_gs_tag_to_idx\":\"0x358\""
+                "},"
+                "\"force_disable_subsystems\":[\"supply\",\"kswi_jit\"]"
+                "}",
+                fp.size_of_image, hdr_hex, kFnUniqueRva);
+
+    sig_engine::OverrideTable ov{};
+    if (!ov.ParseFromString(valid_json, std::strlen(valid_json), fp, &pe) ||
+        !ov.matched_pe || ov.override_hash == 0u) {
+        printf("[FAIL] OverrideTable::ParseFromString rejected valid JSON\n");
+        return false;
+    }
+
+    hoi4_sigs::ResolvedSigs s{};
+    s.rva_var_map_find     = 0u;
+    s.near_var_map_find    = 0u;
+    s.rva_supply_heap_sift = kFnAmbig1Rva;
+    s.near_supply_heap_sift = 5u;
+    s.off_task_impl        = 0x18u;
+    s.off_gs_tag_to_idx    = 0x340u;
+
+    hoi4_sigs::ApplyHoi4OverrideTable(pe, ov, s);
+    if (!s.override_active ||
+        s.override_syms_applied != 2u ||
+        s.override_offs_applied != 2u ||
+        s.override_disabled_count != 2u ||
+        s.rva_var_map_find != kFnUniqueRva ||
+        s.near_var_map_find < 5u ||
+        s.rva_supply_heap_sift != 0u ||
+        s.near_supply_heap_sift != 0u ||
+        s.off_task_impl != 0x20u ||
+        s.off_gs_tag_to_idx != 0x358u ||
+        !hoi4_sigs::IsSubsystemForceDisabled("supply") ||
+        !hoi4_sigs::IsSubsystemForceDisabled("kswi_jit") ||
+        hoi4_sigs::IsSubsystemForceDisabled("render")) {
+        printf("[FAIL] ApplyHoi4OverrideTable invariants failed (vm=0x%X/%u sift=0x%X/%u off=0x%X/0x%X dis=%u)\n",
+               s.rva_var_map_find, s.near_var_map_find,
+               s.rva_supply_heap_sift, s.near_supply_heap_sift,
+               s.off_task_impl, s.off_gs_tag_to_idx, s.override_disabled_count);
+        return false;
+    }
+
+    // 2b. Mismatched size_of_image MUST be rejected.
+    char bad_sz_json[512]{};
+    _snprintf_s(bad_sz_json, sizeof(bad_sz_json), _TRUNCATE,
+                "{\"size_of_image\":%u,\"pe_sha256\":\"%s\",\"sym_overrides\":{\"var_map_find\":\"0x%X\"}}",
+                fp.size_of_image + 0x1000u, hdr_hex, kFnUniqueRva);
+    sig_engine::OverrideTable ov_bad_sz{};
+    if (ov_bad_sz.ParseFromString(bad_sz_json, std::strlen(bad_sz_json), fp, &pe)) {
+        printf("[FAIL] OverrideTable accepted mismatched size_of_image\n");
+        return false;
+    }
+
+    // 2c. Mismatched PE SHA-256 MUST be rejected.
+    char bad_sha_hex[65]{};
+    std::memcpy(bad_sha_hex, hdr_hex, 65u);
+    bad_sha_hex[0] = (bad_sha_hex[0] == 'a') ? 'b' : 'a';
+    char bad_sha_json[512]{};
+    _snprintf_s(bad_sha_json, sizeof(bad_sha_json), _TRUNCATE,
+                "{\"size_of_image\":%u,\"pe_sha256\":\"%s\",\"sym_overrides\":{\"var_map_find\":\"0x%X\"}}",
+                fp.size_of_image, bad_sha_hex, kFnUniqueRva);
+    sig_engine::OverrideTable ov_bad_sha{};
+    if (ov_bad_sha.ParseFromString(bad_sha_json, std::strlen(bad_sha_json), fp, &pe)) {
+        printf("[FAIL] OverrideTable accepted mismatched pe_sha256\n");
+        return false;
+    }
+
+    // 2d. Out-of-bounds symbol RVA MUST be rejected when verified against PeView.
+    char bad_rva_json[512]{};
+    _snprintf_s(bad_rva_json, sizeof(bad_rva_json), _TRUNCATE,
+                "{\"size_of_image\":%u,\"pe_sha256\":\"%s\",\"sym_overrides\":{\"var_map_find\":\"0x%X\"}}",
+                fp.size_of_image, hdr_hex, kImgSize + 0x100u);
+    sig_engine::OverrideTable ov_bad_rva{};
+    if (ov_bad_rva.ParseFromString(bad_rva_json, std::strlen(bad_rva_json), fp, &pe)) {
+        printf("[FAIL] OverrideTable accepted out-of-image symbol RVA\n");
+        return false;
+    }
+
+    // Reset active disabled-subsystem state cleanly before live tests.
+    sig_engine::OverrideTable empty_ov{};
+    hoi4_sigs::ApplyHoi4OverrideTable(pe, empty_ov, s);
+    if (hoi4_sigs::IsSubsystemForceDisabled("supply")) {
+        printf("[FAIL] OverrideTable reset failed\n");
+        return false;
+    }
+
+    printf("[PASS] sig_engine AutoWildcard fallback (rescue + ambiguity reject) & OverrideTable (sym/off/disable + PE fingerprint guard) unit tests\n");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -411,6 +713,7 @@ int main(int argc, char** argv) {
         }
         printf("[PASS] sig_engine Normalized Body & Struct-Displacement Contract auto-sleep unit tests (incl. 0xCC assert regression)\n");
     }
+    if (!RunAutoWildcardAndOverrideUnitTests()) return 1;
 
     if (argc >= 4 && std::strcmp(argv[1], "--dump-contracts") == 0) {
         std::vector<uint8_t> dimg;
@@ -471,6 +774,9 @@ int main(int argc, char** argv) {
 
     printf("[SIGS] Cold 0-RVA solve: %.2f ms (ts=0x%08X img=0x%X)\n",
            cold.solve_ms, cold.pe_timestamp, cold.pe_size_of_image);
+    if (cold.auto_wildcard_rescued > 0u) {
+        printf("[SIGS] auto_wildcard_rescued=%u\n", cold.auto_wildcard_rescued);
+    }
     printf("[CONTRACT] Auto-sleep guard: %u/%u verified, %u slept [%s]\n",
            cold.body_contracts_checked - cold.body_contracts_slept,
            cold.body_contracts_checked,
