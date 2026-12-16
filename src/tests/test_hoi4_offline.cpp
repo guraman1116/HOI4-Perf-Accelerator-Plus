@@ -6,6 +6,9 @@
 #include "hoi4_startup.h"
 #include "hoi4_save_accel.h"
 #include "hoi4_mp_accel.h"
+#include "hoi4_frame_gov.h"
+#include "hoi4_telemetry.h"
+#include "hoi4_avx2_kernels.h"
 #include "hoi4_sim_accel.h"
 #include "hoi4_late_accel.h"
 #include "hoi4_lpt_sched.h"
@@ -16,6 +19,7 @@
 #include "hoi4_unit_ai_accel.h"
 #include "hoi4_render_accel.h"
 #include "hoi4_version.h"
+#include "hoi4_launch_config.h"
 #include "slab_alloc.h"
 #include "os_tune.h"
 #include "frame_governor_core.h"
@@ -148,6 +152,782 @@ bool RunFrameGovernorPureTest() {
     return true;
 }
 
+bool RunFrameGovernorV2UnitTest() {
+    using namespace hoi4_frame;
+
+    // 1. Speed 4 all-speed governor (200ms/hr ticks -> NOT Speed 5) + 0ms input wake + C^2 ramp
+    {
+        FrameGovV2Engine eng;
+        FrameGovConfig cfg{};
+        cfg.mp_all_speed_governor       = true;
+        cfg.mp_target_render_ms         = 33.0; // 30 FPS idle
+        cfg.mp_interactive_render_ms    = 16.0; // 60 FPS interactive
+        cfg.mp_input_hold_ms            = 250u;
+        cfg.mp_lag_rescue_enable        = true;
+        cfg.mp_lag_rescue_duty_pct      = 55u;
+        cfg.mp_lag_rescue_max_render_ms = 66.0;
+        cfg.entity_anim_interval_ms     = 80.0;
+        cfg.mp_govern_when_paused       = false;
+        eng.Init(cfg);
+
+        // Before first tick, MP lobby transfer must cap FPS to ~15 FPS (66ms) and uncap VSync!
+        eng.OnRenderCompleted(100.0, 105.0);
+        auto mp_skip = eng.EvaluateVisualFrame(140.0, true, true, 1000u, false);
+        if (!mp_skip.skip || !mp_skip.is_mp_xfer || !eng.ShouldSkipVsync(140.0, true)) {
+            printf("[FAIL] FrameGovV2: expected MP lobby transfer skip at dt=35ms (<66ms) + VSync skip\n");
+            return false;
+        }
+        auto mp_wake = eng.EvaluateVisualFrame(140.0, true, true, 1000u, true);
+        if (mp_wake.skip) {
+            printf("[FAIL] FrameGovV2: expected instant wake on pending input during MP lobby transfer\n");
+            return false;
+        }
+        auto mp_allow = eng.EvaluateVisualFrame(175.0, true, true, 1000u, false);
+        if (mp_allow.skip) {
+            printf("[FAIL] FrameGovV2: expected MP lobby render after 66ms elapsed\n");
+            return false;
+        }
+
+        // Feed 5 Speed-4 ticks: 200ms period, 20ms work (10% duty -> low CPU load, NOT Speed 5)
+        double t = 1000.0;
+        for (int i = 0; i < 6; ++i) {
+            eng.OnHourlyTick(t, t + 20.0);
+            t += 200.0;
+        }
+        if (eng.IsSpeed5Active()) {
+            printf("[FAIL] FrameGovV2: Speed-4 200ms ticks must NOT trigger Speed-5 detector\n");
+            return false;
+        }
+        if (eng.IsLagRescueActive()) {
+            printf("[FAIL] FrameGovV2: 10%% duty must NOT trigger Lag-Behind Rescue\n");
+            return false;
+        }
+
+        // Render completed at t_base = 2020.0ms -> Speed 4 must still govern at 33ms!
+        eng.OnRenderCompleted(2015.0, 2020.0);
+        auto d_skip = eng.EvaluateVisualFrame(2040.0, true, false, 5000u, false); // dt=20ms < 33ms
+        if (!d_skip.skip || d_skip.effective_interval_ms < 32.0) {
+            printf("[FAIL] FrameGovV2: Speed 4 must skip at dt=20ms under 33ms target (skip=%d eff=%.1f)\n",
+                   d_skip.skip ? 1 : 0, d_skip.effective_interval_ms);
+            return false;
+        }
+        auto d_render = eng.EvaluateVisualFrame(2055.0, true, false, 5000u, false); // dt=35ms >= 33ms
+        if (d_render.skip) {
+            printf("[FAIL] FrameGovV2: Speed 4 must render once 33ms elapsed\n");
+            return false;
+        }
+
+        // Immediate interactive wake: pending_input -> 0ms skip; recent input -> 16ms target
+        eng.OnRenderCompleted(2055.0, 2060.0);
+        auto d_pend = eng.EvaluateVisualFrame(2065.0, true, false, 0u, true);
+        if (d_pend.skip || d_pend.effective_interval_ms > 17.0) {
+            printf("[FAIL] FrameGovV2: pending input must wake with 0ms latency\n");
+            return false;
+        }
+        eng.OnRenderCompleted(2065.0, 2070.0);
+        auto d_hold = eng.EvaluateVisualFrame(2088.0, true, false, 50u, false); // dt=18ms >= 16ms
+        if (d_hold.skip) {
+            printf("[FAIL] FrameGovV2: interactive hold must allow 60fps (16ms), got skip at dt=18ms\n");
+            return false;
+        }
+
+        // Pause detection (>900ms since last tick) -> mp_govern_when_paused=false means zero skip
+        eng.OnRenderCompleted(3200.0, 3205.0);
+        auto d_pause = eng.EvaluateVisualFrame(3210.0, true, false, 5000u, false);
+        if (d_pause.skip) {
+            printf("[FAIL] FrameGovV2: paused game with mp_govern_when_paused=0 must not skip\n");
+            return false;
+        }
+    }
+
+    // 2. Lag-Behind Rescue continuous degradation when duty exceeds threshold + VSync bypass
+    {
+        FrameGovV2Engine eng;
+        FrameGovConfig cfg{};
+        cfg.mp_all_speed_governor       = true;
+        cfg.mp_target_render_ms         = 22.0;
+        cfg.mp_interactive_render_ms    = 16.0;
+        cfg.mp_input_hold_ms            = 250u;
+        cfg.mp_lag_rescue_enable        = true;
+        cfg.mp_lag_rescue_duty_pct      = 45u;
+        cfg.mp_lag_rescue_max_render_ms = 66.0;
+        eng.Init(cfg);
+
+        // Ramp duty from 65% to 92% on Speed 4 (200ms period) and verify monotonic degradation
+        double t = 1000.0;
+        for (int i = 0; i < 6; ++i) {
+            eng.OnHourlyTick(t, t + 130.0); // 65% duty
+            t += 200.0;
+        }
+        eng.OnRenderCompleted(t - 50.0, t - 42.0);
+        auto d_mid = eng.EvaluateVisualFrame(t - 20.0, true, false, 5000u, false);
+        if (!d_mid.lag_rescue_active || d_mid.effective_interval_ms <= 22.5 || d_mid.effective_interval_ms >= 65.5) {
+            printf("[FAIL] FrameGovV2: expected mid-duty continuous rescue between 22..66ms (active=%d eff=%.2f duty=%.1f)\n",
+                   d_mid.lag_rescue_active ? 1 : 0, d_mid.effective_interval_ms, eng.EmaDutyPct());
+            return false;
+        }
+        if (!eng.ShouldSkipVsync(t - 20.0, false)) {
+            printf("[FAIL] FrameGovV2: VSync must be skipped while Lag-Behind Rescue is active\n");
+            return false;
+        }
+
+        for (int i = 0; i < 12; ++i) {
+            eng.OnHourlyTick(t, t + 190.0); // 95% duty
+            t += 200.0;
+        }
+        eng.OnRenderCompleted(t - 15.0, t - 10.0);
+        auto d_high = eng.EvaluateVisualFrame(t - 5.0, true, false, 5000u, false);
+        if (!d_high.lag_rescue_active || d_high.effective_interval_ms <= d_mid.effective_interval_ms ||
+            d_high.effective_interval_ms > 66.01) {
+            printf("[FAIL] FrameGovV2: high duty must degrade monotonically up to 66ms (mid=%.2f high=%.2f)\n",
+                   d_mid.effective_interval_ms, d_high.effective_interval_ms);
+            return false;
+        }
+    }
+
+    // 3. Independent 3D entity animation throttling & dt accumulation clamp (0.25s)
+    {
+        FrameGovV2Engine eng;
+        FrameGovConfig cfg{};
+        cfg.mp_all_speed_governor   = true;
+        cfg.entity_anim_interval_ms = 80.0;
+        eng.Init(cfg);
+
+        float use_dt = 0.0f;
+        if (eng.EvaluateEntityAnimSkip(1000.0, false, 0.016f, use_dt) || use_dt < 0.015f || use_dt > 0.017f) {
+            printf("[FAIL] FrameGovV2: first entity anim call must execute with original dt\n");
+            return false;
+        }
+        // Within 80ms even on unskipped visual frames -> skip & accumulate dt
+        if (!eng.EvaluateEntityAnimSkip(1030.0, false, 0.030f, use_dt)) {
+            printf("[FAIL] FrameGovV2: anim at +30ms (<80ms) must skip\n");
+            return false;
+        }
+        if (!eng.EvaluateEntityAnimSkip(1060.0, false, 0.030f, use_dt)) {
+            printf("[FAIL] FrameGovV2: anim at +60ms (<80ms) must skip\n");
+            return false;
+        }
+        // At +85ms -> execute with accumulated dt = 0.030 + 0.030 + 0.025 = 0.085
+        if (eng.EvaluateEntityAnimSkip(1085.0, false, 0.025f, use_dt) || use_dt < 0.084f || use_dt > 0.086f) {
+            printf("[FAIL] FrameGovV2: anim at +85ms must run with accumulated dt=0.085 (got %.4f)\n", use_dt);
+            return false;
+        }
+        // Clamp check: accumulate > 0.25s while visual frames are skipped
+        for (int i = 0; i < 10; ++i) {
+            eng.EvaluateEntityAnimSkip(1100.0 + i * 30.0, true, 0.050f, use_dt);
+        }
+        if (eng.EvaluateEntityAnimSkip(1500.0, false, 0.050f, use_dt) || use_dt > 0.2501f) {
+            printf("[FAIL] FrameGovV2: accumulated anim dt must clamp at 0.25s (got %.4f)\n", use_dt);
+            return false;
+        }
+    }
+
+    // 4. Legacy mode (mp_all_speed_governor=false) must NOT throttle Speed 4
+    {
+        FrameGovV2Engine eng;
+        FrameGovConfig cfg{};
+        cfg.fg_speed5_decouple    = true;
+        cfg.fg_speed5_render_ms   = 16.0;
+        cfg.mp_all_speed_governor = false;
+        eng.Init(cfg);
+        double t = 1000.0;
+        for (int i = 0; i < 5; ++i) {
+            eng.OnHourlyTick(t, t + 20.0);
+            t += 200.0;
+        }
+        eng.OnRenderCompleted(1820.0, 1825.0);
+        auto d = eng.EvaluateVisualFrame(1830.0, true, false, 5000u, false);
+        if (d.skip) {
+            printf("[FAIL] FrameGovV2: legacy mode (mp_all_speed_governor=0) must not skip Speed 4\n");
+            return false;
+        }
+    }
+
+    printf("[PASS] FrameGovernor v2 unit tests (Speed-4 cap, 0ms input wake, Lag-Behind Rescue C^2 degrade, MP lobby 15fps, EntityAnim dt clamp, legacy compat)\n");
+    return true;
+}
+
+bool RunAvx2BitExactUnitTest() {
+    using namespace hoi4_avx2;
+    const bool has_avx2 = InitAvx2Dispatch();
+    if (!has_avx2) {
+        printf("[INFO] Host CPU lacks AVX2; verifying baseline SSE2 dispatch fallback\n");
+        if (IsAvx2Active()) {
+            printf("[FAIL] AVX2 dispatch must remain inactive on non-AVX2 CPU\n");
+            return false;
+        }
+        return true;
+    }
+
+    uint64_t rng = 0x9E3779B97F4A7C15ULL;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+    };
+
+    // 1. FrustumCull8Boxes: 256 batches (2048 provinces) SSE2 vs AVX2 0-ULP Bit-Exact
+    for (int iter = 0; iter < 256; ++iter) {
+        FrustumPlanesScalar pl{};
+        for (int p = 0; p < 4; ++p) {
+            pl.nx[p]    = static_cast<float>(static_cast<int32_t>(next_u32() % 2001u) - 1000) * 0.001f;
+            const float ny = static_cast<float>(static_cast<int32_t>(next_u32() % 2001u) - 1000) * 0.001f;
+            pl.ny_py[p] = ny * ((ny > 0.0f) ? 0.0f : 70.0f);
+            pl.nz[p]    = static_cast<float>(static_cast<int32_t>(next_u32() % 2001u) - 1000) * 0.001f;
+            pl.d[p]     = static_cast<float>(static_cast<int32_t>(next_u32() % 4001u) - 2000) * 0.5f;
+        }
+        int32_t min_x[8], max_x[8], min_z[8], max_z[8];
+        for (int k = 0; k < 8; ++k) {
+            min_x[k] = static_cast<int32_t>(next_u32() % 5632u) - 500;
+            max_x[k] = min_x[k] + static_cast<int32_t>(next_u32() % 200u);
+            min_z[k] = static_cast<int32_t>(next_u32() % 2048u) - 200;
+            max_z[k] = min_z[k] + static_cast<int32_t>(next_u32() % 200u);
+        }
+        const uint8_t ref = FrustumCull8Boxes_Sse2(pl, min_x, max_x, min_z, max_z);
+        const uint8_t got = FrustumCull8Boxes_Avx2(pl, min_x, max_x, min_z, max_z);
+        if (ref != got) {
+            printf("[FAIL] AVX2 FrustumCull8Boxes mismatch at iter=%d (sse2=0x%02X avx2=0x%02X)\n", iter, ref, got);
+            return false;
+        }
+    }
+
+    // 2. FindModEntrySmall: sizes 0..32, unaligned base, hit/miss/duplicate
+    {
+        struct Entry16 { uint32_t id; uint32_t pad; int64_t val; };
+        alignas(32) uint8_t raw[34 * 16 + 7]{};
+        auto* entries = reinterpret_cast<Entry16*>(raw + 3); // deliberately misaligned!
+        for (int sz = 0; sz <= 32; ++sz) {
+            for (int i = 0; i < sz; ++i) {
+                entries[i].id  = static_cast<uint32_t>(i * 7 + 10);
+                entries[i].pad = 0xDEADBEEFu;
+                entries[i].val = static_cast<int64_t>(i) * 1000LL;
+            }
+            for (int q = 0; q < sz; ++q) {
+                const uint32_t key = entries[q].id;
+                const int32_t ref  = FindModEntrySmall_Sse2(entries, sz, key);
+                const int32_t got  = FindModEntrySmall_Avx2(entries, sz, key);
+                if (ref != got || got != q) {
+                    printf("[FAIL] AVX2 FindModEntrySmall hit mismatch sz=%d q=%d (sse2=%d avx2=%d)\n", sz, q, ref, got);
+                    return false;
+                }
+            }
+            const int32_t ref_m = FindModEntrySmall_Sse2(entries, sz, 999999u);
+            const int32_t got_m = FindModEntrySmall_Avx2(entries, sz, 999999u);
+            if (ref_m != -1 || got_m != -1) {
+                printf("[FAIL] AVX2 FindModEntrySmall miss mismatch sz=%d\n", sz);
+                return false;
+            }
+        }
+    }
+
+    // 3. Pack64Int64Pos: edge values + 256 random patterns
+    {
+        alignas(32) uint8_t raw[64 * sizeof(int64_t) + 16]{};
+        auto* vals = reinterpret_cast<int64_t*>(raw + 8); // misaligned for 32B
+        const int64_t edges[] = {
+            INT64_MIN, -1000000LL, -1LL, 0LL, 1LL, 0x0000000100000000LL,
+            0x00000000FFFFFFFFLL, static_cast<int64_t>(0x8000000000000001ULL), INT64_MAX
+        };
+        for (int iter = 0; iter < 256; ++iter) {
+            for (int k = 0; k < 64; ++k) {
+                if (iter < 16) {
+                    vals[k] = edges[(iter + k) % (sizeof(edges) / sizeof(edges[0]))];
+                } else {
+                    const uint64_t u = (static_cast<uint64_t>(next_u32()) << 32) | next_u32();
+                    vals[k] = (next_u32() % 5u == 0u) ? 0LL : static_cast<int64_t>(u);
+                }
+            }
+            const uint64_t ref = Pack64Int64Pos_Sse2(vals);
+            const uint64_t got = Pack64Int64Pos_Avx2(vals);
+            if (ref != got) {
+                printf("[FAIL] AVX2 Pack64Int64Pos mismatch iter=%d (sse2=0x%016llX avx2=0x%016llX)\n",
+                       iter, static_cast<unsigned long long>(ref), static_cast<unsigned long long>(got));
+                return false;
+            }
+        }
+    }
+
+    // 4. FindInt32: sizes 0..48 + unaligned
+    {
+        alignas(32) uint8_t raw[50 * sizeof(int32_t) + 8]{};
+        auto* arr = reinterpret_cast<int32_t*>(raw + 4);
+        for (int sz = 0; sz <= 48; ++sz) {
+            for (int i = 0; i < sz; ++i) arr[i] = i * 3 - 50;
+            for (int q = 0; q < sz; ++q) {
+                const int32_t ref = FindInt32_Sse2(arr, sz, arr[q]);
+                const int32_t got = FindInt32_Avx2(arr, sz, arr[q]);
+                if (ref != got || got != q) {
+                    printf("[FAIL] AVX2 FindInt32 mismatch sz=%d q=%d\n", sz, q);
+                    return false;
+                }
+            }
+            if (FindInt32_Avx2(arr, sz, 777777) != -1) {
+                printf("[FAIL] AVX2 FindInt32 miss mismatch sz=%d\n", sz);
+                return false;
+            }
+        }
+    }
+
+    // 5. Memcmp: sizes 0..260 + 512, alignments 0..31, single-byte diffs & unsigned 0x00 vs 0xFF
+    {
+        std::vector<uint8_t> ba(600), bb(600);
+        for (size_t i = 0; i < ba.size(); ++i) ba[i] = bb[i] = static_cast<uint8_t>(next_u32() & 0xFFu);
+        if (Memcmp_Avx2(nullptr, nullptr, 0u) != 0) {
+            printf("[FAIL] AVX2 Memcmp(null,null,0) != 0\n");
+            return false;
+        }
+        const size_t sizes[] = {0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 95, 127, 128, 129, 160, 191, 255, 256, 257, 512};
+        for (size_t sz : sizes) {
+            for (size_t off : {size_t(0), size_t(1), size_t(7), size_t(15), size_t(31)}) {
+                if (Memcmp_Avx2(ba.data() + off, bb.data() + off, sz) != 0) {
+                    printf("[FAIL] AVX2 Memcmp equal mismatch sz=%zu off=%zu\n", sz, off);
+                    return false;
+                }
+                if (sz > 0) {
+                    const size_t positions[] = {size_t(0), sz / 2u, sz - 1u};
+                    for (size_t pos : positions) {
+                        const uint8_t saved = bb[off + pos];
+                        ba[off + pos] = 0x00u;
+                        bb[off + pos] = 0xFFu;
+                        const int r1_ref = Memcmp_Sse2(ba.data() + off, bb.data() + off, sz);
+                        const int r1_got = Memcmp_Avx2(ba.data() + off, bb.data() + off, sz);
+                        const int r2_ref = Memcmp_Sse2(bb.data() + off, ba.data() + off, sz);
+                        const int r2_got = Memcmp_Avx2(bb.data() + off, ba.data() + off, sz);
+                        ba[off + pos] = saved;
+                        bb[off + pos] = saved;
+                        if (r1_ref != -1 || r1_got != -1 || r2_ref != 1 || r2_got != 1) {
+                            printf("[FAIL] AVX2 Memcmp diff mismatch sz=%zu off=%zu pos=%zu (%d/%d %d/%d)\n",
+                                   sz, off, pos, r1_ref, r1_got, r2_ref, r2_got);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Pair16AllZeroSecond: sizes 0..33, unaligned
+    {
+        alignas(32) uint8_t raw[35 * 16 + 8]{};
+        uint8_t* data = raw + 5;
+        for (int sz = 0; sz <= 33; ++sz) {
+            std::memset(data, 0, static_cast<size_t>(sz) * 16u);
+            for (int i = 0; i < sz; ++i) {
+                const uint64_t dummy_ptr = 0x123456789ABCDEF0ULL + static_cast<uint64_t>(i);
+                std::memcpy(data + static_cast<size_t>(i) * 16u, &dummy_ptr, 8u);
+            }
+            if (!Pair16AllZeroSecond_Sse2(data, sz) || !Pair16AllZeroSecond_Avx2(data, sz)) {
+                printf("[FAIL] AVX2 Pair16AllZeroSecond false-negative sz=%d\n", sz);
+                return false;
+            }
+            for (int k = 0; k < sz; ++k) {
+                const int64_t nz = 1LL << (k % 62);
+                std::memcpy(data + static_cast<size_t>(k) * 16u + 8u, &nz, 8u);
+                const bool ref = Pair16AllZeroSecond_Sse2(data, sz);
+                const bool got = Pair16AllZeroSecond_Avx2(data, sz);
+                std::memset(data + static_cast<size_t>(k) * 16u + 8u, 0, 8u);
+                if (ref || got) {
+                    printf("[FAIL] AVX2 Pair16AllZeroSecond false-positive sz=%d k=%d\n", sz, k);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 7. FindSupplyMotorMode: sizes 0..33, hit/miss/duplicate-first/unaligned
+    {
+        alignas(32) uint8_t raw[35 * 8 + 8]{};
+        uint8_t* data = raw + 3;
+        for (int sz = 0; sz <= 33; ++sz) {
+            for (int i = 0; i < sz; ++i) {
+                const uint32_t k = static_cast<uint32_t>(100 + i * 5);
+                std::memcpy(data + static_cast<size_t>(i) * 8u, &k, 4u);
+                data[static_cast<size_t>(i) * 8u + 4u] = static_cast<uint8_t>(i % 3);
+                data[static_cast<size_t>(i) * 8u + 5u] = 0xAAu;
+                data[static_cast<size_t>(i) * 8u + 6u] = 0xBBu;
+                data[static_cast<size_t>(i) * 8u + 7u] = 0xCCu;
+            }
+            for (int q = 0; q < sz; ++q) {
+                const uint32_t k = static_cast<uint32_t>(100 + q * 5);
+                const uint8_t ref = FindSupplyMotorMode_Sse2(data, sz, k, 2u);
+                const uint8_t got = FindSupplyMotorMode_Avx2(data, sz, k, 2u);
+                if (ref != got) {
+                    printf("[FAIL] AVX2 FindSupplyMotorMode mismatch sz=%d q=%d (%u vs %u)\n", sz, q, ref, got);
+                    return false;
+                }
+            }
+            if (FindSupplyMotorMode_Avx2(data, sz, 999999u, 2u) != 2u) {
+                printf("[FAIL] AVX2 FindSupplyMotorMode default mismatch sz=%d\n", sz);
+                return false;
+            }
+        }
+    }
+
+    printf("[PASS] Runtime AVX2 kernels 100%% Bit-Exact vs SSE2 (FrustumCull8, ModSmall, Pack64BitMatrix, FindInt32, Memcmp32B, EquipAllZero, SupplyMotor8)\n");
+    return true;
+}
+
+bool RunTelemetryUnitTest() {
+    using namespace hoi4_telemetry;
+    char buf[768]{};
+
+    TickWindowSample tw{};
+    tw.ts_ms             = 124500ULL;
+    tw.profile           = "mp_low_spec_rescue";
+    tw.avx2_active       = true;
+    tw.hours_in_window   = 24u;
+    tw.work_ms_p50       = 18.4;
+    tw.work_ms_p95       = 42.1;
+    tw.work_ms_max       = 68.0;
+    tw.duty_pct_ema      = 34.2;
+    tw.render_ms_p50     = 9.8;
+    tw.fps_actual        = 32.5;
+    tw.render_skip_pct   = 48.0;
+    tw.anim_skip_pct     = 66.7;
+    tw.lag_rescue_active = false;
+    tw.bg_throttled      = false;
+    if (!FormatTickWindowJson(tw, buf, sizeof(buf)) ||
+        !std::strstr(buf, "\"kind\":\"tick_window\"") ||
+        !std::strstr(buf, "\"profile\":\"mp_low_spec_rescue\"") ||
+        !std::strstr(buf, "\"avx2_active\":true") ||
+        !std::strstr(buf, "\"duty_pct_ema\":34.20") ||
+        !std::strstr(buf, "\"lag_rescue_active\":false")) {
+        printf("[FAIL] Telemetry FormatTickWindowJson mismatch: %s\n", buf);
+        return false;
+    }
+
+    MpTransferEvent ev{};
+    ev.ts_ms               = 128000ULL;
+    ev.event               = "completed";
+    ev.orig_bytes          = 24117248ULL;
+    ev.wire_bytes          = 13631488ULL;
+    ev.zstd_used           = true;
+    ev.duration_sec        = 8.42;
+    ev.min_rtt_ms          = 28.5;
+    ev.srtt_ms             = 46.2;
+    ev.max_window          = 24u;
+    ev.rtt_backoffs        = 3u;
+    ev.early_retransmits   = 2u;
+    ev.backpressure_pauses = 1u;
+    if (!FormatMpTransferJson(ev, buf, sizeof(buf)) ||
+        !std::strstr(buf, "\"kind\":\"mp_transfer\"") ||
+        !std::strstr(buf, "\"orig_bytes\":24117248") ||
+        !std::strstr(buf, "\"wire_bytes\":13631488") ||
+        !std::strstr(buf, "\"zstd_used\":true") ||
+        !std::strstr(buf, "\"rtt_backoffs\":3") ||
+        !std::strstr(buf, "\"early_retransmits\":2")) {
+        printf("[FAIL] Telemetry FormatMpTransferJson mismatch: %s\n", buf);
+        return false;
+    }
+
+    printf("[PASS] MP diagnostic telemetry JSONL formatter unit tests (tick_window + mp_transfer schemas)\n");
+    return true;
+}
+
+bool RunMpTransferV2CongestionUnitTest() {
+    using namespace hoi4_mp;
+
+    // 1. Low-burst init (init_burst=4, min_window=4) + RFC6298 SRTT/RTTVAR + Delay-Based Backoff
+    {
+        MpAccelConfig cfg{};
+        cfg.congestion_profile    = 1u;
+        cfg.init_in_flight_chunks = 12u;
+        cfg.max_in_flight_chunks  = 24u;
+        cfg.init_burst_chunks     = 4u;
+        cfg.min_in_flight_chunks  = 4u;
+        cfg.bbr_pacing            = true;
+        cfg.rtt_backoff_enable    = true;
+        cfg.rtt_inflate_ratio_pct = 150u;
+        cfg.rtt_inflate_margin_ms = 30u;
+        cfg.per_chunk_rto_enable  = true;
+        cfg.per_chunk_rto_min_sec = 2.5;
+        cfg.per_chunk_rto_max_sec = 8.0;
+
+        TransferWindowController ctrl;
+        ctrl.Configure(cfg);
+        const uintptr_t key = 0x1000u;
+        const uint32_t w0 = ctrl.OnStart(key, 64, 10.0, 1048576ULL, 1048576ULL, false);
+        if (w0 != 12u || ctrl.MinWindow() != 4u) {
+            printf("[FAIL] MpTransferV2: init/min window mismatch (w0=%u min=%u)\n", w0, ctrl.MinWindow());
+            return false;
+        }
+        // Low-burst check: initial token bucket must be capped at init_burst_chunks=4, NOT 12!
+        if (ctrl.GetSlotTokenBucket(key) > 4.01) {
+            printf("[FAIL] MpTransferV2: initial token bucket exceeded init_burst=4 (got %.2f)\n",
+                   ctrl.GetSlotTokenBucket(key));
+            return false;
+        }
+        const uint32_t g0 = ctrl.AcquirePacingBudget(key, 0, 12u, 10.0);
+        if (g0 != 4u) {
+            printf("[FAIL] MpTransferV2: initial pacing grant must cap burst at 4 (got %u)\n", g0);
+            return false;
+        }
+
+        // Baseline RTT = 40ms across 4 chunks -> establishes min_rtt=0.04, srtt~=0.04
+        bool completed = false;
+        bool backoff   = false;
+        for (int i = 0; i < 4; ++i) {
+            const double t_tx = 10.0 + i * 0.01;
+            ctrl.OnChunkDispatched(key, i, t_tx);
+            ctrl.OnAckProgress(key, i + 1, 64, t_tx + 0.04, completed, i, &backoff);
+            if (backoff) {
+                printf("[FAIL] MpTransferV2: unexpected RTT backoff at steady 40ms RTT\n");
+                return false;
+            }
+        }
+        if (ctrl.GetSlotMinRtt(key) < 0.039 || ctrl.GetSlotMinRtt(key) > 0.041) {
+            printf("[FAIL] MpTransferV2: min_rtt mismatch (%.4f)\n", ctrl.GetSlotMinRtt(key));
+            return false;
+        }
+
+        // Inject RTT inflation spike (250ms >> 40ms*1.5 + 30ms = 90ms) -> must trigger Delay-Based Backoff
+        const uint32_t w_before = ctrl.GetTargetWindow(key, 64, 10.5);
+        int backoff_hits = 0;
+        double t = 11.0;
+        for (int i = 4; i < 20; ++i) {
+            ctrl.OnChunkDispatched(key, i, t);
+            t += 0.25; // 250ms RTT spike
+            backoff = false;
+            ctrl.OnAckProgress(key, i + 1, 64, t, completed, i, &backoff);
+            if (backoff) ++backoff_hits;
+        }
+        const uint32_t w_after = ctrl.GetTargetWindow(key, 64, t);
+        if (backoff_hits == 0 || w_after >= w_before) {
+            printf("[FAIL] MpTransferV2: RTT inflation failed to trigger Delay-Based Backoff (hits=%d w:%u->%u srtt=%.3f)\n",
+                   backoff_hits, w_before, w_after, ctrl.GetSlotSrtt(key));
+            return false;
+        }
+
+        // Backpressure floor must be able to shrink all the way down to min_window=4 (not stuck at 8)
+        for (int k = 0; k < 10; ++k) {
+            ctrl.OnBackpressure(key, t + k * 0.1);
+        }
+        if (ctrl.GetTargetWindow(key, 64, t + 1.0) != 4u) {
+            printf("[FAIL] MpTransferV2: backpressure did not shrink window down to min_window=4 (got %u)\n",
+                   ctrl.GetTargetWindow(key, 64, t + 1.0));
+            return false;
+        }
+    }
+
+    // 2. Per-Chunk Selective Early RTO (recovers dropped chunks in ~2.5s without waiting 10s, max 4/pump, cooldown)
+    {
+        MpAccelConfig cfg{};
+        cfg.congestion_profile     = 1u;
+        cfg.init_in_flight_chunks  = 16u;
+        cfg.max_in_flight_chunks   = 24u;
+        cfg.init_burst_chunks      = 4u;
+        cfg.min_in_flight_chunks   = 4u;
+        cfg.per_chunk_rto_enable   = true;
+        cfg.per_chunk_rto_min_sec  = 2.5;
+        cfg.per_chunk_rto_max_sec  = 8.0;
+        cfg.retransmit_timeout_sec = 10.0;
+
+        TransferWindowController ctrl;
+        ctrl.Configure(cfg);
+        const uintptr_t key = 0x2000u;
+        ctrl.OnStart(key, 32, 100.0, 524288ULL, 524288ULL, false);
+
+        std::vector<uint8_t> acked(32, 0u);
+        bool completed = false;
+        // Dispatch chunks 0..9 at t=100.0s
+        for (int i = 0; i < 10; ++i) {
+            ctrl.OnChunkDispatched(key, i, 100.0);
+        }
+        // Chunks 0, 2, 4, 6 get ACKed with 50ms RTT; chunks 1, 3, 5, 7, 8, 9 are DROPPED!
+        int ack_cnt = 0;
+        for (int id : {0, 2, 4, 6}) {
+            acked[id] = 1u;
+            ++ack_cnt;
+            ctrl.OnAckProgress(key, ack_cnt, 32, 100.05, completed, id);
+        }
+
+        // At t=101.5s (< 2.5s RTO) -> no early retransmits yet
+        int32_t out_ids[4]{};
+        if (ctrl.CollectEarlyRetransmits(key, acked.data(), 32, 101.5, out_ids, 4u) != 0u) {
+            printf("[FAIL] MpTransferV2: premature early retransmit before RTO elapsed\n");
+            return false;
+        }
+
+        // At t=102.6s (>= 2.5s RTO) -> must select at most 4 dropped chunks (1, 3, 5, 7)
+        const uint32_t n1 = ctrl.CollectEarlyRetransmits(key, acked.data(), 32, 102.6, out_ids, 4u);
+        if (n1 != 4u || out_ids[0] != 1 || out_ids[1] != 3 || out_ids[2] != 5 || out_ids[3] != 7) {
+            printf("[FAIL] MpTransferV2: early retransmit selection mismatch (n=%u ids=%d,%d,%d,%d)\n",
+                   n1, out_ids[0], out_ids[1], out_ids[2], out_ids[3]);
+            return false;
+        }
+
+        // Immediately at t=102.65s (< 250ms scan cooldown) -> 0
+        if (ctrl.CollectEarlyRetransmits(key, acked.data(), 32, 102.65, out_ids, 4u) != 0u) {
+            printf("[FAIL] MpTransferV2: early retransmit violated 250ms scan cooldown\n");
+            return false;
+        }
+
+        // After cooldown at t=102.95s -> remaining 2 dropped chunks (8, 9), NOT duplicates of 1,3,5,7!
+        const uint32_t n2 = ctrl.CollectEarlyRetransmits(key, acked.data(), 32, 102.95, out_ids, 4u);
+        if (n2 != 2u || out_ids[0] != 8 || out_ids[1] != 9) {
+            printf("[FAIL] MpTransferV2: second early retransmit batch mismatch (n=%u ids=%d,%d)\n",
+                   n2, out_ids[0], out_ids[1]);
+            return false;
+        }
+
+        // Complete all chunks and check telemetry snapshot
+        TransferTelemetrySnapshot snap{};
+        for (int i = 0; i < 32; ++i) {
+            if (!acked[i]) {
+                acked[i] = 1u;
+                ++ack_cnt;
+                ctrl.OnAckProgress(key, ack_cnt, 32, 103.5, completed, i, nullptr, &snap);
+            }
+        }
+        if (!completed || !snap.valid || snap.early_retransmits != 6u || snap.orig_bytes != 524288ULL) {
+            printf("[FAIL] MpTransferV2: completion telemetry snapshot mismatch (done=%d valid=%d eretx=%u)\n",
+                   completed ? 1 : 0, snap.valid ? 1 : 0, snap.early_retransmits);
+            return false;
+        }
+    }
+
+    printf("[PASS] MP Transfer v2 Phase 3a unit tests (low-burst=4, min_win=4, RFC6298 SRTT/RTTVAR, Delay-Based Backoff, per-chunk selective early RTO)\n");
+    return true;
+}
+
+bool RunMpZstdHpazUnitTest() {
+    using namespace hoi4_mp;
+
+    // 1. Roundtrip compression & decompression of realistic HOI4 save-like payload (256 KB)
+    std::vector<uint8_t> save_data;
+    save_data.reserve(262144u);
+    const char* sample_block =
+        "HOI4txt\nplayer=\"GER\"\ndate=\"1941.6.22.12\"\nstates={\n"
+        "\t1={ owner=\"FRA\" controller=\"GER\" manpower=125400 buildings={ infrastructure=5 arms_factory=4 } }\n"
+        "\t2={ owner=\"ITA\" controller=\"ITA\" manpower=842000 buildings={ infrastructure=6 dockyard=3 } }\n"
+        "}\n";
+    const size_t blen = std::strlen(sample_block);
+    while (save_data.size() < 262144u) {
+        save_data.insert(save_data.end(),
+                         reinterpret_cast<const uint8_t*>(sample_block),
+                         reinterpret_cast<const uint8_t*>(sample_block) + blen);
+    }
+
+    std::vector<uint8_t> wire;
+    if (!CompressPayloadHpaz(save_data.data(), save_data.size(), 3, wire, true)) {
+        printf("[FAIL] HPAZ: failed to compress 256 KB save-like payload\n");
+        return false;
+    }
+    if (wire.size() >= save_data.size() * 70u / 100u) {
+        printf("[FAIL] HPAZ: expected >=30%% reduction on save payload (orig=%zu wire=%zu)\n",
+               save_data.size(), wire.size());
+        return false;
+    }
+
+    std::vector<uint8_t> restored;
+    if (DecompressPayloadHpaz(wire.data(), wire.size(), restored) != HpazDecodeResult::Decompressed ||
+        restored.size() != save_data.size() ||
+        std::memcmp(restored.data(), save_data.data(), save_data.size()) != 0) {
+        printf("[FAIL] HPAZ: roundtrip decompression mismatch\n");
+        return false;
+    }
+
+    // 2. Corrupt payload bit-flip & corrupt CRC32 detection -> fail-closed
+    {
+        std::vector<uint8_t> bad_crc = wire;
+        bad_crc[12] ^= 0x01u; // flip 1 bit in OrigCrc32
+        if (DecompressPayloadHpaz(bad_crc.data(), bad_crc.size(), restored) != HpazDecodeResult::CorruptError ||
+            !restored.empty()) {
+            printf("[FAIL] HPAZ: failed to reject corrupted CRC32\n");
+            return false;
+        }
+        std::vector<uint8_t> bad_body = wire;
+        bad_body[wire.size() / 2u] ^= 0xFFu;
+        if (DecompressPayloadHpaz(bad_body.data(), bad_body.size(), restored) != HpazDecodeResult::CorruptError ||
+            !restored.empty()) {
+            printf("[FAIL] HPAZ: failed to reject corrupted Zstd payload\n");
+            return false;
+        }
+        std::vector<uint8_t> bad_ver = wire;
+        bad_ver[4] = 99u; // invalid version
+        if (DecompressPayloadHpaz(bad_ver.data(), bad_ver.size(), restored) != HpazDecodeResult::CorruptError) {
+            printf("[FAIL] HPAZ: failed to reject unknown HPAZ version\n");
+            return false;
+        }
+    }
+
+    // 3. Vanilla passthrough (non-HPAZ payload untouched)
+    {
+        if (DecompressPayloadHpaz(save_data.data(), save_data.size(), restored) != HpazDecodeResult::NotHpaz) {
+            printf("[FAIL] HPAZ: vanilla payload was not passed through as NotHpaz\n");
+            return false;
+        }
+    }
+
+    // 4. Incompressible random payload must decline compression (< 5% savings threshold -> raw vanilla)
+    {
+        std::vector<uint8_t> rnd(80000u);
+        uint64_t s = 0x123456789ABCDEF0ULL;
+        for (size_t i = 0; i < rnd.size(); ++i) {
+            s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+            rnd[i] = static_cast<uint8_t>((s * 0x2545F4914F6CDD1DULL) >> 56);
+        }
+        std::vector<uint8_t> rnd_wire;
+        if (CompressPayloadHpaz(rnd.data(), rnd.size(), 3, rnd_wire, true)) {
+            printf("[FAIL] HPAZ: incompressible payload should fall back to raw vanilla\n");
+            return false;
+        }
+    }
+
+    // 5. E2E mock CTransfer [xfer+0x60] CPdxArray<uint8_t> + CAllocator vtable replacement
+    {
+        struct MockAlloc {
+            void* const* vtbl;
+            int alloc_calls = 0;
+            int free_calls  = 0;
+            static void* __fastcall AllocFn(void* self, size_t sz, size_t /*align*/) {
+                ++reinterpret_cast<MockAlloc*>(self)->alloc_calls;
+                return std::malloc(sz);
+            }
+            static void __fastcall FreeFn(void* self, void* ptr) {
+                ++reinterpret_cast<MockAlloc*>(self)->free_calls;
+                std::free(ptr);
+            }
+        };
+        static void* const kMockVtbl[3] = {
+            nullptr,
+            reinterpret_cast<void*>(&MockAlloc::AllocFn),
+            reinterpret_cast<void*>(&MockAlloc::FreeFn)
+        };
+        MockAlloc alloc{kMockVtbl, 0, 0};
+
+        alignas(16) uint8_t fake_xfer[0xC0]{};
+        *reinterpret_cast<int32_t*>(fake_xfer + 0x84u) = 4; // total_chunks
+        *reinterpret_cast<int32_t*>(fake_xfer + 0x88u) = 4; // received_count == total_chunks
+        uint8_t* wire_heap = reinterpret_cast<uint8_t*>(std::malloc(wire.size()));
+        std::memcpy(wire_heap, wire.data(), wire.size());
+        *reinterpret_cast<uint8_t**>(fake_xfer + 0x60u) = wire_heap;
+        *reinterpret_cast<int32_t*>(fake_xfer + 0x68u)  = static_cast<int32_t>(wire.size());
+        *reinterpret_cast<int32_t*>(fake_xfer + 0x6Cu)  = static_cast<int32_t>(wire.size());
+        *reinterpret_cast<void**>(fake_xfer + 0x70u)    = &alloc;
+
+        const HpazDecodeResult e2e = ProcessAssembledTransferForTest(fake_xfer);
+        uint8_t* out_ptr = *reinterpret_cast<uint8_t**>(fake_xfer + 0x60u);
+        int32_t  out_sz  = *reinterpret_cast<int32_t*>(fake_xfer + 0x6Cu);
+        const bool ok = (e2e == HpazDecodeResult::Decompressed) &&
+                        (alloc.alloc_calls == 1) && (alloc.free_calls == 1) &&
+                        (out_sz == static_cast<int32_t>(save_data.size())) &&
+                        (out_ptr != nullptr) &&
+                        (std::memcmp(out_ptr, save_data.data(), save_data.size()) == 0);
+        std::free(out_ptr);
+        if (!ok) {
+            printf("[FAIL] HPAZ: E2E CPdxArray+CAllocator replacement failed (res=%u a=%d f=%d sz=%d)\n",
+                   static_cast<unsigned>(e2e), alloc.alloc_calls, alloc.free_calls, out_sz);
+            return false;
+        }
+    }
+
+    printf("[PASS] MP Transfer v2 Phase 3b HPAZ+Zstd unit tests (roundtrip %.1f%% reduction, CRC32 corrupt fail-closed, vanilla passthrough, E2E CPdxArray allocator swap)\n",
+           (1.0 - static_cast<double>(wire.size()) / static_cast<double>(save_data.size())) * 100.0);
+    return true;
+}
+
 bool RunStartupAccelUnitTest() {
     using hoi4_startup::ComputeAdaptivePhysfsReadBufferSize;
     if (ComputeAdaptivePhysfsReadBufferSize(1048576ULL, 512LL) != 4096ULL) return false;
@@ -220,6 +1000,171 @@ bool RunBatch1LockContentionUnitTest() {
     return true;
 }
 
+bool RunLaunchConfigUnitTest() {
+    struct ScopedEnvGuard {
+        const wchar_t* name;
+        wchar_t orig[hoi4_launch::LaunchConfig::kPathCap]{};
+        bool had_orig = false;
+
+        explicit ScopedEnvGuard(const wchar_t* n) : name(n) {
+            const DWORD r = GetEnvironmentVariableW(name, orig, static_cast<DWORD>(hoi4_launch::LaunchConfig::kPathCap));
+            had_orig = (r > 0 && r < hoi4_launch::LaunchConfig::kPathCap);
+            SetEnvironmentVariableW(name, nullptr);
+        }
+        ~ScopedEnvGuard() {
+            SetEnvironmentVariableW(name, had_orig ? orig : nullptr);
+        }
+    };
+
+    ScopedEnvGuard g_mode(L"HOI4_MP_MODE");
+    ScopedEnvGuard g_cfg(L"HOI4_MP_CONFIG_PATH");
+    ScopedEnvGuard g_log(L"HOI4_MP_LOG_DIR");
+    ScopedEnvGuard g_prof(L"HOI4_MP_PROFILE_NAME");
+
+    // Prepare isolated temporary directory
+    wchar_t temp_root[MAX_PATH]{};
+    if (GetTempPathW(MAX_PATH, temp_root) == 0) {
+        printf("[FAIL] LaunchConfig: GetTempPathW failed\n");
+        return false;
+    }
+    wchar_t test_dir[MAX_PATH]{};
+    _snwprintf_s(test_dir, MAX_PATH, _TRUNCATE, L"%shoi4_launch_cfg_test_%lu",
+                 temp_root, static_cast<unsigned long>(GetCurrentProcessId()));
+    CreateDirectoryW(test_dir, nullptr);
+
+    wchar_t ini_path[MAX_PATH]{};
+    _snwprintf_s(ini_path, MAX_PATH, _TRUNCATE, L"%s\\launch_state.ini", test_dir);
+    DeleteFileW(ini_path);
+
+    auto write_file_bytes = [&](const void* bytes, size_t len) -> bool {
+        HANDLE h = CreateFileW(ini_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD written = 0;
+        const BOOL ok = WriteFile(h, bytes, static_cast<DWORD>(len), &written, nullptr);
+        CloseHandle(h);
+        return ok && written == static_cast<DWORD>(len);
+    };
+
+    auto cleanup = [&]() {
+        DeleteFileW(ini_path);
+        RemoveDirectoryW(test_dir);
+    };
+
+    // 1. Missing file -> defaults
+    {
+        hoi4_launch::LaunchConfig cfg{};
+        hoi4_launch::ResolveLaunchConfig(test_dir, cfg);
+        if (_wcsicmp(cfg.mode, L"accel") != 0 || cfg.is_clean ||
+            cfg.config_path[0] != L'\0' || cfg.log_dir[0] != L'\0' ||
+            wcscmp(cfg.profile_name, L"default") != 0) {
+            printf("[FAIL] LaunchConfig: missing-file defaults mismatch\n");
+            cleanup();
+            return false;
+        }
+    }
+
+    // 2. UTF-8 BOM, ;/# comments, whitespace trimming, other-section ignore, mixed-case CLEAN
+    {
+        const char content[] =
+            "\xEF\xBB\xBF"
+            "; Leading semicolon comment\r\n"
+            "# Leading hash comment\r\n"
+            "[other]\r\n"
+            "mode = accel\r\n"
+            "profile_name = wrong_section\r\n"
+            "\r\n"
+            "  [ Launch ]  \r\n"
+            "  ; inline section comment\r\n"
+            "  # another comment\r\n"
+            "  MODE \t = \t ClEaN  \r\n"
+            "  config_path =  \"C:\\Temp\\Hoi4 Profiles\\active.ini\"  \r\n"
+            "  log_dir = C:\\Temp\\Hoi4Logs\\latest  \r\n"
+            "  profile_name =   mp_low_spec_rescue \t\r\n"
+            "[trailing]\r\n"
+            "mode = accel\r\n";
+        if (!write_file_bytes(content, sizeof(content) - 1)) {
+            printf("[FAIL] LaunchConfig: failed to write test launch_state.ini\n");
+            cleanup();
+            return false;
+        }
+        hoi4_launch::LaunchConfig cfg{};
+        hoi4_launch::ResolveLaunchConfig(test_dir, cfg);
+        if (!cfg.is_clean || _wcsicmp(cfg.mode, L"clean") != 0 ||
+            wcscmp(cfg.config_path, L"C:\\Temp\\Hoi4 Profiles\\active.ini") != 0 ||
+            wcscmp(cfg.log_dir, L"C:\\Temp\\Hoi4Logs\\latest") != 0 ||
+            wcscmp(cfg.profile_name, L"mp_low_spec_rescue") != 0) {
+            printf("[FAIL] LaunchConfig: BOM/comment/trim/clean parse mismatch\n");
+            cleanup();
+            return false;
+        }
+    }
+
+    // 3. Case-insensitive mode=clean variants in-memory
+    {
+        const char* clean_variants[] = {
+            "[launch]\nmode=clean\n",
+            "[launch]\nmode=CLEAN\n",
+            "[launch]\nmode=Clean\n"
+        };
+        for (const char* v : clean_variants) {
+            hoi4_launch::LaunchConfig cfg{};
+            hoi4_launch::detail::ApplyDefaults(cfg);
+            hoi4_launch::ParseLaunchStateBuffer(v, std::strlen(v), cfg);
+            hoi4_launch::detail::FinalizeConfig(cfg);
+            if (!cfg.is_clean) {
+                printf("[FAIL] LaunchConfig: clean variant did not set is_clean=true\n");
+                cleanup();
+                return false;
+            }
+        }
+        const char accel_ini[] = "[launch]\nmode = ACCEL\n";
+        hoi4_launch::LaunchConfig cfg{};
+        hoi4_launch::detail::ApplyDefaults(cfg);
+        hoi4_launch::ParseLaunchStateBuffer(accel_ini, sizeof(accel_ini) - 1, cfg);
+        hoi4_launch::detail::FinalizeConfig(cfg);
+        if (cfg.is_clean) {
+            printf("[FAIL] LaunchConfig: mode=ACCEL must have is_clean=false\n");
+            cleanup();
+            return false;
+        }
+    }
+
+    // 4. Environment variables override launch_state.ini
+    {
+        SetEnvironmentVariableW(L"HOI4_MP_MODE", L"  accel  ");
+        SetEnvironmentVariableW(L"HOI4_MP_CONFIG_PATH", L"D:\\Override\\custom.ini");
+        SetEnvironmentVariableW(L"HOI4_MP_LOG_DIR", L"D:\\Override\\logs");
+        SetEnvironmentVariableW(L"HOI4_MP_PROFILE_NAME", L"env_override_profile");
+
+        hoi4_launch::LaunchConfig cfg{};
+        // Also test trailing backslash on plugins_dir
+        wchar_t test_dir_slash[MAX_PATH]{};
+        _snwprintf_s(test_dir_slash, MAX_PATH, _TRUNCATE, L"%s\\", test_dir);
+        hoi4_launch::ResolveLaunchConfig(test_dir_slash, cfg);
+        if (cfg.is_clean || _wcsicmp(cfg.mode, L"accel") != 0 ||
+            wcscmp(cfg.config_path, L"D:\\Override\\custom.ini") != 0 ||
+            wcscmp(cfg.log_dir, L"D:\\Override\\logs") != 0 ||
+            wcscmp(cfg.profile_name, L"env_override_profile") != 0) {
+            printf("[FAIL] LaunchConfig: env override precedence mismatch\n");
+            cleanup();
+            return false;
+        }
+
+        // Env mode=CLEAN overrides accel
+        SetEnvironmentVariableW(L"HOI4_MP_MODE", L"CLEAN");
+        hoi4_launch::ResolveLaunchConfig(test_dir, cfg);
+        if (!cfg.is_clean) {
+            printf("[FAIL] LaunchConfig: env HOI4_MP_MODE=CLEAN must set is_clean=true\n");
+            cleanup();
+            return false;
+        }
+    }
+
+    cleanup();
+    printf("[PASS] LaunchConfig unit tests (defaults, UTF-8 BOM/comments/trim, mode=clean case-insens, env override)\n");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -231,8 +1176,14 @@ int main(int argc, char** argv) {
 
     if (!RunMimallocUnitTest()) return 1;
     if (!RunFrameGovernorPureTest()) return 1;
+    if (!RunFrameGovernorV2UnitTest()) return 1;
+    if (!RunAvx2BitExactUnitTest()) return 1;
+    if (!RunTelemetryUnitTest()) return 1;
+    if (!RunMpTransferV2CongestionUnitTest()) return 1;
+    if (!RunMpZstdHpazUnitTest()) return 1;
     if (!RunStartupAccelUnitTest()) return 1;
     if (!RunBatch1LockContentionUnitTest()) return 1;
+    if (!RunLaunchConfigUnitTest()) return 1;
     if (!hoi4_tp::RunThreadPoolUnitTests()) {
         printf("[FAIL] ThreadPool unit tests failed!\n");
         return 1;
@@ -2579,6 +3530,11 @@ int main(int argc, char** argv) {
                cold.rva_meta_eff_exec, cold.near_meta_eff_exec,
                cold.rva_meta_eff_tt, cold.near_meta_eff_tt);
     }
+    if (!cold.mp_recv_zstd_verified) {
+        printf("[FAIL] Phase 3b mp_recv_zstd_verified == false on mapped hoi4.exe!\n");
+        return 8;
+    }
+    printf("[PASS] Phase 3b 0-RVA ReceiveChunk (+0x60/+0x84/+0x88) & CPdxArray allocator layout verified on hoi4.exe\n");
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 4 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
            69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + 32u + 3u + 5u + 6u + 7u + 1u + cold.find_obj_by_id8_count + cold.find_hash_str_count);

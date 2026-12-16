@@ -326,6 +326,7 @@ struct ResolvedSigs {
     uint32_t rva_mp_send_chunk_ctor     = 0; // CSendChunk::ctor (0x02360920)
     uint32_t rva_mp_post_command        = 0; // CSession::PostCommand (0x022C79F0)
     uint32_t rva_mp_steam_send_pkt      = 0; // CSteamNetwork::SendPacket (0x0246FE80)
+    bool     mp_recv_zstd_verified      = false; // Fail-closed 0-RVA layout proof for CTransfer::ReceiveChunk (+0x60/+0x84/+0x88) & CPdxArray allocator
     uint32_t rva_locked_remove_ptr      = 0; // LockedSwapRemovePtr (0x00599040, #1 Main startup linear ptr scan)
     uint32_t rva_locked_rem_lock        = 0; // helper: lock_guard::ctor (0x005927D0)
     uint32_t rva_locked_rem_unlock      = 0; // helper: mutex unlock (0x0255A2F0)

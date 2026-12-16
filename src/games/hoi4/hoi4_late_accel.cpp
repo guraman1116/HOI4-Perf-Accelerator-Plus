@@ -5,6 +5,7 @@
 #include <emmintrin.h>
 
 #include "hoi4_late_accel.h"
+#include "hoi4_avx2_kernels.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
@@ -604,6 +605,9 @@ uint8_t __fastcall DetourEquipPoolIsAllZero(const uint8_t* arr) noexcept {
     const int32_t n = *reinterpret_cast<const int32_t*>(arr + 0x14);
     if (n <= 0) return 1u;
     const uint8_t* const data = *reinterpret_cast<const uint8_t* const*>(arr + 8);
+    if (n >= 4 && hoi4_avx2::IsAvx2Active()) {
+        return hoi4_avx2::g_dispatch.pair16_all_zero(data, n) ? 1u : 0u;
+    }
     return algo::SimdPair16AllZeroSecond_SSE2(data, n) ? 1u : 0u;
 }
 
@@ -4881,8 +4885,11 @@ __forceinline int64_t ComputeAirScoreWingTerm(int64_t stat, int64_t cnt) noexcep
         static_cast<uint64_t>(cnt) + 1000000ULL <= 2000000ULL) {
         return cnt * stat;
     }
-    const int64_t scaled_cnt = static_cast<int64_t>(static_cast<uint64_t>(cnt) * 100000ULL);
-    return static_cast<int64_t>(static_cast<uint64_t>(scaled_cnt) * static_cast<uint64_t>(stat)) / 100000LL;
+    // Cold overflow path: volatile barrier prevents MSVC 19.51+ from folding (x * 100000ULL) / 100000LL -> x.
+    const volatile uint64_t wrapped_prod =
+        static_cast<uint64_t>(static_cast<int64_t>(static_cast<uint64_t>(cnt) * 100000ULL)) *
+        static_cast<uint64_t>(stat);
+    return static_cast<int64_t>(wrapped_prod) / 100000LL;
 }
 
 // CCountry::CalcAirScore (0x0072E260) — dedup 0x7429B0 + hoist Tag::GetIndex + collapse 4 nested calls to 3 insns
@@ -5904,10 +5911,13 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_prod_line_can_produce));
     }
 
-    // Static CRT memcmp (0x02611CE0) -> unaligned baseline SSE2
+    // Static CRT memcmp (0x02611CE0) -> runtime-dispatched AVX2 (or baseline SSE2)
     if (g_ctx.enable_crt_memcmp_sse2 && ValidateAndBindE5CrtMemcmp(host_base, s)) {
+        void* const memcmp_detour = hoi4_avx2::IsAvx2Active()
+            ? reinterpret_cast<void*>(&hoi4_avx2::Memcmp_Avx2)
+            : reinterpret_cast<void*>(&DetourE5CrtMemcmp);
         if (hook_late("HOI4_E5_CrtMemcmp", s.rva_crt_memcmp, s.near_crt_memcmp,
-                      reinterpret_cast<void*>(&DetourE5CrtMemcmp),
+                      memcmp_detour,
                       reinterpret_cast<void**>(&g_orig_e5_crt_memcmp))) {
             g_e5_crt_memcmp_hooked = true;
             ++g_e5_hooks_installed;

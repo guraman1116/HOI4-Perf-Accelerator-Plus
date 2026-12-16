@@ -4,6 +4,7 @@
 #include <emmintrin.h>
 #include <intrin.h>
 #include "hoi4_sim_accel.h"
+#include "hoi4_avx2_kernels.h"
 #include "hoi4_supply_pwch.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_jzmc_accel.h"
@@ -13,6 +14,7 @@
 #include "hoi4_lpt_sched.h"
 #include "hoi4_collapse_accel.h"
 #include "hoi4_save_accel.h"
+#include "hoi4_mp_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
@@ -186,6 +188,33 @@ int64_t* __fastcall DetourModifierGetValue(const CModifierView* mod, int64_t* ou
     if (id < data[0].id || id > data[sz - 1].id) {
         *out = 0;
         return out;
+    }
+
+    // Runtime AVX2 8-wide scan for small CModifiers (size <= 16), fallback to baseline SSE2 (size <= 8)
+    if (sz <= 16 && hoi4_avx2::IsAvx2Active()) {
+        const int32_t found_idx = hoi4_avx2::g_dispatch.find_mod_small(data, sz, id);
+        if (found_idx < 0) {
+            *out = 0;
+            return out;
+        }
+        const ModEntry* const hit = data + found_idx;
+        if (id < kMaxCachedModIds) {
+            const uint8_t fl = std::atomic_ref<uint8_t>(g_mod_flags[id]).load(std::memory_order_relaxed);
+            if (fl & 0x80u) {
+                if ((fl & 0x01u) == 0u) {
+                    *out = 0;
+                    return out;
+                }
+                int64_t val = hit->val;
+                if (fl & 0x02u) {
+                    if (val < 0) val = 0;
+                    else if (val > 100000) val = 100000;
+                }
+                *out = val;
+                return out;
+            }
+        }
+        return ResolveAndApplyModSlow(mod, out, id, hit->val);
     }
 
     // Inline baseline SSE2 4-wide scan for small CModifiers (size <= 8), pointer-driven for 0-push leaf!
@@ -929,8 +958,47 @@ void __fastcall DetourFrustumCullRange(const uint8_t* ctx, const int32_t* range)
 
     const __m128 zero = _mm_setzero_ps();
     const uint8_t* const default_cam = cam_base + 0x10;
+    int32_t idx = start;
 
-    for (int32_t idx = start; idx != end; ++idx) {
+    if (num_cams == 1 && hoi4_avx2::IsAvx2Active() && (end - start) >= 8) {
+        hoi4_avx2::FrustumPlanesScalar pl{};
+        _mm_storeu_ps(pl.nx,    cams[0].nx4);
+        _mm_storeu_ps(pl.ny_py, cams[0].ny_py4);
+        _mm_storeu_ps(pl.nz,    cams[0].nz4);
+        _mm_storeu_ps(pl.d,     cams[0].d4);
+
+        for (; idx + 8 <= end; idx += 8) {
+            int32_t min_x8[8], max_x8[8], min_z8[8], max_z8[8];
+            for (int k = 0; k < 8; ++k) {
+                const uint8_t* const bnd = bounds_arr[idx + k];
+                const int32_t mn_x = *reinterpret_cast<const int32_t*>(bnd + 0x88);
+                const int32_t mn_z = *reinterpret_cast<const int32_t*>(bnd + 0x8C);
+                min_x8[k] = mn_x;
+                min_z8[k] = mn_z;
+                max_x8[k] = mn_x + *reinterpret_cast<const int32_t*>(bnd + 0x90);
+                max_z8[k] = mn_z + *reinterpret_cast<const int32_t*>(bnd + 0x94);
+            }
+            const uint8_t vis_mask = hoi4_avx2::g_dispatch.frustum_cull_8(pl, min_x8, max_x8, min_z8, max_z8);
+            for (int k = 0; k < 8; ++k) {
+                const int32_t p_idx = idx + k;
+                const bool visible  = ((vis_mask >> k) & 1u) != 0u;
+                const bool flag2    = ((provs_arr[p_idx][0x1761] & 2u) != 0u);
+                vis_flags[p_idx]    = static_cast<uint8_t>(vis_flags[p_idx] | (visible ? 2u : 0u) | 4u);
+                if (visible || flag2) {
+                    local_vis[lvis_n].prov_idx = p_idx;
+                    local_vis[lvis_n].pad      = 0;
+                    local_vis[lvis_n].cam_ptr  = default_cam;
+                    if (++lvis_n == kBatch) flush_vis();
+                    if (!visible) {
+                        local_extra[lext_n] = p_idx;
+                        if (++lext_n == kBatch) flush_extra();
+                    }
+                }
+            }
+        }
+    }
+
+    for (; idx != end; ++idx) {
         const uint8_t* const bnd = bounds_arr[idx];
         const int32_t min_x = *reinterpret_cast<const int32_t*>(bnd + 0x88);
         const int32_t min_z = *reinterpret_cast<const int32_t*>(bnd + 0x8C);
@@ -1715,6 +1783,10 @@ int64_t* __fastcall DetourSupplyMotorFactor(
     const int32_t cnt = *reinterpret_cast<const int32_t*>(arr + 0x0C);
     if (cnt > 0) {
         const uint8_t* p = *reinterpret_cast<const uint8_t* const*>(arr);
+        if (cnt >= 8 && hoi4_avx2::IsAvx2Active()) {
+            mode = hoi4_avx2::g_dispatch.find_supply_motor(p, cnt, key, default_mode);
+            goto found_mode;
+        }
         const uint8_t* const end = p + static_cast<int64_t>(cnt) * 8;
         const __m128i vkey = _mm_set1_epi32(static_cast<int32_t>(key));
         while (p + 32 <= end) {
@@ -5766,6 +5838,7 @@ void __fastcall DetourMpSendChunk(void* cmd) {
 void __fastcall DetourMpRecvChunk(void* xfer, void* chunk_data, int32_t chunk_idx) {
     if (g_mp_activity_cb) g_mp_activity_cb();
     g_orig_mp_recv(xfer, chunk_data, chunk_idx);
+    hoi4_mp::OnTransferReceiveChunkPost(xfer);
 }
 
 // W^X x86-64 Micro-JIT for CScriptedValueFormula::Evaluate (0x0059A130)
@@ -9071,7 +9144,9 @@ int32_t __fastcall DetourGsFindInt32Arr(const uint8_t* obj, int32_t target) noex
     if (cnt == 0) return target;
     if (cnt > 0) {
         const int32_t* const arr = *reinterpret_cast<const int32_t* const*>(obj + 0x340);
-        const int32_t idx = algo::SimdFindInt32_SSE2(arr, cnt, target);
+        const int32_t idx = (cnt >= 8 && hoi4_avx2::IsAvx2Active())
+            ? hoi4_avx2::g_dispatch.find_int32(arr, cnt, target)
+            : algo::SimdFindInt32_SSE2(arr, cnt, target);
         if (idx >= 0) return idx;
     }
     return 0;

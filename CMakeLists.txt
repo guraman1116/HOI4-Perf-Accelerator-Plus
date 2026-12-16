@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 project(HOI4PerfAccelerator LANGUAGES C CXX)
+enable_language(ASM_MASM)
 
 # Enforce static CRT (/MT) across every target and third-party subproject
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
@@ -47,6 +48,59 @@ add_subdirectory("${ENGINE_CORE_DIR}"    "${CMAKE_BINARY_DIR}/engine_core")
 add_subdirectory("${CLAUSEWITZ_KIT_DIR}" "${CMAKE_BINARY_DIR}/clausewitz_kit")
 
 # ==============================================================================
+# Zstandard Static Library (Phase 3b transparent MP payload compression)
+# Built directly from lib/{common,compress,decompress}/*.c to stay 100% /MT,
+# baseline x64 (0 aligned-SIMD issues), and CMake 4.x + MSVC ASM-free.
+# ==============================================================================
+file(GLOB ZSTD_COMMON_SRCS     "${THIRD_PARTY_DIR}/zstd/lib/common/*.c")
+file(GLOB ZSTD_COMPRESS_SRCS   "${THIRD_PARTY_DIR}/zstd/lib/compress/*.c")
+file(GLOB ZSTD_DECOMPRESS_SRCS "${THIRD_PARTY_DIR}/zstd/lib/decompress/*.c")
+add_library(libzstd_static STATIC
+    ${ZSTD_COMMON_SRCS}
+    ${ZSTD_COMPRESS_SRCS}
+    ${ZSTD_DECOMPRESS_SRCS}
+)
+target_include_directories(libzstd_static PUBLIC
+    "${THIRD_PARTY_DIR}/zstd/lib"
+    "${THIRD_PARTY_DIR}/zstd/lib/common"
+)
+target_compile_definitions(libzstd_static PRIVATE
+    ZSTD_DISABLE_ASM=1
+    ZSTD_MULTITHREAD=1
+    ZSTD_LEGACY_SUPPORT=0
+    XXH_NAMESPACE=ZSTD_
+)
+target_compile_options(libzstd_static PRIVATE
+    /nologo /O2 /W0 /utf-8 /fp:precise
+)
+
+# ==============================================================================
+# Managed Proxy Loader -> src/build/version.dll
+# ==============================================================================
+add_library(version SHARED
+    src/proxy/version_proxy.cpp
+    "${ENGINE_CORE_DIR}/src/loader/version_thunks.asm"
+    "${ENGINE_CORE_DIR}/src/loader/version_proxy.def"
+)
+target_compile_features(version PRIVATE cxx_std_20)
+target_compile_options(version PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/nologo /O2 /W4 /wd4324 /utf-8 /EHsc /fp:precise>
+)
+target_compile_definitions(version PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:ENG_PROXY_TARGET_EXE=L"hoi4.exe">
+    $<$<COMPILE_LANGUAGE:CXX>:ENG_PROXY_PLUGIN_SUBDIR=L"plugins">
+)
+target_include_directories(version PRIVATE
+    "${ENGINE_CORE_DIR}/src/loader"
+    "${CMAKE_SOURCE_DIR}/src/games/hoi4"
+)
+target_link_options(version PRIVATE /NOIMPLIB /NOEXP)
+set_target_properties(version PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    OUTPUT_NAME "version"
+)
+
+# ==============================================================================
 # HOI4 Thin Game Plugin -> src/build/hoi4_perf_accel.dll
 # ==============================================================================
 add_library(hoi4_perf_accel SHARED
@@ -57,6 +111,9 @@ add_library(hoi4_perf_accel SHARED
     src/games/hoi4/hoi4_mp_accel.cpp
     src/games/hoi4/hoi4_threadpool.cpp
     src/games/hoi4/hoi4_frame_gov.cpp
+    src/games/hoi4/hoi4_telemetry.cpp
+    src/games/hoi4/hoi4_avx2_dispatch.cpp
+    src/games/hoi4/hoi4_avx2_kernels.cpp
     src/games/hoi4/hoi4_sim_accel.cpp
     src/games/hoi4/hoi4_supply_pwch.cpp
     src/games/hoi4/hoi4_kswi_jit.cpp
@@ -70,16 +127,21 @@ add_library(hoi4_perf_accel SHARED
 )
 target_include_directories(hoi4_perf_accel PRIVATE
     "${CMAKE_SOURCE_DIR}/src/games/hoi4"
+    "${THIRD_PARTY_DIR}/zstd/lib"
 )
 target_link_libraries(hoi4_perf_accel PRIVATE
     perf_baseline_opts
     clausewitz_kit algo_core engine_core sig_engine
-    mimalloc_static zlibstatic libdeflate_static
+    mimalloc_static zlibstatic libdeflate_static libzstd_static
     advapi32 psapi user32
 )
 target_link_options(hoi4_perf_accel PRIVATE /NOIMPLIB /NOEXP)
 set_target_properties(hoi4_perf_accel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+)
+
+set_source_files_properties(src/games/hoi4/hoi4_avx2_kernels.cpp PROPERTIES
+    COMPILE_OPTIONS "/arch:AVX2"
 )
 
 # ==============================================================================
@@ -92,6 +154,10 @@ add_executable(test_hoi4_offline
     src/games/hoi4/hoi4_save_accel.cpp
     src/games/hoi4/hoi4_mp_accel.cpp
     src/games/hoi4/hoi4_threadpool.cpp
+    src/games/hoi4/hoi4_frame_gov.cpp
+    src/games/hoi4/hoi4_telemetry.cpp
+    src/games/hoi4/hoi4_avx2_dispatch.cpp
+    src/games/hoi4/hoi4_avx2_kernels.cpp
     src/games/hoi4/hoi4_sim_accel.cpp
     src/games/hoi4/hoi4_supply_pwch.cpp
     src/games/hoi4/hoi4_kswi_jit.cpp
@@ -104,11 +170,12 @@ add_executable(test_hoi4_offline
 )
 target_include_directories(test_hoi4_offline PRIVATE
     "${CMAKE_SOURCE_DIR}/src/games/hoi4"
+    "${THIRD_PARTY_DIR}/zstd/lib"
 )
 target_link_libraries(test_hoi4_offline PRIVATE
     perf_baseline_opts
     clausewitz_kit algo_core engine_core sig_engine
-    mimalloc_static zlibstatic libdeflate_static
+    mimalloc_static zlibstatic libdeflate_static libzstd_static
     advapi32 psapi user32
 )
 set_target_properties(test_hoi4_offline PROPERTIES

@@ -1,12 +1,15 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "hoi4_version.h"
+#include "hoi4_launch_config.h"
 #include "hoi4_sigs.h"
 #include "hoi4_startup.h"
 #include "hoi4_save_accel.h"
 #include "hoi4_mp_accel.h"
 #include "hoi4_threadpool.h"
 #include "hoi4_frame_gov.h"
+#include "hoi4_telemetry.h"
+#include "hoi4_avx2_kernels.h"
 #include "hoi4_sim_accel.h"
 #include "hoi4_collapse_accel.h"
 #include "hoi4_kswi_jit.h"
@@ -21,12 +24,14 @@
 #include "zlib_ng_bridge.h"
 #include "jit_x64.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
 
 bool g_initialized = false;
 char g_dll_dir[MAX_PATH]{};
+char g_log_dir[hoi4_launch::LaunchConfig::kPathCap]{};
 char g_pe_summary[256]{};
 uint32_t g_log_ch = eng::log::kInvalidChannel;
 ckit::vfs::PhysfsVfsCache* g_startup_vfs_cache = nullptr;
@@ -59,6 +64,81 @@ void GetDllDirectoryW(HMODULE hMod, wchar_t* out, size_t out_sz) {
     wcsncpy_s(out, out_sz, path, _TRUNCATE);
 }
 
+bool WideToAnsi(const wchar_t* src, char* dst, size_t dst_cap) noexcept {
+    if (!dst || dst_cap == 0) return false;
+    dst[0] = '\0';
+    if (!src || !src[0]) return false;
+    const int n = WideCharToMultiByte(CP_ACP, 0, src, -1, dst, static_cast<int>(dst_cap), nullptr, nullptr);
+    return (n > 0 && dst[0] != '\0');
+}
+
+bool IsExistingFileW(const wchar_t* path) noexcept {
+    if (!path || !path[0]) return false;
+    const DWORD attrs = GetFileAttributesW(path);
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u);
+}
+
+bool EnsureDirectoryRecursiveW(const wchar_t* raw_dir) noexcept {
+    if (!raw_dir || !raw_dir[0]) return false;
+
+    wchar_t path[hoi4_launch::LaunchConfig::kPathCap]{};
+    size_t len = 0;
+    while (raw_dir[len] != L'\0' && len + 1 < hoi4_launch::LaunchConfig::kPathCap) {
+        path[len] = (raw_dir[len] == L'/') ? L'\\' : raw_dir[len];
+        ++len;
+    }
+    path[len] = L'\0';
+
+    while (len > 1 && path[len - 1] == L'\\') {
+        if (len == 3 && path[1] == L':') break; // Keep drive root "C:\"
+        path[--len] = L'\0';
+    }
+    if (len == 0) return false;
+
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+    }
+
+    size_t idx = 0;
+    if (len >= 2 && path[0] == L'\\' && path[1] == L'\\') {
+        // UNC path: skip \\server\share\ prefix
+        int slashes = 0;
+        for (idx = 2; idx < len; ++idx) {
+            if (path[idx] == L'\\' && ++slashes == 2) {
+                ++idx;
+                break;
+            }
+        }
+    } else if (len >= 3 && path[1] == L':' && path[2] == L'\\') {
+        idx = 3;
+    }
+
+    for (; idx < len; ++idx) {
+        if (path[idx] == L'\\') {
+            path[idx] = L'\0';
+            CreateDirectoryW(path, nullptr);
+            path[idx] = L'\\';
+        }
+    }
+    CreateDirectoryW(path, nullptr);
+
+    attrs = GetFileAttributesW(path);
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u);
+}
+
+void NormalizeDirTrailingSlashA(char* dir, size_t cap) noexcept {
+    if (!dir || cap == 0 || !dir[0]) return;
+    size_t len = std::strlen(dir);
+    for (size_t i = 0; i < len; ++i) {
+        if (dir[i] == '/') dir[i] = '\\';
+    }
+    if (dir[len - 1] != '\\' && len + 1 < cap) {
+        dir[len] = '\\';
+        dir[len + 1] = '\0';
+    }
+}
+
 void LogLine(const char* msg) {
     if (g_log_ch != eng::log::kInvalidChannel) {
         eng::log::AppendLine(g_log_ch, msg);
@@ -73,16 +153,34 @@ bool ReadIniBoolCompat(const char* sec, const char* new_key, const char* old_key
     return (v_old != kMissing) ? (v_old != 0u) : def;
 }
 
+double ReadIniDouble(const char* sec, const char* key, double def, const char* ini) {
+    char buf[64]{};
+    const DWORD n = GetPrivateProfileStringA(sec, key, "", buf, static_cast<DWORD>(sizeof(buf)), ini);
+    if (n == 0u || buf[0] == '\0') return def;
+    char* end = nullptr;
+    const double val = std::strtod(buf, &end);
+    return (end && end != buf) ? val : def;
+}
+
 void InitPlugin(HMODULE hMod) {
     if (g_initialized) return;
-    g_initialized = true;
 
     GetDllDirectory(hMod, g_dll_dir, sizeof(g_dll_dir));
     wchar_t wdir[MAX_PATH]{};
     GetDllDirectoryW(hMod, wdir, MAX_PATH);
 
-    char ini[MAX_PATH]{};
-    _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%shoi4_perf_accel.ini", g_dll_dir);
+    hoi4_launch::LaunchConfig launch_cfg{};
+    hoi4_launch::ResolveLaunchConfig(wdir, launch_cfg);
+    if (launch_cfg.is_clean) {
+        // Double-guard: clean mode must emit zero logs and install zero hooks.
+        return;
+    }
+
+    char ini[hoi4_launch::LaunchConfig::kPathCap]{};
+    if (!IsExistingFileW(launch_cfg.config_path) ||
+        !WideToAnsi(launch_cfg.config_path, ini, sizeof(ini))) {
+        _snprintf_s(ini, sizeof(ini), _TRUNCATE, "%shoi4_perf_accel.ini", g_dll_dir);
+    }
 
     if (!GetPrivateProfileIntA("general", "enabled", 1, ini)) {
         return;
@@ -100,21 +198,39 @@ void InitPlugin(HMODULE hMod) {
         return;
     }
 
+    g_initialized = true;
+
+    strncpy_s(g_log_dir, sizeof(g_log_dir), g_dll_dir, _TRUNCATE);
+    if (launch_cfg.log_dir[0] != L'\0' && EnsureDirectoryRecursiveW(launch_cfg.log_dir)) {
+        char custom_log_dir[sizeof(g_log_dir)]{};
+        if (WideToAnsi(launch_cfg.log_dir, custom_log_dir, sizeof(custom_log_dir))) {
+            NormalizeDirTrailingSlashA(custom_log_dir, sizeof(custom_log_dir));
+            strncpy_s(g_log_dir, sizeof(g_log_dir), custom_log_dir, _TRUNCATE);
+        }
+    }
+
     eng::log::InitAsyncLogger();
-    char log_path[MAX_PATH]{};
-    _snprintf_s(log_path, sizeof(log_path), _TRUNCATE, "%shoi4_perf_accel.log", g_dll_dir);
+    char log_path[sizeof(g_log_dir) + 64]{};
+    _snprintf_s(log_path, sizeof(log_path), _TRUNCATE, "%shoi4_perf_accel.log", g_log_dir);
     DeleteFileA(log_path);
     g_log_ch = eng::log::RegisterChannel(log_path);
 
     eng::os::InitOsTune();
+    const bool avx2_active = hoi4_avx2::InitAvx2Dispatch();
     auto pe_id = eng::compat::InitCompatShield(hoi4_base, reinterpret_cast<uintptr_t>(hMod), "hoi4_perf_accel.dll");
     _snprintf_s(g_pe_summary, sizeof(g_pe_summary), _TRUNCATE,
                 "hoi4.exe(img=0x%X, ts=0x%08X)", pe_id.size_of_image, pe_id.timestamp);
 
-    char msg[512];
+    char profile_a[hoi4_launch::LaunchConfig::kProfileCap]{};
+    if (!WideToAnsi(launch_cfg.profile_name, profile_a, sizeof(profile_a))) {
+        strncpy_s(profile_a, sizeof(profile_a), "default", _TRUNCATE);
+    }
+
+    char msg[1024];
     _snprintf_s(msg, sizeof(msg), _TRUNCATE,
-                "[INIT] %s v%s | %s | %s",
+                "[INIT] %s v%s | profile=%s | avx2=%d | ini=%s | %s | %s",
                 HOI4_PERF_PRODUCT_NAME, HOI4_PERF_VERSION_STR,
+                profile_a, avx2_active ? 1 : 0, ini,
                 g_pe_summary, eng::os::GetTopologyInfo().summary);
     LogLine(msg);
 
@@ -241,14 +357,26 @@ void InitPlugin(HMODULE hMod) {
     save_cfg.is_mp_active_fn  = &hoi4_frame::IsMpTransferRecentlyActive;
     const bool save_ok = hoi4_save::InitSaveAccel(hoi4_base, save_cfg);
 
-    // Multiplayer save-transfer adaptive sliding window + immediate ACK refill + stall retransmit (100% vanilla-peer safe)
+    // Multiplayer save-transfer v2 (low-burst init, RFC6298 RTT backoff, per-chunk early RTO, optional HPAZ Zstd)
     hoi4_mp::MpAccelConfig mp_cfg{};
     mp_cfg.enabled                = GetPrivateProfileIntA("mp_transfer", "mp_transfer_accel", 1, ini) != 0;
-    mp_cfg.max_in_flight_chunks   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_max_in_flight_chunks", 48, ini));
-    mp_cfg.init_in_flight_chunks  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_init_in_flight_chunks", 32, ini));
+    mp_cfg.congestion_profile     = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_congestion_profile", 0, ini));
+    const bool congested_def      = (mp_cfg.congestion_profile != 0u);
+    mp_cfg.max_in_flight_chunks   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_max_in_flight_chunks", congested_def ? 24 : 48, ini));
+    mp_cfg.init_in_flight_chunks  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_init_in_flight_chunks", congested_def ? 8 : 32, ini));
+    mp_cfg.init_burst_chunks      = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_init_burst_chunks", congested_def ? 4 : 8, ini));
+    mp_cfg.min_in_flight_chunks   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_min_in_flight_chunks", congested_def ? 4 : 8, ini));
     mp_cfg.immediate_ack_refill   = GetPrivateProfileIntA("mp_transfer", "mp_immediate_ack_refill", 1, ini) != 0;
     mp_cfg.bbr_pacing             = GetPrivateProfileIntA("mp_transfer", "mp_bbr_pacing", 1, ini) != 0;
-    mp_cfg.retransmit_timeout_sec = static_cast<double>(GetPrivateProfileIntA("mp_transfer", "mp_retransmit_timeout_sec", 10, ini));
+    mp_cfg.rtt_backoff_enable     = GetPrivateProfileIntA("mp_transfer", "mp_rtt_backoff_enable", 1, ini) != 0;
+    mp_cfg.rtt_inflate_ratio_pct  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_rtt_inflate_ratio_pct", 150, ini));
+    mp_cfg.rtt_inflate_margin_ms  = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_rtt_inflate_margin_ms", 30, ini));
+    mp_cfg.per_chunk_rto_enable   = GetPrivateProfileIntA("mp_transfer", "mp_per_chunk_rto_enable", 1, ini) != 0;
+    mp_cfg.per_chunk_rto_min_sec  = ReadIniDouble("mp_transfer", "mp_per_chunk_rto_min_sec", 2.5, ini);
+    mp_cfg.per_chunk_rto_max_sec  = ReadIniDouble("mp_transfer", "mp_per_chunk_rto_max_sec", 8.0, ini);
+    mp_cfg.retransmit_timeout_sec = ReadIniDouble("mp_transfer", "mp_retransmit_timeout_sec", 10.0, ini);
+    mp_cfg.zstd_payload           = GetPrivateProfileIntA("mp_transfer", "mp_zstd_payload", 0, ini) != 0;
+    mp_cfg.zstd_level             = static_cast<int32_t>(GetPrivateProfileIntA("mp_transfer", "mp_zstd_level", 3, ini));
     mp_cfg.mp_activity_cb         = &hoi4_frame::NotifyMpTransferActive;
     const bool mp_ok = hoi4_mp::InitMpAccel(hoi4_base, mp_cfg);
 
@@ -265,14 +393,24 @@ void InitPlugin(HMODULE hMod) {
     tp_cfg.worker_wake_cascade   = GetPrivateProfileIntA("threadpool", "worker_wake_cascade", 1, ini) != 0;
     const bool tp_ok = hoi4_tp::InitThreadPoolAccel(hoi4_base, tp_cfg, g_log_ch);
 
-    // FrameGovernor (Steady 60 FPS foreground Speed-5 cap + background 3 FPS + VSync unthrottle)
+    // FrameGovernor v2 (MP-Aware Speed 1..5 cap + Lag-Behind Rescue + EntityAnim throttle + VSync unthrottle)
     hoi4_frame::FrameGovConfig fg_cfg{};
-    fg_cfg.fg_speed5_decouple    = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
-    fg_cfg.fg_speed5_render_ms   = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
-    fg_cfg.fg_idle_grace_ms      = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "fg_idle_grace_ms", 200, ini));
-    fg_cfg.bg_render_interval_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
-    fg_cfg.startup_skip_vsync    = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;
+    fg_cfg.fg_speed5_decouple          = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
+    fg_cfg.fg_speed5_render_ms         = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
+    fg_cfg.fg_idle_grace_ms            = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "fg_idle_grace_ms", 0, ini));
+    fg_cfg.bg_render_interval_ms       = static_cast<double>(GetPrivateProfileIntA("frame_governor", "bg_render_interval_ms", 350, ini));
+    fg_cfg.startup_skip_vsync          = GetPrivateProfileIntA("frame_governor", "startup_skip_vsync", 1, ini) != 0;
+    fg_cfg.mp_all_speed_governor       = GetPrivateProfileIntA("frame_governor", "mp_all_speed_governor", 0, ini) != 0;
+    fg_cfg.mp_target_render_ms         = static_cast<double>(GetPrivateProfileIntA("frame_governor", "mp_target_render_ms", 22, ini));
+    fg_cfg.mp_interactive_render_ms    = static_cast<double>(GetPrivateProfileIntA("frame_governor", "mp_interactive_render_ms", 16, ini));
+    fg_cfg.mp_input_hold_ms            = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "mp_input_hold_ms", 250, ini));
+    fg_cfg.mp_lag_rescue_enable        = GetPrivateProfileIntA("frame_governor", "mp_lag_rescue_enable", 1, ini) != 0;
+    fg_cfg.mp_lag_rescue_duty_pct      = static_cast<uint32_t>(GetPrivateProfileIntA("frame_governor", "mp_lag_rescue_duty_pct", 55, ini));
+    fg_cfg.mp_lag_rescue_max_render_ms = static_cast<double>(GetPrivateProfileIntA("frame_governor", "mp_lag_rescue_max_render_ms", 66, ini));
+    fg_cfg.entity_anim_interval_ms     = static_cast<double>(GetPrivateProfileIntA("frame_governor", "entity_anim_interval_ms", 0, ini));
+    fg_cfg.mp_govern_when_paused       = GetPrivateProfileIntA("frame_governor", "mp_govern_when_paused", 0, ini) != 0;
     const bool fg_ok = hoi4_frame::InitFrameGovernor(hoi4_base, fg_cfg);
+    hoi4_telemetry::InitTelemetry(g_log_dir, profile_a, avx2_active, hoi4_frame::NowMs());
 
     // Simulation & Render-Cull Hotspots (39 total hooks, 100% 0-RVA, 0-atomic hot paths)
     hoi4_sim::SimAccelConfig sim_cfg{};
@@ -366,7 +504,7 @@ void InitPlugin(HMODULE hMod) {
     hoi4_bench::BenchConfig b_cfg{};
     b_cfg.log_bench       = GetPrivateProfileIntA("general", "log_bench", 1, ini) != 0;
     b_cfg.auto_exit_hours = static_cast<uint32_t>(GetPrivateProfileIntA("general", "auto_exit_hours", 0, ini));
-    b_cfg.dll_dir         = g_dll_dir;
+    b_cfg.dll_dir         = g_log_dir;
     b_cfg.on_first_tick   = &ReclaimStartupVfsOnFirstTick;
     const bool bench_ok = hoi4_bench::InitHourlyBench(hoi4_base, b_cfg, hoi4_frame::NowMs());
 
@@ -400,7 +538,8 @@ void ShutdownPlugin(bool process_terminating) {
     }
     hoi4_save::ShutdownSaveAccel(process_terminating);
     hoi4_mp::ShutdownMpAccel();
-    hoi4_bench::WriteSummaryReport(g_dll_dir, g_pe_summary);
+    hoi4_telemetry::FlushPendingWindow(hoi4_frame::NowMs());
+    hoi4_bench::WriteSummaryReport(g_log_dir, g_pe_summary);
     eng::log::FlushAll();
     hoi4_startup::ShutdownStartupAccel(process_terminating);
     if (!process_terminating) {

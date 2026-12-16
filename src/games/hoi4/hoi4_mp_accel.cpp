@@ -2,27 +2,87 @@
 #define NOMINMAX
 #include <windows.h>
 #include "hoi4_mp_accel.h"
+#include "hoi4_telemetry.h"
+#include "hoi4_frame_gov.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
+#include "zlib_ng_bridge.h"
+#include <zstd.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 
 namespace hoi4_mp {
 
-// Pure Adaptive Window Controller (AIMD + Backpressure + Stall Retransmit)
+namespace {
+constexpr int32_t kMaxTrackedChunks = 65536; // Up to 1 GB transfer (65536 * 16 KB)
+} // namespace
+
+// ============================================================================
+// Pure Adaptive Window Controller v2
+// (Low-Burst Init + RFC 6298 SRTT/RTTVAR + Delay-Based Backoff +
+//  Per-Chunk Selective Early RTO + BBR Pacing + Whole-Transfer Stall Fallback)
+// ============================================================================
 
 void TransferWindowController::Configure(const MpAccelConfig& cfg) noexcept {
-    max_window_      = std::clamp(cfg.max_in_flight_chunks, kVanillaMinWindow, kHardMaxWindow);
-    init_window_     = std::clamp(cfg.init_in_flight_chunks, kVanillaMinWindow, max_window_);
-    bbr_pacing_      = cfg.bbr_pacing;
-    retransmit_sec_  = (cfg.retransmit_timeout_sec >= 2.0) ? cfg.retransmit_timeout_sec : 2.0;
-    max_retransmits_ = cfg.max_retransmit_rounds;
+    max_window_            = std::clamp(cfg.max_in_flight_chunks, kHardMinWindow, kHardMaxWindow);
+    min_window_            = std::clamp(cfg.min_in_flight_chunks, kHardMinWindow, max_window_);
+    init_window_           = std::clamp(cfg.init_in_flight_chunks, min_window_, max_window_);
+    init_burst_            = std::clamp(cfg.init_burst_chunks, 1u, init_window_);
+    bbr_pacing_            = cfg.bbr_pacing;
+    rtt_backoff_enable_    = cfg.rtt_backoff_enable;
+    rtt_inflate_ratio_pct_ = std::clamp(cfg.rtt_inflate_ratio_pct, 110u, 500u);
+    rtt_inflate_margin_ms_ = std::clamp(cfg.rtt_inflate_margin_ms, 5u, 500u);
+    per_chunk_rto_enable_  = cfg.per_chunk_rto_enable;
+    per_chunk_rto_min_sec_ = std::clamp(cfg.per_chunk_rto_min_sec, 0.5, 10.0);
+    per_chunk_rto_max_sec_ = std::clamp(cfg.per_chunk_rto_max_sec, per_chunk_rto_min_sec_, 30.0);
+    retransmit_sec_        = (cfg.retransmit_timeout_sec >= 2.0) ? cfg.retransmit_timeout_sec : 2.0;
+    max_retransmits_       = cfg.max_retransmit_rounds;
 }
 
 void TransferWindowController::Reset() noexcept {
-    for (auto& s : slots_) s = Slot{};
+    for (auto& s : slots_) {
+        s.ReleaseDynamic();
+        s = Slot{};
+    }
+}
+
+void TransferWindowController::EnsureChunkTracking(Slot& s, int32_t total_chunks) noexcept {
+    if (!per_chunk_rto_enable_ || total_chunks <= 0) return;
+    const size_t want = static_cast<size_t>((std::min)(total_chunks, kMaxTrackedChunks));
+    if (s.chunk_sent_ts.size() >= want) return;
+    try {
+        s.chunk_sent_ts.resize(want, 0.0);
+        s.chunk_retransmit_cnt.resize(want, 0u);
+    } catch (...) {
+        s.ReleaseDynamic();
+    }
+}
+
+double TransferWindowController::ComputeSlotRto(const Slot& s) const noexcept {
+    if (!s.has_rtt_sample) {
+        return std::clamp(3.5, per_chunk_rto_min_sec_, per_chunk_rto_max_sec_);
+    }
+    const double var_term = (std::max)(4.0 * s.rttvar_sec, 0.5);
+    return std::clamp(s.srtt_sec + var_term, per_chunk_rto_min_sec_, per_chunk_rto_max_sec_);
+}
+
+TransferTelemetrySnapshot TransferWindowController::MakeSnapshot(const Slot& s, double now_sec) const noexcept {
+    TransferTelemetrySnapshot snap{};
+    snap.orig_bytes          = s.orig_bytes ? s.orig_bytes : (static_cast<uint64_t>((std::max)(s.total_chunks, 0)) * 16384ULL);
+    snap.wire_bytes          = s.wire_bytes ? s.wire_bytes : snap.orig_bytes;
+    snap.zstd_used           = s.zstd_used;
+    snap.duration_sec        = (now_sec > s.start_sec) ? (now_sec - s.start_sec) : 0.0;
+    snap.min_rtt_ms          = s.has_rtt_sample ? (s.min_rtt_sec * 1000.0) : 0.0;
+    snap.srtt_ms             = s.has_rtt_sample ? (s.srtt_sec * 1000.0) : 0.0;
+    snap.max_window          = s.peak_window;
+    snap.rtt_backoffs        = s.rtt_backoff_count;
+    snap.early_retransmits   = s.early_retransmit_cnt;
+    snap.backpressure_pauses = s.backpressure_cnt;
+    snap.valid               = true;
+    return snap;
 }
 
 int TransferWindowController::FindSlot(uintptr_t key) const noexcept {
@@ -36,7 +96,10 @@ int TransferWindowController::FindSlot(uintptr_t key) const noexcept {
 int TransferWindowController::AcquireSlot(uintptr_t key, int32_t total_chunks, double now_sec) noexcept {
     int idx = FindSlot(key);
     if (idx >= 0) {
-        if (total_chunks > 0) slots_[idx].total_chunks = total_chunks;
+        if (total_chunks > 0) {
+            slots_[idx].total_chunks = total_chunks;
+            EnsureChunkTracking(slots_[idx], total_chunks);
+        }
         return idx;
     }
     for (size_t i = 0; i < kMaxSlots; ++i) {
@@ -54,43 +117,71 @@ int TransferWindowController::AcquireSlot(uintptr_t key, int32_t total_chunks, d
         }
     }
     Slot& s = slots_[idx];
+    s.ReleaseDynamic();
     s = Slot{};
-    s.key                 = key;
-    s.total_chunks        = total_chunks;
-    s.target_window       = init_window_;
-    s.last_progress_sec   = now_sec;
-    s.last_ack_sec        = now_sec;
-    s.last_refill_sec     = now_sec;
+    s.key                  = key;
+    s.total_chunks         = total_chunks;
+    s.target_window        = init_window_;
+    s.peak_window          = init_window_;
+    s.start_sec            = now_sec;
+    s.last_progress_sec    = now_sec;
+    s.last_ack_sec         = now_sec;
+    s.last_refill_sec      = now_sec;
     s.min_rtt_sec          = 0.05;
     s.min_rtt_stamp_sec    = now_sec;
+    s.srtt_sec             = 0.05;
+    s.rttvar_sec           = 0.025;
+    s.last_rtt_backoff_sec = now_sec - 10.0;
+    s.last_rto_scan_sec    = now_sec - 1.0;
     s.gain_cycle_stamp_sec = now_sec;
     s.gain_cycle_idx       = 0u;
     for (size_t i = 0; i < kRttRingSize; ++i) {
         s.send_ts[i]       = 0.0;
         s.send_chunk_id[i] = -1;
     }
-    s.token_bucket         = static_cast<double>(std::clamp(init_window_ / 2u, kVanillaMinWindow, 12u));
-    s.active               = true;
+    // Low-burst initialization: never exceed min(init_burst_, init_window_)
+    s.token_bucket = static_cast<double>((std::min)(init_burst_, init_window_));
+    s.active       = true;
+    EnsureChunkTracking(s, total_chunks);
     return idx;
 }
 
-uint32_t TransferWindowController::OnStart(uintptr_t key, int32_t total_chunks, double now_sec) noexcept {
+uint32_t TransferWindowController::OnStart(uintptr_t key,
+                                           int32_t   total_chunks,
+                                           double    now_sec,
+                                           uint64_t  orig_bytes,
+                                           uint64_t  wire_bytes,
+                                           bool      zstd_used) noexcept {
     if (key == 0u) return init_window_;
     int idx = FindSlot(key);
     if (idx >= 0) {
+        slots_[idx].ReleaseDynamic();
         slots_[idx].active = false;
         slots_[idx].key    = 0u;
     }
     idx = AcquireSlot(key, total_chunks, now_sec);
-    return slots_[idx].target_window;
+    Slot& s      = slots_[idx];
+    s.orig_bytes = orig_bytes;
+    s.wire_bytes = wire_bytes;
+    s.zstd_used  = zstd_used;
+    return s.target_window;
 }
 
-void TransferWindowController::OnDestroyed(uintptr_t key) noexcept {
+bool TransferWindowController::OnDestroyed(uintptr_t key,
+                                           double    now_sec,
+                                           TransferTelemetrySnapshot* out_snap) noexcept {
+    if (out_snap) *out_snap = TransferTelemetrySnapshot{};
     const int idx = FindSlot(key);
     if (idx >= 0) {
+        if (out_snap) {
+            *out_snap = MakeSnapshot(slots_[idx], now_sec);
+        }
+        slots_[idx].ReleaseDynamic();
         slots_[idx].active = false;
         slots_[idx].key    = 0u;
+        return true;
     }
+    return false;
 }
 
 uint32_t TransferWindowController::GetTargetWindow(uintptr_t key, int32_t total_chunks, double now_sec) noexcept {
@@ -104,22 +195,32 @@ void TransferWindowController::OnChunkDispatched(uintptr_t key, int32_t chunk_id
     const int idx = FindSlot(key);
     if (idx < 0) return;
     Slot& s = slots_[idx];
-    const size_t ring_pos = static_cast<size_t>(chunk_idx) & kRttRingMask;
+    const size_t ring_pos     = static_cast<size_t>(chunk_idx) & kRttRingMask;
     s.send_ts[ring_pos]       = now_sec;
     s.send_chunk_id[ring_pos] = chunk_idx;
     s.last_dispatch_sec       = now_sec;
+
+    const size_t ci = static_cast<size_t>(chunk_idx);
+    if (ci < s.chunk_sent_ts.size()) {
+        s.chunk_sent_ts[ci] = now_sec;
+    }
 }
 
 uint32_t TransferWindowController::OnAckProgress(uintptr_t key,
-                                                 int32_t acked_total,
-                                                 int32_t total_chunks,
-                                                 double now_sec,
-                                                 bool& out_completed,
-                                                 int32_t acked_chunk_idx) noexcept {
+                                                 int32_t   acked_total,
+                                                 int32_t   total_chunks,
+                                                 double    now_sec,
+                                                 bool&     out_completed,
+                                                 int32_t   acked_chunk_idx,
+                                                 bool*     out_rtt_backoff,
+                                                 TransferTelemetrySnapshot* out_snap) noexcept {
     out_completed = false;
+    if (out_rtt_backoff) *out_rtt_backoff = false;
+    if (out_snap) *out_snap = TransferTelemetrySnapshot{};
     if (key == 0u) return init_window_;
     const int idx = AcquireSlot(key, total_chunks, now_sec);
     Slot& s = slots_[idx];
+
     const int32_t delta_acked = acked_total - s.last_acked_total;
     if (delta_acked > 0) {
         const double ack_dt = now_sec - s.last_ack_sec;
@@ -132,49 +233,110 @@ uint32_t TransferWindowController::OnAckProgress(uintptr_t key,
         }
         s.last_acked_total = acked_total;
     }
-    // Pipelined per-chunk RTT measurement via 64-slot ring avoids false min_rtt aliasing.
+
+    // Per-chunk RTT measurement (Karn's algorithm: ignore retransmitted chunks for RTT estimation)
     double rtt = 0.0;
+    bool   allow_rtt = true;
     if (acked_chunk_idx >= 0) {
+        const size_t ci = static_cast<size_t>(acked_chunk_idx);
+        if (ci < s.chunk_sent_ts.size()) {
+            if (s.chunk_retransmit_cnt[ci] > 0u) {
+                allow_rtt = false;
+            } else if (s.chunk_sent_ts[ci] > 0.0 && now_sec > s.chunk_sent_ts[ci]) {
+                rtt = now_sec - s.chunk_sent_ts[ci];
+            }
+            s.chunk_sent_ts[ci] = 0.0;
+        }
         const size_t ring_pos = static_cast<size_t>(acked_chunk_idx) & kRttRingMask;
-        if (s.send_chunk_id[ring_pos] == acked_chunk_idx &&
-            s.send_ts[ring_pos] > 0.0 && now_sec > s.send_ts[ring_pos]) {
-            rtt = now_sec - s.send_ts[ring_pos];
+        if (s.send_chunk_id[ring_pos] == acked_chunk_idx) {
+            if (allow_rtt && rtt <= 0.0 && s.send_ts[ring_pos] > 0.0 && now_sec > s.send_ts[ring_pos]) {
+                rtt = now_sec - s.send_ts[ring_pos];
+            }
             s.send_chunk_id[ring_pos] = -1;
         }
     } else if (s.last_dispatch_sec > 0.0 && now_sec > s.last_dispatch_sec) {
         rtt = now_sec - s.last_dispatch_sec;
     }
-    if (rtt >= 0.005 && rtt <= 2.0) {
-        if (!s.has_rtt_sample || rtt < s.min_rtt_sec || (now_sec - s.min_rtt_stamp_sec) > 10.0) {
+
+    bool backed_off = false;
+    if (allow_rtt && rtt >= 0.005 && rtt <= 5.0) {
+        if (!s.has_rtt_sample) {
             s.min_rtt_sec       = rtt;
             s.min_rtt_stamp_sec = now_sec;
+            s.srtt_sec          = rtt;
+            s.rttvar_sec        = rtt * 0.5;
             s.has_rtt_sample    = true;
+        } else {
+            // RFC 6298 EWMA update: beta=1/4, alpha=1/8
+            const double err = std::fabs(s.srtt_sec - rtt);
+            s.rttvar_sec = 0.75 * s.rttvar_sec + 0.25 * err;
+            s.srtt_sec   = 0.875 * s.srtt_sec + 0.125 * rtt;
+            if (rtt < s.min_rtt_sec || (now_sec - s.min_rtt_stamp_sec) > 10.0) {
+                s.min_rtt_sec       = rtt;
+                s.min_rtt_stamp_sec = now_sec;
+            }
+        }
+
+        // Delay-Based Backoff: detect standing queue / RTT inflation before packet loss occurs
+        if (rtt_backoff_enable_ && s.has_rtt_sample) {
+            const double inflate_thresh =
+                s.min_rtt_sec * (static_cast<double>(rtt_inflate_ratio_pct_) / 100.0) +
+                static_cast<double>(rtt_inflate_margin_ms_) * 0.001;
+            if (s.srtt_sec > inflate_thresh) {
+                ++s.rtt_inflate_streak;
+                const double cooldown = (std::max)(s.srtt_sec, 0.05);
+                if (s.rtt_inflate_streak >= 2u && (now_sec - s.last_rtt_backoff_sec) >= cooldown) {
+                    const uint32_t reduced = (s.target_window * 3u) / 4u;
+                    s.target_window        = (std::max)(min_window_, reduced);
+                    s.token_bucket        *= 0.5;
+                    s.gain_cycle_idx       = 1u; // ProbeBW Drain phase (0.75x)
+                    s.gain_cycle_stamp_sec = now_sec;
+                    s.ack_streak           = 0u;
+                    s.rtt_inflate_streak   = 0u;
+                    s.last_rtt_backoff_sec = now_sec;
+                    ++s.rtt_backoff_count;
+                    backed_off = true;
+                    if (out_rtt_backoff) *out_rtt_backoff = true;
+                }
+            } else {
+                s.rtt_inflate_streak = 0u;
+            }
         }
     }
+
     s.last_progress_sec   = now_sec;
     s.backpressure_streak = 0u;
 
     if (total_chunks > 0 && acked_total >= total_chunks) {
-        s.active = false;
-        s.key    = 0u;
+        if (out_snap) {
+            *out_snap = MakeSnapshot(s, now_sec);
+        }
+        s.ReleaseDynamic();
+        s.active      = false;
+        s.key         = 0u;
         out_completed = true;
         return init_window_;
     }
 
-    ++s.ack_streak;
-    if (s.ack_streak >= 4u) {
-        s.ack_streak = 0u;
-        if (s.target_window < max_window_) {
-            ++s.target_window;
+    if (!backed_off) {
+        ++s.ack_streak;
+        if (s.ack_streak >= 4u) {
+            s.ack_streak = 0u;
+            if (s.target_window < max_window_) {
+                ++s.target_window;
+                if (s.target_window > s.peak_window) {
+                    s.peak_window = s.target_window;
+                }
+            }
         }
     }
     return s.target_window;
 }
 
 uint32_t TransferWindowController::OnBackpressure(uintptr_t key, double now_sec) noexcept {
-    if (key == 0u) return kVanillaMinWindow;
+    if (key == 0u) return min_window_;
     const int idx = FindSlot(key);
-    if (idx < 0) return kVanillaMinWindow;
+    if (idx < 0) return min_window_;
     Slot& s = slots_[idx];
     s.ack_streak = 0u;
     s.token_bucket *= 0.5;
@@ -184,18 +346,19 @@ uint32_t TransferWindowController::OnBackpressure(uintptr_t key, double now_sec)
     // Enter BBR ProbeBW Drain phase (0.75x) immediately on backpressure.
     s.gain_cycle_idx       = 1u;
     s.gain_cycle_stamp_sec = now_sec;
+    ++s.backpressure_cnt;
     ++s.backpressure_streak;
-    if (s.backpressure_streak >= 2u && s.target_window > kVanillaMinWindow) {
-        s.target_window = std::max(kVanillaMinWindow, s.target_window / 2u);
+    if (s.backpressure_streak >= 2u && s.target_window > min_window_) {
+        s.target_window       = (std::max)(min_window_, s.target_window / 2u);
         s.backpressure_streak = 0u;
     }
     return s.target_window;
 }
 
 uint32_t TransferWindowController::AcquirePacingBudget(uintptr_t key,
-                                                       int32_t in_flight,
-                                                       uint32_t desired_chunks,
-                                                       double now_sec) noexcept {
+                                                       int32_t   in_flight,
+                                                       uint32_t  desired_chunks,
+                                                       double    now_sec) noexcept {
     if (desired_chunks == 0u) return 0u;
     if (!bbr_pacing_ || key == 0u) return desired_chunks;
     const int idx = FindSlot(key);
@@ -210,33 +373,84 @@ uint32_t TransferWindowController::AcquirePacingBudget(uintptr_t key,
         s.gain_cycle_idx = static_cast<uint8_t>((static_cast<uint64_t>(s.gain_cycle_idx) + steps) & 7ULL);
         s.gain_cycle_stamp_sec = now_sec;
     }
-    const double gain = kProbeBwGains[s.gain_cycle_idx & 7u];
-    const double win_rate = static_cast<double>(s.target_window) / rtt;
+    const double gain            = kProbeBwGains[s.gain_cycle_idx & 7u];
+    const double win_rate        = static_cast<double>(s.target_window) / rtt;
     const double pacing_rate_cps = gain * (std::max)(s.btl_bw_cps, win_rate);
-    const double max_burst = static_cast<double>(std::clamp(s.target_window / 3u, kVanillaMinWindow, 16u));
+    const double max_burst       = static_cast<double>(std::clamp(s.target_window / 3u, min_window_, 16u));
 
     if (now_sec > s.last_refill_sec) {
         s.token_bucket = (std::min)(max_burst, s.token_bucket + (now_sec - s.last_refill_sec) * pacing_rate_cps);
         s.last_refill_sec = now_sec;
     }
 
-    const uint32_t cur_flt = (in_flight > 0) ? static_cast<uint32_t>(in_flight) : 0u;
-    const uint32_t vanilla_floor = (cur_flt < kVanillaMinWindow) ? (kVanillaMinWindow - cur_flt) : 0u;
+    const uint32_t cur_flt       = (in_flight > 0) ? static_cast<uint32_t>(in_flight) : 0u;
+    const uint32_t floor_avail   = (cur_flt < min_window_) ? (min_window_ - cur_flt) : 0u;
     const uint32_t bucket_avail  = (s.token_bucket >= 1.0) ? static_cast<uint32_t>(s.token_bucket) : 0u;
-    const uint32_t grant = (std::min)(desired_chunks, (std::max)(vanilla_floor, bucket_avail));
+    const uint32_t grant         = (std::min)(desired_chunks, (std::max)(floor_avail, bucket_avail));
     if (grant > 0u) {
-        s.token_bucket = (std::max)(0.0, s.token_bucket - static_cast<double>(grant));
+        s.token_bucket      = (std::max)(0.0, s.token_bucket - static_cast<double>(grant));
         s.last_dispatch_sec = now_sec;
     }
     return grant;
 }
 
+uint32_t TransferWindowController::CollectEarlyRetransmits(uintptr_t      key,
+                                                           const uint8_t* acked_flags,
+                                                           int32_t        acked_count,
+                                                           double         now_sec,
+                                                           int32_t*       out_chunks,
+                                                           uint32_t       max_out) noexcept {
+    if (!per_chunk_rto_enable_ || key == 0u || !acked_flags || acked_count <= 0 || !out_chunks || max_out == 0u) {
+        return 0u;
+    }
+    const int idx = FindSlot(key);
+    if (idx < 0) return 0u;
+    Slot& s = slots_[idx];
+    if (s.chunk_sent_ts.empty()) return 0u;
+
+    // 250ms scan cooldown to avoid scanning on every packet pump
+    if ((now_sec - s.last_rto_scan_sec) < kRtoScanCooldownSec) {
+        return 0u;
+    }
+    s.last_rto_scan_sec = now_sec;
+
+    const double   rto   = ComputeSlotRto(s);
+    const uint32_t cap   = (std::min)(max_out, kMaxEarlyRetxPerPump);
+    const size_t   limit = (std::min)({
+        static_cast<size_t>(acked_count),
+        static_cast<size_t>((std::max)(s.total_chunks, 0)),
+        s.chunk_sent_ts.size()
+    });
+
+    uint32_t found = 0u;
+    for (size_t i = 0u; i < limit && found < cap; ++i) {
+        if (acked_flags[i] != 0u) {
+            s.chunk_sent_ts[i] = 0.0;
+            continue;
+        }
+        const double sent_at = s.chunk_sent_ts[i];
+        if (sent_at > 0.0 && (now_sec - sent_at) >= rto && s.chunk_retransmit_cnt[i] < kMaxChunkRetxAttempts) {
+            out_chunks[found++] = static_cast<int32_t>(i);
+            s.chunk_sent_ts[i]  = now_sec; // Prevent duplicate re-queuing before next RTO
+            ++s.chunk_retransmit_cnt[i];
+        }
+    }
+
+    if (found > 0u) {
+        const uint32_t reduced = (s.target_window * 3u) / 4u;
+        s.target_window        = (std::max)(min_window_, reduced);
+        s.ack_streak           = 0u;
+        s.early_retransmit_cnt += found;
+    }
+    return found;
+}
+
 uint32_t TransferWindowController::CheckStallRetransmit(uintptr_t key,
-                                                        int32_t pending_count,
-                                                        int32_t in_flight,
-                                                        int32_t acked_total,
-                                                        int32_t total_chunks,
-                                                        double now_sec) noexcept {
+                                                        int32_t   pending_count,
+                                                        int32_t   in_flight,
+                                                        int32_t   acked_total,
+                                                        int32_t   total_chunks,
+                                                        double    now_sec) noexcept {
     if (key == 0u || max_retransmits_ == 0u) return 0u;
     if (pending_count > 0 || in_flight <= 0 || total_chunks <= 0 || acked_total >= total_chunks) {
         return 0u;
@@ -247,7 +461,7 @@ uint32_t TransferWindowController::CheckStallRetransmit(uintptr_t key,
     if (s.retransmit_rounds >= max_retransmits_) return 0u;
     if ((now_sec - s.last_progress_sec) < retransmit_sec_) return 0u;
 
-    s.target_window     = std::max(kVanillaMinWindow, s.target_window / 2u);
+    s.target_window     = (std::max)(min_window_, s.target_window / 2u);
     s.ack_streak        = 0u;
     s.last_progress_sec = now_sec;
     ++s.retransmit_rounds;
@@ -257,6 +471,26 @@ uint32_t TransferWindowController::CheckStallRetransmit(uintptr_t key,
 double TransferWindowController::GetSlotMinRtt(uintptr_t key) const noexcept {
     const int idx = FindSlot(key);
     return (idx >= 0) ? slots_[idx].min_rtt_sec : 0.05;
+}
+
+double TransferWindowController::GetSlotSrtt(uintptr_t key) const noexcept {
+    const int idx = FindSlot(key);
+    return (idx >= 0) ? slots_[idx].srtt_sec : 0.05;
+}
+
+double TransferWindowController::GetSlotRttVar(uintptr_t key) const noexcept {
+    const int idx = FindSlot(key);
+    return (idx >= 0) ? slots_[idx].rttvar_sec : 0.025;
+}
+
+double TransferWindowController::GetSlotRto(uintptr_t key) const noexcept {
+    const int idx = FindSlot(key);
+    return (idx >= 0) ? ComputeSlotRto(slots_[idx]) : per_chunk_rto_min_sec_;
+}
+
+double TransferWindowController::GetSlotTokenBucket(uintptr_t key) const noexcept {
+    const int idx = FindSlot(key);
+    return (idx >= 0) ? slots_[idx].token_bucket : 0.0;
 }
 
 uint8_t TransferWindowController::GetSlotGainPhase(uintptr_t key) const noexcept {
@@ -272,11 +506,13 @@ uint32_t TransferWindowController::ActiveCount() const noexcept {
     return cnt;
 }
 
+// ============================================================================
 // Live HOI4 CSendFileTransfer & CSteamNetwork Hooks (100% 0-RVA)
+// ============================================================================
 
 namespace {
 
-// Verified field offsets of HOI4 CSendFileTransfer (audited fail-closed in hoi4_sigs.cpp)
+// Verified field offsets of HOI4 CSendFileTransfer / CTransfer (audited fail-closed in hoi4_sigs.cpp)
 constexpr size_t kOffAckedPtr       = 0x18u; // uint8_t* acked_flags
 constexpr size_t kOffAckedCount     = 0x24u; // int32_t  acked_flags.size
 constexpr size_t kOffPendingPtr     = 0x30u; // int32_t* pending_stack
@@ -284,15 +520,30 @@ constexpr size_t kOffPendingCap     = 0x38u; // int32_t  pending_stack.capacity
 constexpr size_t kOffPendingCount   = 0x3Cu; // int32_t  pending_stack.size
 constexpr size_t kOffChunksPtr      = 0x48u; // CPdxArray<uint8_t>* chunks (stride 0x18)
 constexpr size_t kOffChunksCount    = 0x54u; // int32_t  chunks.size
+constexpr size_t kOffAssembledData  = 0x60u; // CPdxArray<uint8_t> assembled_data (receiver)
 constexpr size_t kOffInFlight       = 0x80u; // int32_t  in_flight_chunks
 constexpr size_t kOffTotalChunks    = 0x84u; // int32_t  total_chunks
-constexpr size_t kOffAckedTotal     = 0x88u; // int32_t  acked_total
+constexpr size_t kOffAckedTotal     = 0x88u; // int32_t  acked_total / received_count
 constexpr size_t kOffSessionPtr     = 0x90u; // CSession*
 constexpr size_t kOffTargetPlayerId = 0x98u; // int32_t  target_player_id
 constexpr size_t kOffSessionReady   = 0x3Cu; // uint8_t  CSession::is_connected
 constexpr size_t kChunkElemStride   = 0x18u; // sizeof(CPdxArray<uint8_t>)
 constexpr size_t kSendChunkSize     = 0x50u; // sizeof(CSendChunk)
 constexpr size_t kOffCmdFlag1A      = 0x1Au; // CSendChunk::bImmediate = 1
+
+// Exact Clausewitz CPdxArray<uint8_t> layout (verified 0-RVA against StartTransfer & ReceiveChunk)
+struct PdxByteArray {
+    uint8_t* data;      // +0x00
+    int32_t  capacity;  // +0x08
+    int32_t  size;      // +0x0C
+    void*    allocator; // +0x10 (vtable: [+0x08] Alloc(alloc, size, align), [+0x10] Free(alloc, ptr))
+};
+static_assert(sizeof(PdxByteArray) == 0x18u, "PdxByteArray must match Clausewitz CPdxArray<uint8_t> (0x18 B)");
+
+using FnPdxAlloc = void*(__fastcall*)(void* allocator, size_t size, size_t align);
+using FnPdxFree  = void(__fastcall*)(void* allocator, void* ptr);
+
+bool g_zstd_recv_ready = false;
 
 using FnSendPendingChunks = void(__fastcall*)(void* self);
 using FnOnChunkReceived   = void(__fastcall*)(void* self, int32_t chunk_idx);
@@ -326,9 +577,14 @@ alignas(64) std::atomic<uint64_t> g_transfers_completed{0};
 alignas(64) std::atomic<uint64_t> g_chunks_dispatched{0};
 alignas(64) std::atomic<uint64_t> g_ack_refills{0};
 alignas(64) std::atomic<uint64_t> g_timeout_retransmits{0};
+alignas(64) std::atomic<uint64_t> g_early_retransmits{0};
+alignas(64) std::atomic<uint64_t> g_rtt_backoffs{0};
 alignas(64) std::atomic<uint64_t> g_backpressure_pauses{0};
 alignas(64) std::atomic<uint64_t> g_pacing_defers{0};
 alignas(64) std::atomic<uint64_t> g_steam_packets_sent{0};
+alignas(64) std::atomic<uint64_t> g_zstd_compressed_xfers{0};
+alignas(64) std::atomic<uint64_t> g_zstd_decompressed_xfers{0};
+alignas(64) std::atomic<uint64_t> g_zstd_bytes_saved{0};
 
 thread_local bool t_in_send_pump      = false;
 thread_local bool t_send_backpressure = false;
@@ -351,6 +607,24 @@ inline void NotifyMpActivity() noexcept {
     if (g_cfg.mp_activity_cb) {
         g_cfg.mp_activity_cb();
     }
+}
+
+void EmitTransferTelemetry(const char* event_name, const TransferTelemetrySnapshot& snap) noexcept {
+    if (!snap.valid) return;
+    hoi4_telemetry::MpTransferEvent ev{};
+    ev.ts_ms               = hoi4_telemetry::ElapsedMs(hoi4_frame::NowMs());
+    ev.event               = event_name;
+    ev.orig_bytes          = snap.orig_bytes;
+    ev.wire_bytes          = snap.wire_bytes;
+    ev.zstd_used           = snap.zstd_used;
+    ev.duration_sec        = snap.duration_sec;
+    ev.min_rtt_ms          = snap.min_rtt_ms;
+    ev.srtt_ms             = snap.srtt_ms;
+    ev.max_window          = snap.max_window;
+    ev.rtt_backoffs        = snap.rtt_backoffs;
+    ev.early_retransmits   = snap.early_retransmits;
+    ev.backpressure_pauses = snap.backpressure_pauses;
+    hoi4_telemetry::EmitMpTransferEvent(ev);
 }
 
 void PumpPendingChunks(void* self) {
@@ -393,12 +667,21 @@ void PumpPendingChunks(void* self) {
     const double now = NowSec();
     const uintptr_t key = reinterpret_cast<uintptr_t>(self);
 
+    int32_t  early_chunks[TransferWindowController::kMaxEarlyRetxPerPump]{};
+    uint32_t early_cnt      = 0u;
     uint32_t requeue_budget = 0u;
-    uint32_t target_win = TransferWindowController::kVanillaMinWindow;
+    uint32_t target_win     = TransferWindowController::kVanillaMinWindow;
     {
         SrwExGuard g(&g_ctrl_lock);
         target_win = g_ctrl.GetTargetWindow(key, total_chunks, now);
-        if (*pend_cnt_ptr <= 0 && *in_flight_ptr > 0) {
+        if (g_cfg.per_chunk_rto_enable && *in_flight_ptr > 0) {
+            early_cnt = g_ctrl.CollectEarlyRetransmits(
+                key, acked_ptr, acked_cnt, now, early_chunks, TransferWindowController::kMaxEarlyRetxPerPump);
+            if (early_cnt > 0u) {
+                target_win = g_ctrl.GetTargetWindow(key, total_chunks, now);
+            }
+        }
+        if (early_cnt == 0u && *pend_cnt_ptr <= 0 && *in_flight_ptr > 0) {
             requeue_budget = g_ctrl.CheckStallRetransmit(
                 key, *pend_cnt_ptr, *in_flight_ptr, acked_total, total_chunks, now);
             if (requeue_budget > 0u) {
@@ -406,6 +689,24 @@ void PumpPendingChunks(void* self) {
             }
         }
         g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
+    }
+
+    // Priority LIFO injection for per-chunk selective early retransmission
+    if (early_cnt > 0u && pend_cap > 0) {
+        int32_t pushed = 0;
+        for (uint32_t k = 0u; k < early_cnt && *pend_cnt_ptr < pend_cap; ++k) {
+            const int32_t cid = early_chunks[k];
+            if (cid >= 0 && cid < acked_cnt && cid < chunks_cnt && acked_ptr[cid] == 0u) {
+                pend_ptr[*pend_cnt_ptr] = cid;
+                ++(*pend_cnt_ptr);
+                ++pushed;
+            }
+        }
+        if (pushed > 0) {
+            const int32_t new_flt = *in_flight_ptr - pushed;
+            *in_flight_ptr = (new_flt > 0) ? new_flt : 0;
+            g_early_retransmits.fetch_add(static_cast<uint64_t>(pushed), std::memory_order_relaxed);
+        }
     }
 
     if (requeue_budget > 0u && pend_cap > 0) {
@@ -425,11 +726,11 @@ void PumpPendingChunks(void* self) {
         }
     }
 
-    const int32_t win_cap = static_cast<int32_t>(target_win);
-    const int32_t win_room = (win_cap > *in_flight_ptr) ? (win_cap - *in_flight_ptr) : 0;
-    const int32_t pend_avail = (*pend_cnt_ptr > 0) ? *pend_cnt_ptr : 0;
-    const uint32_t desired = static_cast<uint32_t>((std::min)(win_room, pend_avail));
-    uint32_t dispatch_budget = desired;
+    const int32_t  win_cap    = static_cast<int32_t>(target_win);
+    const int32_t  win_room   = (win_cap > *in_flight_ptr) ? (win_cap - *in_flight_ptr) : 0;
+    const int32_t  pend_avail = (*pend_cnt_ptr > 0) ? *pend_cnt_ptr : 0;
+    const uint32_t desired    = static_cast<uint32_t>((std::min)(win_room, pend_avail));
+    uint32_t dispatch_budget  = desired;
     if (desired > 0u) {
         SrwExGuard g(&g_ctrl_lock);
         dispatch_budget = g_ctrl.AcquirePacingBudget(key, *in_flight_ptr, desired, now);
@@ -441,7 +742,7 @@ void PumpPendingChunks(void* self) {
     bool sent_any = false;
     uint32_t dispatched_this_pump = 0u;
     while (dispatched_this_pump < dispatch_budget && *in_flight_ptr < win_cap && *pend_cnt_ptr > 0) {
-        const int32_t top_idx = *pend_cnt_ptr - 1;
+        const int32_t top_idx   = *pend_cnt_ptr - 1;
         const int32_t chunk_idx = pend_ptr[top_idx];
         *pend_cnt_ptr = top_idx;
 
@@ -509,15 +810,22 @@ void __fastcall DetourOnChunkReceived(void* self, int32_t chunk_idx) {
     const int32_t in_flight    = *reinterpret_cast<const int32_t*>(base + kOffInFlight);
 
     bool completed = false;
+    bool rtt_backoff = false;
+    TransferTelemetrySnapshot snap{};
     uint32_t target_win = TransferWindowController::kVanillaMinWindow;
     {
         SrwExGuard g(&g_ctrl_lock);
         target_win = g_ctrl.OnAckProgress(
-            reinterpret_cast<uintptr_t>(self), acked_total, total_chunks, NowSec(), completed, chunk_idx);
+            reinterpret_cast<uintptr_t>(self), acked_total, total_chunks, NowSec(),
+            completed, chunk_idx, &rtt_backoff, &snap);
         g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
+    }
+    if (rtt_backoff) {
+        g_rtt_backoffs.fetch_add(1u, std::memory_order_relaxed);
     }
     if (completed) {
         g_transfers_completed.fetch_add(1u, std::memory_order_relaxed);
+        EmitTransferTelemetry("completed", snap);
         return;
     }
 
@@ -528,15 +836,48 @@ void __fastcall DetourOnChunkReceived(void* self, int32_t chunk_idx) {
 }
 
 void __fastcall DetourStartTransfer(void* self, const void* data_arr, uint8_t flush_session) {
-    g_orig_start_transfer(self, data_arr, flush_session);
+    uint64_t orig_bytes = 0u;
+    uint64_t wire_bytes = 0u;
+    bool     zstd_used  = false;
+    std::vector<uint8_t> compressed_wire;
+    PdxByteArray         compressed_arr{};
+    const void*          pass_arr = data_arr;
+
+    if (data_arr) {
+        const auto* orig_arr = reinterpret_cast<const PdxByteArray*>(data_arr);
+        if (orig_arr->size > 0) {
+            orig_bytes = static_cast<uint64_t>(orig_arr->size);
+            wire_bytes = orig_bytes;
+            if (g_cfg.zstd_payload && g_zstd_recv_ready && orig_arr->data &&
+                CompressPayloadHpaz(orig_arr->data, static_cast<size_t>(orig_arr->size),
+                                    g_cfg.zstd_level, compressed_wire, true)) {
+                compressed_arr.data      = compressed_wire.data();
+                compressed_arr.capacity  = static_cast<int32_t>(compressed_wire.size());
+                compressed_arr.size      = static_cast<int32_t>(compressed_wire.size());
+                compressed_arr.allocator = orig_arr->allocator;
+                pass_arr                 = &compressed_arr;
+                wire_bytes               = static_cast<uint64_t>(compressed_wire.size());
+                zstd_used                = true;
+                g_zstd_compressed_xfers.fetch_add(1u, std::memory_order_relaxed);
+                if (orig_bytes > wire_bytes) {
+                    g_zstd_bytes_saved.fetch_add(orig_bytes - wire_bytes, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    g_orig_start_transfer(self, pass_arr, flush_session);
     if (!self) return;
 
     const auto* base = reinterpret_cast<const uint8_t*>(self);
     const int32_t total_chunks = *reinterpret_cast<const int32_t*>(base + kOffTotalChunks);
     if (total_chunks > 0) {
+        if (orig_bytes == 0u) orig_bytes = static_cast<uint64_t>(total_chunks) * 16384ULL;
+        if (wire_bytes == 0u) wire_bytes = orig_bytes;
         {
             SrwExGuard g(&g_ctrl_lock);
-            g_ctrl.OnStart(reinterpret_cast<uintptr_t>(self), total_chunks, NowSec());
+            g_ctrl.OnStart(reinterpret_cast<uintptr_t>(self), total_chunks, NowSec(),
+                           orig_bytes, wire_bytes, zstd_used);
             g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
         }
         g_transfers_started.fetch_add(1u, std::memory_order_relaxed);
@@ -545,10 +886,15 @@ void __fastcall DetourStartTransfer(void* self, const void* data_arr, uint8_t fl
 }
 
 void* __fastcall DetourTransferDtor(void* self, uint32_t flags) {
+    TransferTelemetrySnapshot aborted_snap{};
+    bool was_active = false;
     if (self) {
         SrwExGuard g(&g_ctrl_lock);
-        g_ctrl.OnDestroyed(reinterpret_cast<uintptr_t>(self));
+        was_active = g_ctrl.OnDestroyed(reinterpret_cast<uintptr_t>(self), NowSec(), &aborted_snap);
         g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
+    }
+    if (was_active && aborted_snap.valid) {
+        EmitTransferTelemetry("aborted", aborted_snap);
     }
     return g_orig_transfer_dtor(self, flags);
 }
@@ -637,6 +983,7 @@ bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg) {
                            reinterpret_cast<void**>(&g_orig_steam_send));
     }
 
+    g_zstd_recv_ready = s.mp_recv_zstd_verified;
     g_active = true;
     return true;
 }
@@ -645,26 +992,230 @@ void ShutdownMpAccel() {
     SrwExGuard g(&g_ctrl_lock);
     g_ctrl.Reset();
     g_active_transfers.store(0u, std::memory_order_relaxed);
+    g_zstd_recv_ready = false;
 }
 
 MpAccelStats GetMpAccelStats() {
     MpAccelStats st{};
-    st.active                = g_active;
-    st.hooks_installed       = g_hooks_installed;
-    st.transfers_started     = g_transfers_started.load(std::memory_order_relaxed);
-    st.transfers_completed   = g_transfers_completed.load(std::memory_order_relaxed);
-    st.chunks_dispatched     = g_chunks_dispatched.load(std::memory_order_relaxed);
-    st.ack_immediate_refills = g_ack_refills.load(std::memory_order_relaxed);
-    st.timeout_retransmits   = g_timeout_retransmits.load(std::memory_order_relaxed);
-    st.backpressure_pauses   = g_backpressure_pauses.load(std::memory_order_relaxed);
-    st.pacing_defers         = g_pacing_defers.load(std::memory_order_relaxed);
-    st.steam_packets_sent    = g_steam_packets_sent.load(std::memory_order_relaxed);
+    st.active                  = g_active;
+    st.hooks_installed         = g_hooks_installed;
+    st.transfers_started       = g_transfers_started.load(std::memory_order_relaxed);
+    st.transfers_completed     = g_transfers_completed.load(std::memory_order_relaxed);
+    st.chunks_dispatched       = g_chunks_dispatched.load(std::memory_order_relaxed);
+    st.ack_immediate_refills   = g_ack_refills.load(std::memory_order_relaxed);
+    st.timeout_retransmits     = g_timeout_retransmits.load(std::memory_order_relaxed);
+    st.early_retransmits       = g_early_retransmits.load(std::memory_order_relaxed);
+    st.rtt_backoffs            = g_rtt_backoffs.load(std::memory_order_relaxed);
+    st.backpressure_pauses     = g_backpressure_pauses.load(std::memory_order_relaxed);
+    st.pacing_defers           = g_pacing_defers.load(std::memory_order_relaxed);
+    st.steam_packets_sent      = g_steam_packets_sent.load(std::memory_order_relaxed);
+    st.zstd_compressed_xfers   = g_zstd_compressed_xfers.load(std::memory_order_relaxed);
+    st.zstd_decompressed_xfers = g_zstd_decompressed_xfers.load(std::memory_order_relaxed);
+    st.zstd_bytes_saved        = g_zstd_bytes_saved.load(std::memory_order_relaxed);
     {
         SrwExGuard g(&g_ctrl_lock);
         st.active_transfers      = g_ctrl.ActiveCount();
         st.configured_max_window = g_ctrl.MaxWindow();
     }
     return st;
+}
+
+// ============================================================================
+// Phase 3b: Transparent HPAZ + Zstd Payload Codec & Receive Completion Hook
+// ============================================================================
+
+bool CompressPayloadHpaz(const uint8_t*        src,
+                         size_t                src_size,
+                         int32_t               level,
+                         std::vector<uint8_t>& out_wire,
+                         bool                  enforce_min_size) noexcept {
+    out_wire.clear();
+    if (!src || src_size == 0u || src_size > static_cast<size_t>(kHpazMaxOrigBytes)) {
+        return false;
+    }
+    if (enforce_min_size && src_size < kHpazMinCompressBytes) {
+        return false;
+    }
+
+    const int32_t eff_level = std::clamp(level, 1, 19);
+    const size_t  bound     = ZSTD_compressBound(src_size);
+    if (ZSTD_isError(bound)) return false;
+
+    try {
+        out_wire.resize(sizeof(HpazHeader) + bound);
+    } catch (...) {
+        out_wire.clear();
+        return false;
+    }
+
+    ZSTD_CCtx* cctx = ZSTD_createCCtx();
+    if (!cctx) {
+        out_wire.clear();
+        return false;
+    }
+    (void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, eff_level);
+    if (src_size >= 262144u) {
+        (void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, 2);
+    }
+    (void)ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, 1);
+
+    const size_t csize = ZSTD_compress2(
+        cctx,
+        out_wire.data() + sizeof(HpazHeader),
+        bound,
+        src,
+        src_size);
+    ZSTD_freeCCtx(cctx);
+
+    if (ZSTD_isError(csize)) {
+        out_wire.clear();
+        return false;
+    }
+
+    const size_t total_wire = sizeof(HpazHeader) + csize;
+    // Only use compressed frame when it saves at least 5% over raw payload.
+    if (total_wire * 100u >= src_size * 95u) {
+        out_wire.clear();
+        return false;
+    }
+
+    HpazHeader hdr{};
+    hdr.magic[0]   = 'H';
+    hdr.magic[1]   = 'P';
+    hdr.magic[2]   = 'A';
+    hdr.magic[3]   = 'Z';
+    hdr.version    = 1u;
+    hdr.flags      = 0x01u; // zstd_frame
+    hdr.reserved   = 0u;
+    hdr.orig_size  = static_cast<uint32_t>(src_size);
+    hdr.orig_crc32 = ckit::zng::BridgeCrc32(0u, src, static_cast<uint32_t>(src_size));
+    std::memcpy(out_wire.data(), &hdr, sizeof(HpazHeader));
+    out_wire.resize(total_wire);
+    return true;
+}
+
+HpazDecodeResult DecompressPayloadHpaz(const uint8_t*        wire,
+                                       size_t                wire_size,
+                                       std::vector<uint8_t>& out_orig) noexcept {
+    out_orig.clear();
+    if (!wire || wire_size < 4u) {
+        return HpazDecodeResult::NotHpaz;
+    }
+    if (wire[0] != 'H' || wire[1] != 'P' || wire[2] != 'A' || wire[3] != 'Z') {
+        return HpazDecodeResult::NotHpaz;
+    }
+    if (wire_size <= sizeof(HpazHeader)) {
+        return HpazDecodeResult::CorruptError;
+    }
+
+    HpazHeader hdr{};
+    std::memcpy(&hdr, wire, sizeof(HpazHeader));
+    if (hdr.version != 1u || (hdr.flags & 0x01u) == 0u || hdr.reserved != 0u ||
+        hdr.orig_size == 0u || hdr.orig_size > kHpazMaxOrigBytes) {
+        return HpazDecodeResult::CorruptError;
+    }
+
+    const uint8_t* const zsrc = wire + sizeof(HpazHeader);
+    const size_t         zlen = wire_size - sizeof(HpazHeader);
+    const unsigned long long frame_sz = ZSTD_getFrameContentSize(zsrc, zlen);
+    if (frame_sz == ZSTD_CONTENTSIZE_ERROR) {
+        return HpazDecodeResult::CorruptError;
+    }
+    if (frame_sz != ZSTD_CONTENTSIZE_UNKNOWN && frame_sz != static_cast<unsigned long long>(hdr.orig_size)) {
+        return HpazDecodeResult::CorruptError;
+    }
+
+    try {
+        out_orig.resize(hdr.orig_size);
+    } catch (...) {
+        out_orig.clear();
+        return HpazDecodeResult::CorruptError;
+    }
+
+    const size_t dsize = ZSTD_decompress(out_orig.data(), hdr.orig_size, zsrc, zlen);
+    if (ZSTD_isError(dsize) || dsize != static_cast<size_t>(hdr.orig_size)) {
+        out_orig.clear();
+        return HpazDecodeResult::CorruptError;
+    }
+
+    const uint32_t crc = ckit::zng::BridgeCrc32(0u, out_orig.data(), hdr.orig_size);
+    if (crc != hdr.orig_crc32) {
+        out_orig.clear();
+        return HpazDecodeResult::CorruptError;
+    }
+
+    return HpazDecodeResult::Decompressed;
+}
+
+namespace {
+
+HpazDecodeResult ProcessAssembledTransferImpl(void* xfer) noexcept {
+    if (!xfer) return HpazDecodeResult::NotHpaz;
+    auto* base = reinterpret_cast<uint8_t*>(xfer);
+    const int32_t total_chunks = *reinterpret_cast<const int32_t*>(base + kOffTotalChunks);
+    const int32_t rx_count     = *reinterpret_cast<const int32_t*>(base + kOffAckedTotal);
+    if (total_chunks <= 0 || rx_count < total_chunks) {
+        return HpazDecodeResult::NotHpaz;
+    }
+
+    auto* assembled = reinterpret_cast<PdxByteArray*>(base + kOffAssembledData);
+    if (!assembled->data || assembled->size < static_cast<int32_t>(sizeof(HpazHeader)) || !assembled->allocator) {
+        return HpazDecodeResult::NotHpaz;
+    }
+
+    // Fast 4-byte magic check: vanilla payloads return immediately in ~2 cycles.
+    if (assembled->data[0] != 'H' || assembled->data[1] != 'P' ||
+        assembled->data[2] != 'A' || assembled->data[3] != 'Z') {
+        return HpazDecodeResult::NotHpaz;
+    }
+
+    const size_t wire_size = static_cast<size_t>(assembled->size);
+    std::vector<uint8_t> orig_buf;
+    const HpazDecodeResult res = DecompressPayloadHpaz(assembled->data, wire_size, orig_buf);
+    if (res != HpazDecodeResult::Decompressed) {
+        // Fail-closed: zero out corrupt payload size so the game never parses truncated/corrupted bytes.
+        assembled->size = 0;
+        return HpazDecodeResult::CorruptError;
+    }
+
+    auto* const* alloc_vtbl = *reinterpret_cast<void* const* const*>(assembled->allocator);
+    if (!alloc_vtbl || !alloc_vtbl[1] || !alloc_vtbl[2]) {
+        assembled->size = 0;
+        return HpazDecodeResult::CorruptError;
+    }
+    const auto fn_alloc = reinterpret_cast<FnPdxAlloc>(alloc_vtbl[1]); // vtable +0x08
+    const auto fn_free  = reinterpret_cast<FnPdxFree>(alloc_vtbl[2]);  // vtable +0x10
+
+    void* new_mem = fn_alloc(assembled->allocator, orig_buf.size(), 1u);
+    if (!new_mem) {
+        assembled->size = 0;
+        return HpazDecodeResult::CorruptError;
+    }
+
+    std::memcpy(new_mem, orig_buf.data(), orig_buf.size());
+    uint8_t* const old_mem = assembled->data;
+    assembled->data        = reinterpret_cast<uint8_t*>(new_mem);
+    assembled->capacity    = static_cast<int32_t>(orig_buf.size());
+    assembled->size        = static_cast<int32_t>(orig_buf.size());
+    fn_free(assembled->allocator, old_mem);
+
+    g_zstd_decompressed_xfers.fetch_add(1u, std::memory_order_relaxed);
+    if (orig_buf.size() > wire_size) {
+        g_zstd_bytes_saved.fetch_add(static_cast<uint64_t>(orig_buf.size() - wire_size),
+                                     std::memory_order_relaxed);
+    }
+    return HpazDecodeResult::Decompressed;
+}
+
+} // namespace
+
+void OnTransferReceiveChunkPost(void* xfer) noexcept {
+    if (!g_zstd_recv_ready || !xfer) return;
+    (void)ProcessAssembledTransferImpl(xfer);
+}
+
+HpazDecodeResult ProcessAssembledTransferForTest(void* xfer) noexcept {
+    return ProcessAssembledTransferImpl(xfer);
 }
 
 } // namespace hoi4_mp

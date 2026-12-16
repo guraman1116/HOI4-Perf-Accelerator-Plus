@@ -5,6 +5,7 @@
 #include <intrin.h>
 
 #include "hoi4_jzmc_accel.h"
+#include "hoi4_avx2_kernels.h"
 #include "hoi4_sigs.h"
 #include "hoi4_late_accel.h"
 #include "hook_util.h"
@@ -2891,8 +2892,13 @@ void BuildTradeTiBitmatrixFast(const uint8_t* const* all_countries,
 
         uint32_t c = 0u;
         uint32_t w = 0u;
+        const bool use_avx2 = hoi4_avx2::IsAvx2Active();
         for (; c + 64u <= lim; c += 64u, ++w) {
             const int64_t* const p = o_ti_arr + c;
+            if (use_avx2) {
+                dst_row[w] = hoi4_avx2::g_dispatch.pack64_i64_pos(p);
+                continue;
+            }
             uint64_t word = 0ULL;
             word |= static_cast<uint64_t>(Pack4Int64PosSse2(p +  0u, zero)) <<  0u;
             word |= static_cast<uint64_t>(Pack4Int64PosSse2(p +  4u, zero)) <<  4u;

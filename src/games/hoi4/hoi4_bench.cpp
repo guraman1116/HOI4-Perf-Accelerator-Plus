@@ -7,6 +7,7 @@
 #include "hoi4_save_accel.h"
 #include "hoi4_mp_accel.h"
 #include "hoi4_frame_gov.h"
+#include "hoi4_telemetry.h"
 #include "hoi4_threadpool.h"
 #include "hoi4_sim_accel.h"
 #include "hoi4_supply_pwch.h"
@@ -88,6 +89,7 @@ void __fastcall DetourHourlyTick(void* game_state) {
     g_last_tick_ms = t1;
 
     hoi4_frame::NotifyHourlyTick(t0, t1);
+    hoi4_telemetry::RecordHourlyTick(t1, work_ms);
 
     const uint64_t hrs = g_total_hours.fetch_add(1, std::memory_order_relaxed) + 1;
     g_total_tick_work_ms += work_ms;
@@ -275,7 +277,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<double>(sv.last_handoff_us) / 1000.0,
             static_cast<double>(sv.last_disk_commit_us) / 1000.0,
             static_cast<unsigned long long>(sv.barrier_flushes));
-    fprintf(fp, "MpTransfer: active=%d hooks=%u max_win=%u | xfers(start=%llu done=%llu) | chunks=%llu ack_refill=%llu retx=%llu bp=%llu pace=%llu steam_pkt=%llu\n",
+    fprintf(fp, "MpTransfer: active=%d hooks=%u max_win=%u | xfers(start=%llu done=%llu) | chunks=%llu ack_refill=%llu early_retx=%llu stall_retx=%llu rtt_bo=%llu bp=%llu pace=%llu steam_pkt=%llu | zstd(tx=%llu rx=%llu saved=%.1fMB)\n",
             mp.active ? 1 : 0,
             mp.hooks_installed,
             mp.configured_max_window,
@@ -283,10 +285,15 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(mp.transfers_completed),
             static_cast<unsigned long long>(mp.chunks_dispatched),
             static_cast<unsigned long long>(mp.ack_immediate_refills),
+            static_cast<unsigned long long>(mp.early_retransmits),
             static_cast<unsigned long long>(mp.timeout_retransmits),
+            static_cast<unsigned long long>(mp.rtt_backoffs),
             static_cast<unsigned long long>(mp.backpressure_pauses),
             static_cast<unsigned long long>(mp.pacing_defers),
-            static_cast<unsigned long long>(mp.steam_packets_sent));
+            static_cast<unsigned long long>(mp.steam_packets_sent),
+            static_cast<unsigned long long>(mp.zstd_compressed_xfers),
+            static_cast<unsigned long long>(mp.zstd_decompressed_xfers),
+            static_cast<double>(mp.zstd_bytes_saved) / (1024.0 * 1024.0));
     fprintf(fp, "SimAccel  : mod=%d arr8=%u varmap=%d/%d/%d sift=%d+%d air=%d sparse=%d leaf=%u frustum=%d script=%d trade=%d gauss=%u sup=%u w6=%u w7=%u w9=%u w10=%u w11=%u w12=%u w14=%u w15=%u w16_17=%u erms=%u w18_19=%u stubs=%u w20=%u w22=%u w23=%u w25=%u w26=%u w27=%u late=%u gui_null_rescued=%llu resets=%llu (0-atomic)\n",
             sim.mod_get_hooked ? 1 : 0,
             sim.array_insert_hooked,

@@ -6,6 +6,7 @@ where cl >nul 2>&1
 if not errorlevel 1 goto :have_cl
 
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" set "VSWHERE=C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
 if not exist "%VSWHERE%" goto :no_cl
 
 set "VS_PATH="
@@ -37,10 +38,10 @@ cmake -S ".." -B "build\cmake" -G "%CMAKE_GEN%" ^
     -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 (popd & exit /b 1)
 
-echo [2/2] Building hoi4_perf_accel.dll + test_hoi4_offline.exe ...
+echo [2/2] Building version.dll + hoi4_perf_accel.dll + test_hoi4_offline.exe ...
 cmake --build "build\cmake" --parallel
 if errorlevel 1 (popd & exit /b 1)
 
 popd
-echo [DONE] Built build\hoi4_perf_accel.dll and build\test_hoi4_offline.exe
+echo [DONE] Built build\version.dll, build\hoi4_perf_accel.dll, and build\test_hoi4_offline.exe
 endlocal

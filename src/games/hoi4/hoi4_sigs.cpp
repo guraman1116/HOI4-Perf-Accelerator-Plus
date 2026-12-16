@@ -69,6 +69,52 @@ void ApplyBodyContracts(const sig_engine::PeView& pe,
 #undef HOI4_CHECK_CONTRACT
 }
 
+void VerifyMpRecvZstdLayout(const sig_engine::PeView& pe, ResolvedSigs& out) noexcept {
+    out.mp_recv_zstd_verified = false;
+    if (!out.rva_mp_recv_chunk || out.near_mp_recv_chunk < 5u ||
+        !out.rva_mp_start_transfer || out.near_mp_start_transfer < 5u) {
+        return;
+    }
+    auto has_seq = [](const uint8_t* hay, uint32_t hlen, const uint8_t* ndl, size_t nlen) -> bool {
+        if (!hay || hlen < nlen) return false;
+        for (uint32_t i = 0u; i + nlen <= hlen; ++i) {
+            if (std::memcmp(hay + i, ndl, nlen) == 0) return true;
+        }
+        return false;
+    };
+    uint32_t rb = 0u, re = 0u, sb = 0u, se = 0u;
+    if (!pe.LookupFunction(out.rva_mp_recv_chunk, rb, re) || re <= rb ||
+        !pe.LookupFunction(out.rva_mp_start_transfer, sb, se) || se <= sb) {
+        return;
+    }
+    const uint32_t rsz = re - rb;
+    const uint32_t ssz = se - sb;
+    const uint8_t* rp  = pe.RvaToPtr(rb, rsz);
+    const uint8_t* sp  = pe.RvaToPtr(sb, ssz);
+    // ReceiveChunk assembly sequence:
+    //   mov eax, [rdi+0x84]; shl eax, 0x0e
+    //   lea rsi, [rdi+0x60]
+    //   mov rbx, [rdi+0x48]
+    //   movsxd rax, dword ptr [rdi+0x54]
+    static constexpr uint8_t kRecvTotalShl[] = { 0x8B, 0x87, 0x84, 0x00, 0x00, 0x00, 0xC1, 0xE0, 0x0E };
+    static constexpr uint8_t kRecvAssemBuf[] = { 0x48, 0x8D, 0x77, 0x60 };
+    static constexpr uint8_t kRecvChunksP[]  = { 0x48, 0x8B, 0x5F, 0x48 };
+    static constexpr uint8_t kRecvChunksN[]  = { 0x48, 0x63, 0x47, 0x54 };
+    // StartTransfer CPdxArray<uint8_t> size (+0x0C) & allocator (+0x10) vtable (+0x08 Alloc, +0x10 Free):
+    static constexpr uint8_t kStartArrSz[]   = { 0x41, 0x8B, 0x47, 0x0C };
+    static constexpr uint8_t kStartAlloc[]   = { 0x49, 0x8B, 0x4F, 0x10, 0x48, 0x8B, 0x01 };
+    static constexpr uint8_t kStartFree[]    = { 0x49, 0x8B, 0x4F, 0x10, 0x48, 0x8B, 0x11, 0x4C, 0x8B, 0x42, 0x10 };
+    if (has_seq(rp, rsz, kRecvTotalShl, sizeof(kRecvTotalShl)) &&
+        has_seq(rp, rsz, kRecvAssemBuf, sizeof(kRecvAssemBuf)) &&
+        has_seq(rp, rsz, kRecvChunksP, sizeof(kRecvChunksP)) &&
+        has_seq(rp, rsz, kRecvChunksN, sizeof(kRecvChunksN)) &&
+        has_seq(sp, ssz, kStartArrSz, sizeof(kStartArrSz)) &&
+        has_seq(sp, ssz, kStartAlloc, sizeof(kStartAlloc)) &&
+        has_seq(sp, ssz, kStartFree, sizeof(kStartFree))) {
+        out.mp_recv_zstd_verified = true;
+    }
+}
+
 using sig_engine::ResolveRootFunctionRva;
 using sig_engine::ResolveUniqueStringFn;
 using sig_engine::ComputeSafeHookLen;
@@ -10273,6 +10319,7 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
                 pe.IsTextRva(out.rva_task_wait, 8) &&
                 pe.IsTextRva(out.rva_hourly_tick, 8)) {
                 ApplyBodyContracts(pe, out, body_contract_mode);
+    VerifyMpRecvZstdLayout(pe, out);
                 QueryPerformanceCounter(&t1);
                 out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
                                static_cast<double>(freq.QuadPart);
@@ -10614,6 +10661,7 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     }
 
     ApplyBodyContracts(pe, out, body_contract_mode);
+    VerifyMpRecvZstdLayout(pe, out);
 
     QueryPerformanceCounter(&t1);
     out.solve_ms = static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
