@@ -18,6 +18,7 @@
 #include "hoi4_jzmc_accel.h"
 #include "hoi4_unit_ai_accel.h"
 #include "hoi4_render_accel.h"
+#include "hoi4_tier2.h"
 #include "hoi4_version.h"
 #include "hoi4_launch_config.h"
 #include "slab_alloc.h"
@@ -1388,6 +1389,12 @@ int main(int argc, char** argv) {
                argv[3], ds.pe_timestamp, ds.pe_size_of_image);
         return 0;
     }
+
+    if (!hoi4_tier2::RunTier2UnitTests()) {
+        printf("[FAIL] Tier 2 Breaking Options unit tests failed!\n");
+        return 1;
+    }
+    printf("[PASS] Tier 2 Breaking Options unit tests (Canonical Hash, Checksum Guard VFS Lua, Dynamic AI Sleep 3-Tier/Hysteresis/Bridge, Supply Decimator)\n");
 
     if (argc < 2) {
         printf("[INFO] No hoi4.exe path passed; skipping live PE 0-RVA verification.\n");
@@ -3454,6 +3461,9 @@ int main(int argc, char** argv) {
            cold.body_contracts_checked - cold.body_contracts_slept,
            cold.body_contracts_checked,
            cold.body_contracts_slept);
+    printf("[INFO] Tier 2 0-RVA Country/AI Flags: is_major_trig=0x%08X(off=0x%X) is_ai_trig=0x%08X(gs_ai_a=0x%X, gs_ai_b=0x%X)\n",
+           cold.rva_is_major_trig_eval, cold.off_country_is_major,
+           cold.rva_is_ai_trig_eval, cold.off_gs_ai_flag_a, cold.off_gs_ai_flag_b);
     if (cold.body_contracts_slept != 0u) {
         printf("[FAIL] Unexpected body contract sleep on target hoi4.exe: [%s]\n",
                cold.body_contract_slept_names);

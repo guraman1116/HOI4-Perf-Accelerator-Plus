@@ -53,6 +53,9 @@ public sealed record LaunchProfile
     public bool MpZstdPayload { get; init; } = true;
     public int MpZstdLevel { get; init; } = 3;
 
+    // [tier2_breaking] (all OFF by default = 100% vanilla bit-exact)
+    public Tier2BreakingConfig Tier2 { get; init; } = Tier2BreakingConfig.Disabled;
+
     public static IReadOnlyList<LaunchProfile> BuiltInPresets { get; } =
     [
         new LaunchProfile
@@ -168,10 +171,11 @@ public sealed record LaunchProfile
     public static LaunchProfile Compose(
         LaunchProfile baseProfile,
         bool lowSpecRescue,
-        bool networkStabilize)
+        bool networkStabilize,
+        Tier2BreakingConfig? tier2 = null)
     {
         if (baseProfile.IsCleanMode)
-            return baseProfile;
+            return baseProfile with { Tier2 = Tier2BreakingConfig.Disabled };
 
         var result = baseProfile;
 
@@ -219,6 +223,10 @@ public sealed record LaunchProfile
             _ => baseProfile.Id
         };
 
-        return result with { Id = effectiveId };
+        return result with
+        {
+            Id = effectiveId,
+            Tier2 = tier2?.Normalize() ?? Tier2BreakingConfig.Disabled
+        };
     }
 }

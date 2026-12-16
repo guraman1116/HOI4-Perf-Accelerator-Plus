@@ -15,6 +15,7 @@
 #include "hoi4_collapse_accel.h"
 #include "hoi4_save_accel.h"
 #include "hoi4_mp_accel.h"
+#include "hoi4_tier2.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
@@ -6573,6 +6574,7 @@ void __fastcall DetourEnemiesRebuildDirty() {
 void __fastcall DetourPeaceApplyTreaty(void* peace_conf) {
     ScopedDeferEnemiesArea guard;
     g_orig_peace_apply_treaty(peace_conf);
+    hoi4_tier2::NotifyTier2TopologyDirty();
 }
 
 void __fastcall DetourPeaceOnActions(void* peace_conf) {
@@ -6632,6 +6634,7 @@ void CallOrigStateSetCtrl(void* raw) {
 void __fastcall DetourStateSetCtrl(void* state, uint32_t new_ctrl_tag, uint8_t update_provs, uint8_t flag) {
     StateSetCtrlArgs args{ state, new_ctrl_tag, update_provs, flag };
     RunWithCollapseTheatreBundle(&CallOrigStateSetCtrl, &args);
+    hoi4_tier2::NotifyTier2TopologyDirty();
 }
 
 void __fastcall DetourEnemiesRegisterProvinces(void* area_mgr_raw) {
@@ -9985,6 +9988,7 @@ void PollGameWorldLifecycle(void* game_state) noexcept {
     if (world_changed || secondary_changed) {
         g_naval_hour_epoch.fetch_add(1u, std::memory_order_acq_rel);
         g_lifecycle_world_resets.fetch_add(1u, std::memory_order_relaxed);
+        hoi4_tier2::OnTier2SessionReset();
     }
 }
 

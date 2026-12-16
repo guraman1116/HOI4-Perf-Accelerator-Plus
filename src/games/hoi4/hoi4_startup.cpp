@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "hoi4_startup.h"
 #include "hoi4_save_accel.h"
+#include "hoi4_tier2.h"
 #include "hoi4_sigs.h"
 #include "d3d_shader_cache.h"
 #include "startup_prefetch.h"
@@ -327,7 +328,7 @@ void OnStartupAssetRead(const wchar_t* path) noexcept {
 }
 
 int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
-    if (hoi4_save::IsSpoolHandle(file)) {
+    if (hoi4_save::IsSpoolHandle(file) || hoi4_tier2::IsVirtualReadHandle(file)) {
         return 1;
     }
     if (file && bufsize > 65536ULL && g_physfs_file_length) {

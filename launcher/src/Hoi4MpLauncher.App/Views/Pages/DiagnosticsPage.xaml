@@ -3,9 +3,13 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
       Title="診断"
-      Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-      ScrollViewer.CanContentScroll="False">
-    <StackPanel VerticalAlignment="Top">
+      Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <ScrollViewer Background="Transparent"
+                  VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  CanContentScroll="False"
+                  PanningMode="VerticalOnly">
+        <StackPanel Background="Transparent" VerticalAlignment="Top" Margin="0,2,8,12">
         <!-- Minimal Toolbar -->
         <DockPanel Margin="0,2,0,10">
             <ui:TextBlock DockPanel.Dock="Left"
@@ -114,5 +118,6 @@
                 </DockPanel>
             </StackPanel>
         </Border>
-    </StackPanel>
+        </StackPanel>
+    </ScrollViewer>
 </Page>

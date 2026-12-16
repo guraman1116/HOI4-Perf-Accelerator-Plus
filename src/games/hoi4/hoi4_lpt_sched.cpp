@@ -5,6 +5,7 @@
 
 #include "hoi4_lpt_sched.h"
 #include "hoi4_jzmc_accel.h"
+#include "hoi4_tier2.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "os_tune.h"
@@ -380,6 +381,9 @@ void __fastcall DetourParForAiUpdate(
                 }
                 if (BeginLptDispatch(g_disp_ai_update, n, reinterpret_cast<uintptr_t>(arr), keys)) {
                     DispatchGuard guard{ g_disp_ai_update };
+                    if (hoi4_tier2::IsDynamicAiSleepEnabled()) {
+                        hoi4_tier2::PrepareAiDispatchMask(data, n, false);
+                    }
                     g_orig_parfor_ai_update(range, capture, mgr, dep, dbg);
                     return;
                 }
@@ -410,6 +414,9 @@ void __fastcall DetourLambdaAiUpdate(void* arg) {
         const int32_t slot = PopWorkerSlot(g_disp_ai_update, from_tail);
         if (slot < 0) break;
         const uint32_t idx = g_disp_ai_update.OriginalIndex(slot);
+        if (!hoi4_tier2::ShouldRunAiDispatchIndex(idx, false)) {
+            continue;
+        }
         void* const ai     = data[idx];
         const uint64_t t0  = __rdtsc();
         const void* const* vt = *reinterpret_cast<const void* const* const*>(ai);
@@ -886,7 +893,13 @@ void __fastcall DetourParForAiUpdateV3(
                 }
                 if (BeginLptDispatch(g_disp_ai_update_v3, n, reinterpret_cast<uintptr_t>(arr), keys)) {
                     DispatchGuard guard{ g_disp_ai_update_v3 };
+                    if (hoi4_tier2::IsDynamicAiSleepEnabled()) {
+                        hoi4_tier2::PrepareAiDispatchMask(data, n, true);
+                    }
                     g_orig_parfor_ai_update_v3(range, capture, mgr, dep, dbg);
+                    if (hoi4_tier2::IsDynamicAiSleepEnabled()) {
+                        hoi4_tier2::FinishAiDispatchMask(true);
+                    }
                     return;
                 }
             }
@@ -916,6 +929,9 @@ void __fastcall DetourLambdaAiUpdateV3(void* arg) {
         const int32_t slot = PopWorkerSlot(g_disp_ai_update_v3, from_tail);
         if (slot < 0) break;
         const uint32_t idx = g_disp_ai_update_v3.OriginalIndex(slot);
+        if (!hoi4_tier2::ShouldRunAiDispatchIndex(idx, true)) {
+            continue;
+        }
         void* const ai     = data[idx];
         const uint64_t t0  = __rdtsc();
         const void* const* vt = *reinterpret_cast<const void* const* const*>(ai);

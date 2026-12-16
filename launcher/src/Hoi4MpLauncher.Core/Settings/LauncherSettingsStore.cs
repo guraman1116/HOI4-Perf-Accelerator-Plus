@@ -15,6 +15,28 @@ public sealed class LauncherSettings
     public bool LowSpecRescueEnabled { get; set; } = false;
     public bool NetworkStabilizeEnabled { get; set; } = false;
     public bool ZstdPayloadEnabled { get; set; } = true;
+
+    // Tier 2 Breaking Logic & Compatibility Options (master OFF by default)
+    public bool Tier2Enabled { get; set; } = false;
+    public bool Tier2ChecksumGuard { get; set; } = true;
+    public bool Tier2DynamicAiSleep { get; set; } = true;
+    public int Tier2AiSleepDivisor { get; set; } = 4;
+    public int Tier2AiSleepWakeDays { get; set; } = 14;
+    public int Tier2AiStrategySleep { get; set; } = 1;
+    public int Tier2DefinesPreset { get; set; } = 1;
+    public int Tier2SupplyIntervalHours { get; set; } = 4;
+
+    public Tier2BreakingConfig ToTier2Config() => new Tier2BreakingConfig
+    {
+        Enabled = Tier2Enabled,
+        ChecksumGuard = Tier2ChecksumGuard,
+        DynamicAiSleep = Tier2DynamicAiSleep,
+        AiSleepDivisor = Tier2AiSleepDivisor,
+        AiSleepWakeDays = Tier2AiSleepWakeDays,
+        AiStrategySleep = Tier2AiStrategySleep,
+        DefinesPreset = Tier2DefinesPreset,
+        SupplyIntervalHours = Tier2SupplyIntervalHours
+    }.Normalize();
     public string? LocalDllDirectory { get; set; }
     public string ManifestUrl { get; set; } = DefaultManifestUrl;
     public string CoreVersionTag { get; set; } = DefaultCoreVersionTag;

@@ -5,6 +5,7 @@ namespace hoi4_save {
 
 struct SaveAccelConfig {
     bool   async_save_spool          = true;    // Background atomic disk commit for local .hoi4 saves via AsyncCommitSpool
+    bool   enable_tier2_vfs          = false;   // Also install PhysFS read-overlay hooks for Tier 2 virtual defines & checksum guard
     bool (*is_mp_active_fn)() noexcept = nullptr; // Optional MP transfer active probe (bypasses async spool during Hotjoin)
 };
 

@@ -112,7 +112,7 @@
                     CornerRadius="8"
                     Padding="8,6"
                     Visibility="{Binding HasMissingMods, Converter={StaticResource BoolToVis}}">
-                <ScrollViewer MaxHeight="104" VerticalScrollBarVisibility="Auto">
+                <ScrollViewer Background="Transparent" MaxHeight="104" VerticalScrollBarVisibility="Auto">
                     <ItemsControl ItemsSource="{Binding MissingMods}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>

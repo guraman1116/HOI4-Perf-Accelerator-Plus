@@ -15,6 +15,8 @@ using Wpf.Ui.Controls;
 
 namespace Hoi4MpLauncher.App.ViewModels;
 
+public sealed record OptionChoice<T>(T Value, string Label);
+
 public sealed partial class PresetItemViewModel : ObservableObject
 {
     public LaunchProfile Profile { get; }
@@ -148,8 +150,71 @@ public sealed partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool _zstdPayloadEnabled = true;
     [ObservableProperty] private bool _isLowSpecRecommended;
 
+    // Tier 2 Breaking Logic & Compatibility Options (all OFF by default)
+    [ObservableProperty] private bool _tier2Enabled;
+    [ObservableProperty] private bool _tier2ChecksumGuard = true;
+    [ObservableProperty] private bool _tier2DynamicAiSleep = true;
+    [ObservableProperty] private int _tier2AiSleepDivisor = 4;
+    [ObservableProperty] private int _tier2AiSleepWakeDays = 14;
+    [ObservableProperty] private int _tier2AiStrategySleep = 1;
+    [ObservableProperty] private int _tier2DefinesPreset = 1;
+    [ObservableProperty] private int _tier2SupplyIntervalHours = 4;
+
+    public IReadOnlyList<OptionChoice<int>> AiSleepDivisorChoices { get; } =
+    [
+        new(2, "1/2 (軽め)"),
+        new(4, "1/4 (推奨)"),
+        new(6, "1/6 (強め)"),
+        new(8, "1/8 (最大)")
+    ];
+
+    public IReadOnlyList<OptionChoice<int>> AiStrategySleepChoices { get; } =
+    [
+        new(0, "OFF (バニラ)"),
+        new(1, "平和小国の軍事停止 (推奨)"),
+        new(2, "+ 平時大国の移動抑制")
+    ];
+
+    public IReadOnlyList<OptionChoice<int>> DefinesPresetChoices { get; } =
+    [
+        new(0, "OFF (バニラ)"),
+        new(1, "バランス (推奨)"),
+        new(2, "積極的 (高速重視)")
+    ];
+
+    public IReadOnlyList<OptionChoice<int>> SupplyIntervalChoices { get; } =
+    [
+        new(1, "1時間 (バニラ)"),
+        new(2, "2時間"),
+        new(4, "4時間 (推奨)"),
+        new(6, "6時間"),
+        new(12, "12時間")
+    ];
+
     public bool IsAccelOptionsEnabled => SelectedPreset is not null && !SelectedPreset.IsCleanMode;
     public bool IsZstdToggleEnabled => IsAccelOptionsEnabled;
+    public bool IsTier2SubOptionsEnabled => IsAccelOptionsEnabled && Tier2Enabled;
+    public bool IsTier2AiSleepSubEnabled => IsTier2SubOptionsEnabled && Tier2DynamicAiSleep;
+
+    public Tier2BreakingConfig CurrentTier2Config => IsAccelOptionsEnabled
+        ? new Tier2BreakingConfig
+        {
+            Enabled = Tier2Enabled,
+            ChecksumGuard = Tier2ChecksumGuard,
+            DynamicAiSleep = Tier2DynamicAiSleep,
+            AiSleepDivisor = Tier2AiSleepDivisor,
+            AiSleepWakeDays = Tier2AiSleepWakeDays,
+            AiStrategySleep = Tier2AiStrategySleep,
+            DefinesPreset = Tier2DefinesPreset,
+            SupplyIntervalHours = Tier2SupplyIntervalHours
+        }.Normalize()
+        : Tier2BreakingConfig.Disabled;
+
+    public bool IsTier2Active => CurrentTier2Config.IsAnyBreakingActive;
+    public string Tier2ConfigHashHex => CurrentTier2Config.ComputeConfigHashHex();
+    public string Tier2BadgeText => IsTier2Active
+        ? $"ON · #{Tier2ConfigHashHex}"
+        : "OFF (バニラ互換)";
 
     partial void OnSyncStatusTextChanged(string value) => OnPropertyChanged(nameof(VersionTooltipText));
 
@@ -157,6 +222,8 @@ public sealed partial class MainViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(IsAccelOptionsEnabled));
         OnPropertyChanged(nameof(IsZstdToggleEnabled));
+        OnPropertyChanged(nameof(IsTier2SubOptionsEnabled));
+        OnPropertyChanged(nameof(IsTier2AiSleepSubEnabled));
         OnPropertyChanged(nameof(LaunchTooltipText));
         NotifyCompatibilityPropertiesChanged();
         if (!_isInitializing && value is not null)
@@ -195,6 +262,28 @@ public sealed partial class MainViewModel : ObservableObject
         if (!_isInitializing)
         {
             _settings.ZstdPayloadEnabled = value;
+            _settingsStore.Save(_settings);
+        }
+    }
+
+    partial void OnTier2EnabledChanged(bool value) => HandleTier2Changed(() => _settings.Tier2Enabled = value);
+    partial void OnTier2ChecksumGuardChanged(bool value) => HandleTier2Changed(() => _settings.Tier2ChecksumGuard = value);
+    partial void OnTier2DynamicAiSleepChanged(bool value) => HandleTier2Changed(() => _settings.Tier2DynamicAiSleep = value);
+    partial void OnTier2AiSleepDivisorChanged(int value) => HandleTier2Changed(() => _settings.Tier2AiSleepDivisor = value);
+    partial void OnTier2AiSleepWakeDaysChanged(int value) => HandleTier2Changed(() => _settings.Tier2AiSleepWakeDays = value);
+    partial void OnTier2AiStrategySleepChanged(int value) => HandleTier2Changed(() => _settings.Tier2AiStrategySleep = value);
+    partial void OnTier2DefinesPresetChanged(int value) => HandleTier2Changed(() => _settings.Tier2DefinesPreset = value);
+    partial void OnTier2SupplyIntervalHoursChanged(int value) => HandleTier2Changed(() => _settings.Tier2SupplyIntervalHours = value);
+
+    private void HandleTier2Changed(Action applyToSettings)
+    {
+        OnPropertyChanged(nameof(IsTier2SubOptionsEnabled));
+        OnPropertyChanged(nameof(IsTier2AiSleepSubEnabled));
+        OnPropertyChanged(nameof(LaunchTooltipText));
+        NotifyCompatibilityPropertiesChanged();
+        if (!_isInitializing)
+        {
+            applyToSettings();
             _settingsStore.Save(_settings);
         }
     }
@@ -287,9 +376,12 @@ public sealed partial class MainViewModel : ObservableObject
         }
     }
 
-    public bool IsVanillaMpCompatible => SelectedPreset is null || SelectedPreset.IsCleanMode || !ZstdPayloadEnabled;
+    public bool IsVanillaMpCompatible =>
+        SelectedPreset is null || SelectedPreset.IsCleanMode || (!ZstdPayloadEnabled && !IsTier2Active);
     public bool IsVanillaMpIncompatible => !IsVanillaMpCompatible;
-    public string VanillaCompatibilityLabel => IsVanillaMpCompatible ? "バニラMP互換" : "バニラMP非互換";
+    public string VanillaCompatibilityLabel => IsVanillaMpCompatible
+        ? "バニラMP互換"
+        : (IsTier2Active ? $"バニラ非互換 · T2 #{Tier2ConfigHashHex}" : "バニラMP非互換");
 
     public string VanillaCompatibilityTooltipText
     {
@@ -301,31 +393,39 @@ public sealed partial class MainViewModel : ObservableObject
             string statusLine;
             string presetDetail;
             string zstdDetail;
+            string tier2Detail;
 
             if (isClean)
             {
                 statusLine = "完全バニラとの MP 互換性: 互換（完全バニラ）";
                 presetDetail = $"プリセット: {presetName}（DLL 未ロード / mode=clean）";
                 zstdDetail = "セーブ転送 Zstd 圧縮: 無効";
+                tier2Detail = "破壊的最適化 (Tier 2): 無効";
             }
-            else if (!ZstdPayloadEnabled)
+            else if (IsVanillaMpCompatible)
             {
                 statusLine = "完全バニラとの MP 互換性: 互換";
                 presetDetail = $"プリセット: {BuildActiveOptionSummary(presetName)}（プロトコル互換）";
                 zstdDetail = "セーブ転送 Zstd 圧縮: OFF（未導入プレイヤーと接続可能）";
+                tier2Detail = "破壊的最適化 (Tier 2): OFF（100% バニラチェックサム）";
             }
             else
             {
-                statusLine = "完全バニラとの MP 互換性: 非互換（未導入プレイヤー不可）";
+                statusLine = "完全バニラとの MP 互換性: 非互換（参加者全員の同一設定が必要）";
                 presetDetail = $"プリセット: {BuildActiveOptionSummary(presetName)}（加速有効）";
-                zstdDetail = "セーブ転送 Zstd 圧縮: ON（未導入プレイヤーと遊ぶ場合は OFF）";
+                zstdDetail = ZstdPayloadEnabled
+                    ? "セーブ転送 Zstd 圧縮: ON（未導入プレイヤー不可）"
+                    : "セーブ転送 Zstd 圧縮: OFF";
+                tier2Detail = IsTier2Active
+                    ? $"破壊的最適化 (Tier 2): ON (#{Tier2ConfigHashHex} / ガード={(Tier2ChecksumGuard ? "ON" : "OFF")})"
+                    : "破壊的最適化 (Tier 2): OFF";
             }
 
             string modDetail = CurrentMods.Count > 0
                 ? $"有効な Mod: {CurrentMods.Count} 件（Mod 構成は参加者間で一致が必要）"
                 : "有効な Mod: 0 件";
 
-            return $"{statusLine}\n・{presetDetail}\n・{zstdDetail}\n・{modDetail}";
+            return $"{statusLine}\n・{presetDetail}\n・{zstdDetail}\n・{tier2Detail}\n・{modDetail}";
         }
     }
 
@@ -339,12 +439,35 @@ public sealed partial class MainViewModel : ObservableObject
                 return $"Steam 経由で HOI4 を起動\nプリセット: {presetName}\nオプション: 無効（完全バニラ）";
             }
 
+            string t2Line = IsTier2Active
+                ? $"破壊的最適化: ON (#{Tier2ConfigHashHex} / AI Sleep={(Tier2DynamicAiSleep ? $"1/{Tier2AiSleepDivisor}" : "OFF")} / 仮想Strategy={Tier2AiStrategySleep} / Defines={Tier2DefinesPreset} / 補給={Tier2SupplyIntervalHours}h)"
+                : "破壊的最適化: OFF";
+
             return $"Steam 経由で HOI4 を起動\n" +
                    $"プリセット: {presetName}\n" +
                    $"処理負荷軽減: {(LowSpecRescueEnabled ? "ON" : "OFF")} / 回線安定化: {(NetworkStabilizeEnabled ? "ON" : "OFF")}\n" +
-                   $"セーブ転送 Zstd 圧縮: {(ZstdPayloadEnabled ? "ON" : "OFF")}";
+                   $"セーブ転送 Zstd 圧縮: {(ZstdPayloadEnabled ? "ON" : "OFF")}\n" +
+                   t2Line;
         }
     }
+
+    public string Tier2MasterTooltipText =>
+        "ゲームロジック・バニラ互換性を変える高効果な軽量化オプション群を有効化します。\nマルチプレイでは参加者全員のハッシュ (#XXXXXXXX) を一致させる必要があります。";
+
+    public string Tier2ChecksumGuardTooltipText =>
+        "有効な破壊的設定のハッシュを仮想 Defines (zz_hpa_tier2.lua / CHECKSUM_SALT) へ自動混入します。\n設定ズレがある参加者をマルチロビーの時点で確実に弾き、プレイ途中の OOS を防ぎます。";
+
+    public string Tier2AiSleepTooltipText =>
+        "非主要国かつ平時の AI 小国を、世界全体の戦争状況に応じて動的に間引き実行します（100% 決定論的）。\n主要国・人間プレイヤー・交戦国は常時 100% 実行され、参戦した瞬間に即座に通常復帰します（終戦後 14 日間の復帰猶予付き）。";
+
+    public string Tier2AiStrategyTooltipText =>
+        "仮想 AI Strategy (common/ai_strategy/zz_hpa_tier2_ai_sleep.txt) をメモリ上から注入します。\n工場建設・研究・NF・貿易などの内政は通常通り動かしつつ、平和な小国の部隊移動・前線再配置・駐屯・師団スパムを停止します（開戦と同時に即解除）。\n「+ 平時大国の移動抑制」では世界緊張度 25% 未満の平時大国の部隊移動も抑制します。";
+
+    public string Tier2DefinesTooltipText =>
+        "実ファイルを書き換えずメモリ上で Defines を上書きし、AI の師団スパム上限・小規模レンドリース・遠征軍・AI再評価間隔・MPラグ減速猶予を最適化します。";
+
+    public string Tier2SupplyTooltipText =>
+        "補給システム (UpdateSupply) の増分更新を N 時間おきに決定論的間引きします。\nフル再計算や領土変更・平和会議直後は自動的に即時更新されます。";
 
     public string LowSpecTooltipText =>
         "非操作時の描画を 30fps に抑えつつ入力時は即 60fps 復帰し、CPU 負荷上昇時（Duty 45%〜）に段階的な救済と 3D アニメ間引きを行います。\n低〜中スペック環境・処理落ち対策向け。";
@@ -408,6 +531,14 @@ public sealed partial class MainViewModel : ObservableObject
                 ? LauncherSettings.DefaultManifestUrl
                 : _settings.ManifestUrl;
             ZstdPayloadEnabled = _settings.ZstdPayloadEnabled;
+            Tier2Enabled = _settings.Tier2Enabled;
+            Tier2ChecksumGuard = _settings.Tier2ChecksumGuard;
+            Tier2DynamicAiSleep = _settings.Tier2DynamicAiSleep;
+            Tier2AiSleepDivisor = _settings.Tier2AiSleepDivisor;
+            Tier2AiSleepWakeDays = _settings.Tier2AiSleepWakeDays;
+            Tier2AiStrategySleep = _settings.Tier2AiStrategySleep;
+            Tier2DefinesPreset = _settings.Tier2DefinesPreset;
+            Tier2SupplyIntervalHours = _settings.Tier2SupplyIntervalHours;
 
             // 1. Hardware diagnosis
             var hw = _hardwareInspector.Inspect();
@@ -500,6 +631,10 @@ public sealed partial class MainViewModel : ObservableObject
 
     private void NotifyCompatibilityPropertiesChanged()
     {
+        OnPropertyChanged(nameof(CurrentTier2Config));
+        OnPropertyChanged(nameof(IsTier2Active));
+        OnPropertyChanged(nameof(Tier2ConfigHashHex));
+        OnPropertyChanged(nameof(Tier2BadgeText));
         OnPropertyChanged(nameof(IsVanillaMpCompatible));
         OnPropertyChanged(nameof(IsVanillaMpIncompatible));
         OnPropertyChanged(nameof(VanillaCompatibilityLabel));
@@ -624,7 +759,8 @@ public sealed partial class MainViewModel : ObservableObject
         var profile = LaunchProfile.Compose(
             SelectedPreset.Profile,
             LowSpecRescueEnabled,
-            NetworkStabilizeEnabled);
+            NetworkStabilizeEnabled,
+            CurrentTier2Config);
 
         // Deploy managed proxy & plugin DLLs if source DLLs are present
         string srcVer = Path.Combine(LocalDllDirectory, "version.dll");
@@ -1065,6 +1201,14 @@ public sealed partial class MainViewModel : ObservableObject
         Notify("設定を保存しました。", InfoBarSeverity.Success);
     }
 
+    [RelayCommand]
+    private void CopyTier2Hash()
+    {
+        string text = IsTier2Active ? $"T2 #{Tier2ConfigHashHex}" : "T2 OFF";
+        CopyToClipboardAction?.Invoke(text);
+        Notify($"破壊的設定ハッシュ ({text}) をコピーしました。", InfoBarSeverity.Success);
+    }
+
     private void SaveCurrentSettings()
     {
         _settings.ManualHoi4Directory = string.IsNullOrWhiteSpace(Hoi4Directory) ? null : Hoi4Directory.Trim();
@@ -1074,6 +1218,14 @@ public sealed partial class MainViewModel : ObservableObject
         _settings.LowSpecRescueEnabled = LowSpecRescueEnabled;
         _settings.NetworkStabilizeEnabled = NetworkStabilizeEnabled;
         _settings.ZstdPayloadEnabled = ZstdPayloadEnabled;
+        _settings.Tier2Enabled = Tier2Enabled;
+        _settings.Tier2ChecksumGuard = Tier2ChecksumGuard;
+        _settings.Tier2DynamicAiSleep = Tier2DynamicAiSleep;
+        _settings.Tier2AiSleepDivisor = Tier2AiSleepDivisor;
+        _settings.Tier2AiSleepWakeDays = Tier2AiSleepWakeDays;
+        _settings.Tier2AiStrategySleep = Tier2AiStrategySleep;
+        _settings.Tier2DefinesPreset = Tier2DefinesPreset;
+        _settings.Tier2SupplyIntervalHours = Tier2SupplyIntervalHours;
         if (SelectedPreset is not null)
             _settings.SelectedPresetId = SelectedPreset.Id;
         _settingsStore.Save(_settings);

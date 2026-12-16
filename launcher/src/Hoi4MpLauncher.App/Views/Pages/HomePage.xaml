@@ -3,9 +3,14 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
       Title="ホーム"
-      Foreground="{DynamicResource TextFillColorPrimaryBrush}"
-      ScrollViewer.CanContentScroll="False">
-    <StackPanel VerticalAlignment="Top">
+      Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <ScrollViewer x:Name="HomeScrollViewer"
+                  Background="Transparent"
+                  VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  CanContentScroll="False"
+                  PanningMode="VerticalOnly">
+        <StackPanel Background="Transparent" VerticalAlignment="Top" Margin="0,2,8,12">
         <!-- Preset Header + Hover-only Hardware Diagnosis -->
         <DockPanel Margin="0,2,0,10">
             <ui:TextBlock DockPanel.Dock="Left"
@@ -36,7 +41,8 @@
                      SelectedItem="{Binding SelectedPreset, Mode=TwoWay}"
                      BorderThickness="0"
                      Background="Transparent"
-                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Disabled">
                 <ListBox.ItemContainerStyle>
                     <Style TargetType="ListBoxItem" BasedOn="{StaticResource WinUIListItemStyle}">
                         <Setter Property="ToolTip" Value="{Binding TooltipText}" />
@@ -167,5 +173,169 @@
                 </DockPanel>
             </StackPanel>
         </Border>
-    </StackPanel>
+
+        <!-- Tier 2 Breaking Logic & Compatibility Options (Collapsible CardExpander) -->
+        <ui:CardExpander Margin="0,14,0,8"
+                         Icon="{ui:SymbolIcon Flash20}"
+                         IsExpanded="{Binding Tier2Enabled, Mode=OneWay}"
+                         IsEnabled="{Binding IsAccelOptionsEnabled}">
+            <ui:CardExpander.Header>
+                <DockPanel LastChildFill="False">
+                    <TextBlock DockPanel.Dock="Left"
+                               Text="破壊的最適化（バニラ非互換）"
+                               FontSize="14"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                    <ui:Button DockPanel.Dock="Right"
+                               Appearance="Transparent"
+                               BorderThickness="0"
+                               Padding="6,2"
+                               Margin="0,0,8,0"
+                               Command="{Binding CopyTier2HashCommand}"
+                               ToolTip="クリックして設定ハッシュをコピー（参加者全員で一致させてください）">
+                        <TextBlock Text="{Binding Tier2BadgeText}"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Center" />
+                    </ui:Button>
+                </DockPanel>
+            </ui:CardExpander.Header>
+            <StackPanel Margin="4,4,4,4">
+                <!-- Master Toggle -->
+                <DockPanel Background="Transparent"
+                           Margin="10,8"
+                           ToolTip="{Binding Tier2MasterTooltipText}"
+                           ToolTipService.InitialShowDelay="200"
+                           ToolTipService.ShowDuration="15000">
+                    <ui:ToggleSwitch DockPanel.Dock="Right"
+                                     IsChecked="{Binding Tier2Enabled, Mode=TwoWay}"
+                                     VerticalAlignment="Center" />
+                    <TextBlock Text="破壊的最適化を有効化"
+                               FontSize="13.5"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                </DockPanel>
+
+                <Rectangle Height="1"
+                           Fill="{DynamicResource DividerStrokeColorDefaultBrush}"
+                           Margin="10,0" />
+
+                <!-- Sub-options (enabled only when Tier2Enabled is ON) -->
+                <StackPanel IsEnabled="{Binding IsTier2SubOptionsEnabled}">
+                    <!-- Checksum Injection Safety Guard -->
+                    <DockPanel Background="Transparent"
+                               Margin="10,8"
+                               ToolTip="{Binding Tier2ChecksumGuardTooltipText}"
+                               ToolTipService.InitialShowDelay="200"
+                               ToolTipService.ShowDuration="15000"
+                               ToolTipService.ShowOnDisabled="True">
+                        <ui:ToggleSwitch DockPanel.Dock="Right"
+                                         IsChecked="{Binding Tier2ChecksumGuard, Mode=TwoWay}"
+                                         VerticalAlignment="Center" />
+                        <TextBlock Text="チェックサム混入ガード（推奨）"
+                                   FontSize="13.5"
+                                   VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <Rectangle Height="1"
+                               Fill="{DynamicResource DividerStrokeColorDefaultBrush}"
+                               Margin="10,0" />
+
+                    <!-- Dynamic AI Sleep -->
+                    <DockPanel Background="Transparent"
+                               Margin="10,8"
+                               ToolTip="{Binding Tier2AiSleepTooltipText}"
+                               ToolTipService.InitialShowDelay="200"
+                               ToolTipService.ShowDuration="15000"
+                               ToolTipService.ShowOnDisabled="True">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <ComboBox Width="118"
+                                      Margin="0,0,10,0"
+                                      ItemsSource="{Binding AiSleepDivisorChoices}"
+                                      DisplayMemberPath="Label"
+                                      SelectedValuePath="Value"
+                                      SelectedValue="{Binding Tier2AiSleepDivisor, Mode=TwoWay}"
+                                      IsEnabled="{Binding IsTier2AiSleepSubEnabled}"
+                                      VerticalAlignment="Center" />
+                            <ui:ToggleSwitch IsChecked="{Binding Tier2DynamicAiSleep, Mode=TwoWay}"
+                                             VerticalAlignment="Center" />
+                        </StackPanel>
+                        <TextBlock Text="動的 AI Sleep（思考間引き）"
+                                   FontSize="13.5"
+                                   VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <Rectangle Height="1"
+                               Fill="{DynamicResource DividerStrokeColorDefaultBrush}"
+                               Margin="10,0" />
+
+                    <!-- Virtual AI Strategy Military Sleep (Domestic Economy Normal) -->
+                    <DockPanel Background="Transparent"
+                               Margin="10,8"
+                               ToolTip="{Binding Tier2AiStrategyTooltipText}"
+                               ToolTipService.InitialShowDelay="200"
+                               ToolTipService.ShowDuration="15000"
+                               ToolTipService.ShowOnDisabled="True">
+                        <ComboBox DockPanel.Dock="Right"
+                                  Width="196"
+                                  ItemsSource="{Binding AiStrategySleepChoices}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding Tier2AiStrategySleep, Mode=TwoWay}"
+                                  VerticalAlignment="Center" />
+                        <TextBlock Text="仮想 Strategy（内政維持・軍事停止）"
+                                   FontSize="13.5"
+                                   VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <Rectangle Height="1"
+                               Fill="{DynamicResource DividerStrokeColorDefaultBrush}"
+                               Margin="10,0" />
+
+                    <!-- Virtual Defines Overlay -->
+                    <DockPanel Background="Transparent"
+                               Margin="10,8"
+                               ToolTip="{Binding Tier2DefinesTooltipText}"
+                               ToolTipService.InitialShowDelay="200"
+                               ToolTipService.ShowDuration="15000"
+                               ToolTipService.ShowOnDisabled="True">
+                        <ComboBox DockPanel.Dock="Right"
+                                  Width="156"
+                                  ItemsSource="{Binding DefinesPresetChoices}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding Tier2DefinesPreset, Mode=TwoWay}"
+                                  VerticalAlignment="Center" />
+                        <TextBlock Text="仮想 Defines（AIスパム抑制）"
+                                   FontSize="13.5"
+                                   VerticalAlignment="Center" />
+                    </DockPanel>
+
+                    <Rectangle Height="1"
+                               Fill="{DynamicResource DividerStrokeColorDefaultBrush}"
+                               Margin="10,0" />
+
+                    <!-- Supply Update Decimation -->
+                    <DockPanel Background="Transparent"
+                               Margin="10,8"
+                               ToolTip="{Binding Tier2SupplyTooltipText}"
+                               ToolTipService.InitialShowDelay="200"
+                               ToolTipService.ShowDuration="15000"
+                               ToolTipService.ShowOnDisabled="True">
+                        <ComboBox DockPanel.Dock="Right"
+                                  Width="156"
+                                  ItemsSource="{Binding SupplyIntervalChoices}"
+                                  DisplayMemberPath="Label"
+                                  SelectedValuePath="Value"
+                                  SelectedValue="{Binding Tier2SupplyIntervalHours, Mode=TwoWay}"
+                                  VerticalAlignment="Center" />
+                        <TextBlock Text="補給システム更新間隔"
+                                   FontSize="13.5"
+                                   VerticalAlignment="Center" />
+                    </DockPanel>
+                </StackPanel>
+            </StackPanel>
+        </ui:CardExpander>
+        </StackPanel>
+    </ScrollViewer>
 </Page>

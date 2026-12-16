@@ -428,6 +428,7 @@ struct ResolvedSigs {
     uint32_t rva_is_neighbor_trig_eval   = 0; // CIsNeighborOfTrigger::v[22]
     uint32_t rva_has_war_with_trig_eval  = 0; // CHasWarWithTrigger::v[22]
     uint32_t rva_is_major_trig_eval      = 0; // CIsMajorTrigger::v[22]
+    uint32_t rva_is_ai_trig_eval         = 0; // CIsAITrigger::v[22] (Tier 2 Dynamic AI Sleep)
     uint32_t rva_has_gov_trig_eval       = 0; // CHasGovernmentTrigger::v[22]
     uint32_t rva_orig_tag_trig_eval      = 0; // COriginalTagTrigger::v[22]
     uint32_t rva_tag_trig_eval           = 0; // CTagTrigger::v[22]
@@ -626,6 +627,9 @@ struct ResolvedSigs {
     uint32_t rvm_tok_18                 = 0; // E3-1: ResolveVarMap scope-walk token -> +0x18 (0x2C94)
     uint32_t rvm_tok_28                 = 0; // E3-1: ResolveVarMap scope-walk token -> +0x28 (0x2C95)
     uint32_t sup_lambda_pm_mod_id       = 0; // E4-4d: Extracted modifier ID in 0x00F52110 (0x236)
+    uint32_t off_country_is_major       = 0; // Tier 2: CCountry -> uint8_t is_major (0x145A, 0-RVA from CIsMajorTrigger)
+    uint32_t off_gs_ai_flag_a           = 0; // Tier 2: CGameState -> CPdxArray<uint8_t> is_ai_capable (0x370, 0-RVA from CGameState::IsAI)
+    uint32_t off_gs_ai_flag_b           = 0; // Tier 2: CGameState -> CPdxArray<uint8_t> is_human_ctrl (0x388, 0-RVA from CGameState::IsAI)
 
     // Pre-computed safe prologue hook lengths (via sig_x64::AutoComputeNearLen)
     uint8_t  near_task_wait         = 0;

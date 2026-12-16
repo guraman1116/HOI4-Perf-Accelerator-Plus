@@ -22,13 +22,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 52u;
-constexpr uint32_t kRvaSlotCount = 563u;
-constexpr uint32_t kOffSlotCount = 28u;
+constexpr uint32_t kCacheVersion = 54u;
+constexpr uint32_t kRvaSlotCount = 564u;
+constexpr uint32_t kOffSlotCount = 31u;
 constexpr uint32_t kExtraBytes   = 336u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v53_wavee6_20261215";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v55_tier2_gsai_20261216";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -5230,6 +5230,7 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_mod_push_child);
     rvas.push_back(s.rva_mod_copy_scaled);
     rvas.push_back(s.rva_mod_children_resize);
+    rvas.push_back(s.rva_is_ai_trig_eval);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -5259,6 +5260,9 @@ void PackToVectors(const ResolvedSigs& s,
         s.rvm_tok_18,
         s.rvm_tok_28,
         s.sup_lambda_pm_mod_id,
+        s.off_country_is_major,
+        s.off_gs_ai_flag_a,
+        s.off_gs_ai_flag_b,
     };
     std::memset(extra, 0, kExtraBytes);
     extra[0] = s.near_task_wait;
@@ -6106,6 +6110,7 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_mod_push_child          = rvas[560];
     s.rva_mod_copy_scaled         = rvas[561];
     s.rva_mod_children_resize     = rvas[562];
+    s.rva_is_ai_trig_eval         = rvas[563];
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -6135,6 +6140,9 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rvm_tok_18                 = offs[25];
     s.rvm_tok_28                 = offs[26];
     s.sup_lambda_pm_mod_id       = offs[27];
+    s.off_country_is_major       = offs[28];
+    s.off_gs_ai_flag_a           = offs[29];
+    s.off_gs_ai_flag_b           = offs[30];
 
     s.near_task_wait         = extra[0];
     s.near_worker_entry      = extra[1];
@@ -8200,6 +8208,171 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
         out.rva_is_neighbor_trig_eval  = rtti_vslot(".?AVCIsNeighborOfTrigger@@", 22u);
         out.rva_has_war_with_trig_eval = rtti_vslot(".?AVCHasWarWithTrigger@@", 22u);
         out.rva_is_major_trig_eval     = rtti_vslot(".?AVCIsMajorTrigger@@", 22u);
+        out.rva_is_ai_trig_eval        = rtti_vslot(".?AVCIsAITrigger@@", 22u);
+        if (!out.rva_is_ai_trig_eval) {
+            out.rva_is_ai_trig_eval    = rtti_vslot(".?AVCIsAiTrigger@@", 22u);
+        }
+        auto extract_ctry_flag_off = [&](uint32_t fn_rva, bool allow_callee) -> uint32_t {
+            if (!fn_rva) return 0u;
+            const uint32_t sz = fn_size_of(fn_rva, 0x160u);
+            const uint8_t* p = pe.RvaToPtr(fn_rva, sz);
+            if (!p) return 0u;
+            auto scan_bytes = [&](const uint8_t* code, uint32_t len, bool require_after_ctry_call) -> uint32_t {
+                bool saw_ctry = !require_after_ctry_call;
+                uint32_t found = 0u;
+                uint32_t found_cnt = 0u;
+                for (uint32_t off = 0u; off < len;) {
+                    const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + off, len - off);
+                    if (ins.len == 0u || off + ins.len > len) break;
+                    if (ins.is_direct_call_rel32) {
+                        const uint32_t dst = static_cast<uint32_t>(
+                            static_cast<int64_t>(fn_rva + off + ins.len) + ins.rel32);
+                        if (dst == out.rva_tag_get_country || dst == out.rva_tag_get_country2) {
+                            saw_ctry = true;
+                        }
+                    } else if (saw_ctry && !ins.has_rip_rel && ins.disp_size == 4u &&
+                               ins.disp32 >= 0x80 && ins.disp32 <= 0x4000) {
+                        const uint8_t op = code[off + ins.opcode_off];
+                        const bool is_0f_map = (ins.opcode_off > 0u && code[off + ins.opcode_off - 1u] == 0x0Fu);
+                        const bool is_byte_op =
+                            (!is_0f_map && (op == 0x80u || op == 0x8Au || op == 0x38u || op == 0x3Au)) ||
+                            (is_0f_map && op == 0xB6u);
+                        if (is_byte_op) {
+                            const uint32_t cand = static_cast<uint32_t>(ins.disp32);
+                            if (found == 0u || found == cand) {
+                                found = cand;
+                                ++found_cnt;
+                            } else {
+                                return 0u; // Ambiguous multiple byte offsets -> fail closed
+                            }
+                        }
+                    }
+                    off += ins.len;
+                }
+                return (found_cnt >= 1u) ? found : 0u;
+            };
+            if (uint32_t d = scan_bytes(p, sz, out.rva_tag_get_country != 0u)) return d;
+            if (uint32_t d = scan_bytes(p, sz, false)) return d;
+            if (allow_callee) {
+                bool saw_ctry = (out.rva_tag_get_country == 0u);
+                uint32_t callee_off = 0u;
+                ForEachDecodedDirectCall(pe, fn_rva, p, sz, 0u, 1u, [&](uint32_t, uint32_t dst) {
+                    if (dst == out.rva_tag_get_country || dst == out.rva_tag_get_country2) {
+                        saw_ctry = true;
+                        return true;
+                    }
+                    if (saw_ctry && pe.IsTextRva(dst, 8u)) {
+                        const uint32_t csz = fn_size_of(dst, 0x60u);
+                        const uint8_t* cp = pe.RvaToPtr(dst, csz);
+                        if (cp) {
+                            const uint32_t d = scan_bytes(cp, csz, false);
+                            if (d) {
+                                callee_off = d;
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                });
+                return callee_off;
+            }
+            return 0u;
+        };
+        out.off_country_is_major = extract_ctry_flag_off(out.rva_is_major_trig_eval, true);
+        // Extract CGameState::IsAI's two adjacent CPdxArray<uint8_t> offsets (0x370 & 0x388) from CIsAITrigger::v[22].
+        // Pattern in CIsAITrigger::v[22]: `mov rcx, [g_gamestate]; lea rdx, [reg+8]; call CGameState::IsAI; ... test al, al`
+        // Pattern in CGameState::IsAI: `cmp dword ptr [reg + off_b + 0x0C], reg` ...
+        //                              `mov rax, [reg + off_a]; cmp byte ptr [rcx+rax], bl; je ...`
+        //                              `mov rax, [reg + off_b]; cmp byte ptr [rcx+rax], bl; jne ...`
+        // Helper that walks contiguous MSVC shrink-wrapped RUNTIME_FUNCTION chunks (next_begin == prev_end).
+        auto chained_fn_size_of = [&](uint32_t fn_rva, uint32_t max_sz) -> uint32_t {
+            uint32_t fb = 0u, fe = 0u;
+            if (!fn_rva || !pe.LookupFunction(fn_rva, fb, fe) || fe <= fn_rva) return max_sz;
+            uint32_t end = fe;
+            for (int hops = 0; hops < 16 && end - fn_rva < max_sz; ++hops) {
+                uint32_t nfb = 0u, nfe = 0u;
+                if (pe.LookupFunction(end, nfb, nfe) && nfb == end && nfe > end) {
+                    end = nfe;
+                } else {
+                    break;
+                }
+            }
+            return (end - fn_rva <= max_sz) ? (end - fn_rva) : max_sz;
+        };
+        if (out.rva_is_ai_trig_eval) {
+            const uint32_t ai_trig_sz = chained_fn_size_of(out.rva_is_ai_trig_eval, 0x300u);
+            const uint8_t* tp = pe.RvaToPtr(out.rva_is_ai_trig_eval, ai_trig_sz);
+            if (tp) {
+                uint32_t gs_is_ai_rva = 0u;
+                ForEachDecodedDirectCall(pe, out.rva_is_ai_trig_eval, tp, ai_trig_sz, 0u, 1u, [&](uint32_t call_off, uint32_t dst) {
+                    if (!pe.IsTextRva(dst, 0x40u)) return true;
+                    // Look within 16 bytes after the call for `test al, al` (84 C0)
+                    const uint32_t scan_end = (call_off + 24u < ai_trig_sz) ? (call_off + 24u) : ai_trig_sz;
+                    for (uint32_t k = call_off + 5u; k + 1u < scan_end; ++k) {
+                        if (tp[k] == 0x84u && tp[k + 1u] == 0xC0u) {
+                            gs_is_ai_rva = dst;
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+                if (gs_is_ai_rva) {
+                    const uint32_t csz = chained_fn_size_of(gs_is_ai_rva, 0x300u);
+                    const uint8_t* cp = pe.RvaToPtr(gs_is_ai_rva, csz);
+                    if (cp) {
+                        std::vector<uint32_t> cmp_size_offs;
+                        std::vector<uint32_t> arr_ptr_offs;
+                        for (uint32_t off = 0u; off < csz;) {
+                            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(cp + off, csz - off);
+                            if (ins.len == 0u || off + ins.len > csz) break;
+                            if (!ins.has_rip_rel && ins.disp_size == 4u &&
+                                ins.disp32 >= 0x100 && ins.disp32 <= 0x1000) {
+                                const uint8_t op = cp[off + ins.opcode_off];
+                                const bool is_0f_map = (ins.opcode_off > 0u && cp[off + ins.opcode_off - 1u] == 0x0Fu);
+                                if (!is_0f_map && (op == 0x39u || op == 0x3Bu)) {
+                                    cmp_size_offs.push_back(static_cast<uint32_t>(ins.disp32));
+                                } else if (!is_0f_map && op == 0x8Bu) {
+                                    // Check if followed within 16 bytes by a byte compare (0x38 or 0x80)
+                                    bool followed_by_byte_cmp = false;
+                                    uint32_t look = off + ins.len;
+                                    for (int steps = 0; steps < 4 && look < csz; ++steps) {
+                                        const sig_x64::InsnInfo ins2 = sig_x64::DecodeInsn(cp + look, csz - look);
+                                        if (ins2.len == 0u || look + ins2.len > csz) break;
+                                        const uint8_t op2 = cp[look + ins2.opcode_off];
+                                        const bool is_0f_2 = (ins2.opcode_off > 0u && cp[look + ins2.opcode_off - 1u] == 0x0Fu);
+                                        if (!is_0f_2 && (op2 == 0x38u || op2 == 0x80u)) {
+                                            followed_by_byte_cmp = true;
+                                            break;
+                                        }
+                                        look += ins2.len;
+                                    }
+                                    if (followed_by_byte_cmp) {
+                                        arr_ptr_offs.push_back(static_cast<uint32_t>(ins.disp32));
+                                    }
+                                }
+                            }
+                            off += ins.len;
+                        }
+                        // Find adjacent pair (off_a, off_b) with off_b == off_a + 0x18 and (off_b + 0x0C) in cmp_size_offs
+                        for (size_t i = 0u; i + 1u < arr_ptr_offs.size(); ++i) {
+                            const uint32_t a = arr_ptr_offs[i];
+                            const uint32_t b = arr_ptr_offs[i + 1u];
+                            if (b == a + 0x18u) {
+                                bool has_size_cmp = false;
+                                for (uint32_t so : cmp_size_offs) {
+                                    if (so == b + 0x0Cu) { has_size_cmp = true; break; }
+                                }
+                                if (has_size_cmp) {
+                                    out.off_gs_ai_flag_a = a;
+                                    out.off_gs_ai_flag_b = b;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         out.rva_has_gov_trig_eval      = rtti_vslot(".?AVCHasGovernmentTrigger@@", 22u);
         out.rva_orig_tag_trig_eval     = rtti_vslot(".?AVCOriginalTagTrigger@@", 22u);
         out.rva_tag_trig_eval          = rtti_vslot(".?AVCTagTrigger@@", 22u);

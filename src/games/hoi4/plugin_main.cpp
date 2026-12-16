@@ -13,6 +13,7 @@
 #include "hoi4_sim_accel.h"
 #include "hoi4_collapse_accel.h"
 #include "hoi4_kswi_jit.h"
+#include "hoi4_tier2.h"
 #include "hoi4_bench.h"
 #include "cpu_features.h"
 #include "os_tune.h"
@@ -351,9 +352,23 @@ void InitPlugin(HMODULE hMod) {
     st_cfg.vfs_cache              = g_startup_vfs_cache;
     const bool startup_ok = hoi4_startup::InitStartupAccel(hoi4_base, st_cfg);
 
+    // Tier 2 Breaking Logic & Compatibility Options (all OFF by default = 100% vanilla bit-exact)
+    hoi4_tier2::Tier2Config t2_cfg{};
+    t2_cfg.enabled               = GetPrivateProfileIntA("tier2_breaking", "tier2_enabled", 0, ini) != 0;
+    t2_cfg.checksum_guard        = GetPrivateProfileIntA("tier2_breaking", "tier2_checksum_guard", 1, ini) != 0;
+    t2_cfg.dynamic_ai_sleep      = GetPrivateProfileIntA("tier2_breaking", "tier2_dynamic_ai_sleep", 0, ini) != 0;
+    t2_cfg.ai_sleep_divisor      = static_cast<uint32_t>(GetPrivateProfileIntA("tier2_breaking", "tier2_ai_sleep_divisor", 4, ini));
+    t2_cfg.ai_sleep_wake_days    = static_cast<uint32_t>(GetPrivateProfileIntA("tier2_breaking", "tier2_ai_sleep_wake_days", 14, ini));
+    t2_cfg.ai_strategy_sleep     = static_cast<uint32_t>(GetPrivateProfileIntA("tier2_breaking", "tier2_ai_strategy_sleep", 0, ini));
+    t2_cfg.defines_preset        = static_cast<uint32_t>(GetPrivateProfileIntA("tier2_breaking", "tier2_defines_preset", 0, ini));
+    t2_cfg.supply_interval_hours = static_cast<uint32_t>(GetPrivateProfileIntA("tier2_breaking", "tier2_supply_interval_hours", 1, ini));
+    const bool tier2_ok = hoi4_tier2::InitTier2(hoi4_base, s, t2_cfg);
+
     // Zero-stutter asynchronous background save-commit pipeline (atomic temp + FlushFileBuffers + MoveFileExW)
+    // Also owns unified PhysFS export hooks so Tier 2 virtual defines overlay never double-hooks PhysFS.
     hoi4_save::SaveAccelConfig save_cfg{};
     save_cfg.async_save_spool = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
+    save_cfg.enable_tier2_vfs = hoi4_tier2::IsVfsOverlayActive();
     save_cfg.is_mp_active_fn  = &hoi4_frame::IsMpTransferRecentlyActive;
     const bool save_ok = hoi4_save::InitSaveAccel(hoi4_base, save_cfg);
 
@@ -527,7 +542,24 @@ void InitPlugin(HMODULE hMod) {
                 tp_ok ? 1 : 0, fg_ok ? 1 : 0, sim_ok ? 1 : 0, bench_ok ? 1 : 0,
                 s.struct_offsets_resolved, 6u,
                 hst.inline_near5_hooks, hst.inline_abs14_hooks, hst.code_bytes_patches, hst.pool_is_wx_sealed ? 1 : 0);
-    LogLine(msg);
+    const auto t2st = hoi4_tier2::GetTier2Stats();
+    if (tier2_ok || t2st.active) {
+        _snprintf_s(msg, sizeof(msg), _TRUNCATE,
+                    "[TIER2] BREAKING OPTIONS ACTIVE | hash=#%s | checksum_guard=%d vfs=%d | ai_sleep=%d(div=%u wake=%ud off_major=0x%X gs_ai=0x%X/0x%X) | ai_strat=%u | defines_preset=%u | supply_interval=%uh",
+                    t2st.config_hash_hex,
+                    t2st.checksum_guard_active ? 1 : 0,
+                    t2st.vfs_overlay_active ? 1 : 0,
+                    t2st.ai_sleep_active ? 1 : 0,
+                    t2st.ai_sleep_divisor,
+                    t2_cfg.Normalized().ai_sleep_wake_days,
+                    s.off_country_is_major,
+                    s.off_gs_ai_flag_a,
+                    s.off_gs_ai_flag_b,
+                    t2st.ai_strategy_sleep,
+                    t2st.defines_preset,
+                    t2st.supply_interval_hours);
+        LogLine(msg);
+    }
     eng::log::FlushAll();
 }
 
@@ -537,6 +569,7 @@ void ShutdownPlugin(bool process_terminating) {
         eng::log::NotifyProcessTerminating();
     }
     hoi4_save::ShutdownSaveAccel(process_terminating);
+    hoi4_tier2::ShutdownTier2();
     hoi4_mp::ShutdownMpAccel();
     hoi4_telemetry::FlushPendingWindow(hoi4_frame::NowMs());
     hoi4_bench::WriteSummaryReport(g_log_dir, g_pe_summary);

@@ -17,6 +17,7 @@
 #include "hoi4_render_accel.h"
 #include "hoi4_late_accel.h"
 #include "hoi4_lpt_sched.h"
+#include "hoi4_tier2.h"
 #include "hoi4_version.h"
 #include "hook_util.h"
 #include "slab_alloc.h"
@@ -294,6 +295,29 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(mp.zstd_compressed_xfers),
             static_cast<unsigned long long>(mp.zstd_decompressed_xfers),
             static_cast<double>(mp.zstd_bytes_saved) / (1024.0 * 1024.0));
+    const auto t2 = hoi4_tier2::GetTier2Stats();
+    fprintf(fp, "Tier2Brk  : active=%d hash=#%s guard=%d vfs=%d(enum=%llu open=%llu bytes=%llu) | ai_sleep=%d(res=%d div=%u eff_div=%u war_ctry=%u ticks=%llu exec=%llu skip_drowsy=%llu skip_deep=%llu) | ai_strat=%u | defines=%u | supply_int=%uh(run=%llu skip=%llu)\n",
+            t2.active ? 1 : 0,
+            t2.config_hash_hex,
+            t2.checksum_guard_active ? 1 : 0,
+            t2.vfs_overlay_active ? 1 : 0,
+            static_cast<unsigned long long>(t2.vfs_enum_injections),
+            static_cast<unsigned long long>(t2.vfs_virtual_opens),
+            static_cast<unsigned long long>(t2.vfs_virtual_bytes_read),
+            t2.ai_sleep_active ? 1 : 0,
+            t2.ai_sleep_resolved ? 1 : 0,
+            t2.ai_sleep_divisor,
+            t2.last_effective_deep_div,
+            t2.last_world_war_ctrys,
+            static_cast<unsigned long long>(t2.ai_ticks_total),
+            static_cast<unsigned long long>(t2.ai_items_executed),
+            static_cast<unsigned long long>(t2.ai_items_skipped_drowsy),
+            static_cast<unsigned long long>(t2.ai_items_skipped_deep),
+            t2.ai_strategy_sleep,
+            t2.defines_preset,
+            t2.supply_interval_hours,
+            static_cast<unsigned long long>(t2.supply_updates_run),
+            static_cast<unsigned long long>(t2.supply_updates_skipped));
     fprintf(fp, "SimAccel  : mod=%d arr8=%u varmap=%d/%d/%d sift=%d+%d air=%d sparse=%d leaf=%u frustum=%d script=%d trade=%d gauss=%u sup=%u w6=%u w7=%u w9=%u w10=%u w11=%u w12=%u w14=%u w15=%u w16_17=%u erms=%u w18_19=%u stubs=%u w20=%u w22=%u w23=%u w25=%u w26=%u w27=%u late=%u gui_null_rescued=%llu resets=%llu (0-atomic)\n",
             sim.mod_get_hooked ? 1 : 0,
             sim.array_insert_hooked,

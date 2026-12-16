@@ -5,6 +5,7 @@
 #include <intrin.h>
 
 #include "hoi4_supply_pwch.h"
+#include "hoi4_tier2.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
@@ -385,6 +386,9 @@ void RecordRebuiltHubRailDigest(int32_t prov_u, const uint8_t* inner_map) noexce
 }
 
 void __fastcall DetourUpdateSupply(uint8_t* supply_sys, uint8_t bIncremental) noexcept {
+    if (!hoi4_tier2::ShouldExecuteSupplyUpdate(bIncremental)) {
+        return;
+    }
     g_supply_tick_epoch.fetch_add(1u, std::memory_order_acq_rel);
     if (bIncremental == 0u) {
         g_supply_full_reset_epoch.fetch_add(1u, std::memory_order_acq_rel);

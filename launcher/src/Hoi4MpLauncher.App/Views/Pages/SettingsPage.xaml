@@ -4,9 +4,12 @@
       xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
       Title="設定"
       Foreground="{DynamicResource TextFillColorPrimaryBrush}">
-    <ScrollViewer VerticalScrollBarVisibility="Auto"
-                  HorizontalScrollBarVisibility="Disabled">
-        <StackPanel Margin="0,2,0,8">
+    <ScrollViewer Background="Transparent"
+                  VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled"
+                  CanContentScroll="False"
+                  PanningMode="VerticalOnly">
+        <StackPanel Background="Transparent" Margin="0,2,8,12">
             <ui:TextBlock Text="設定"
                           FontTypography="BodyStrong"
                           Margin="0,0,0,10" />

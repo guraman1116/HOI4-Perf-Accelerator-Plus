@@ -78,6 +78,7 @@ public sealed class IniGenerator
     {
         bool zstdEnabled = zstdPayloadOverride ?? profile.MpZstdPayload;
         if (profile.IsCleanMode) zstdEnabled = false;
+        var t2 = profile.IsCleanMode ? Tier2BreakingConfig.Disabled : profile.Tier2.Normalize();
 
         var sections = new List<(string Name, List<(string Key, string Value)> Entries)>
         {
@@ -164,7 +165,18 @@ public sealed class IniGenerator
                 ("entity_anim_interval_ms", IntStr(profile.EntityAnimIntervalMs)),
                 ("mp_govern_when_paused", Bool01(profile.MpGovernWhenPaused))
             ]),
-            ("sim_accel", SimAccelKeys.Select(k => (k, "1")).ToList())
+            ("sim_accel", SimAccelKeys.Select(k => (k, "1")).ToList()),
+            ("tier2_breaking",
+            [
+                ("tier2_enabled", Bool01(t2.Enabled && t2.IsAnyBreakingActive)),
+                ("tier2_checksum_guard", Bool01(t2.ChecksumGuard)),
+                ("tier2_dynamic_ai_sleep", Bool01(t2.Enabled && t2.DynamicAiSleep)),
+                ("tier2_ai_sleep_divisor", IntStr(t2.AiSleepDivisor)),
+                ("tier2_ai_sleep_wake_days", IntStr(t2.AiSleepWakeDays)),
+                ("tier2_ai_strategy_sleep", IntStr(t2.Enabled ? t2.AiStrategySleep : 0)),
+                ("tier2_defines_preset", IntStr(t2.Enabled ? t2.DefinesPreset : 0)),
+                ("tier2_supply_interval_hours", IntStr(t2.Enabled ? t2.SupplyIntervalHours : 1))
+            ])
         };
 
         if (overrides is not null)

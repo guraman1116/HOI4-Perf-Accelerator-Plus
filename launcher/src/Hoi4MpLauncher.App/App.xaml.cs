@@ -94,7 +94,7 @@ public partial class App : Application
             var baseProfile = string.Equals(settings.SelectedPresetId, PresetIds.VanillaClean, StringComparison.OrdinalIgnoreCase)
                 ? LaunchProfile.GetById(PresetIds.VanillaClean)
                 : LaunchProfile.GetById(PresetIds.MpStandard);
-            var profile = LaunchProfile.Compose(baseProfile, lowSpec, netStable);
+            var profile = LaunchProfile.Compose(baseProfile, lowSpec, netStable, settings.ToTier2Config());
 
             var locator = _services.GetRequiredService<SteamPathLocator>();
             var loc = locator.Locate(settings.ManualHoi4Directory);
