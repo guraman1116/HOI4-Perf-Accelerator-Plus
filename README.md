@@ -1,4 +1,4 @@
-# HOI4-Perf-Accelerator-Plus (`v1.2.0` Core + MP Launcher & Extensions)
+# HOI4-Perf-Accelerator-Plus (`v1.2.1` Core + MP Launcher & Extensions)
 
 **English** | [日本語 (MP Launcher ガイド)](README_JA.md) | [简体中文](README_CN.md)
 
@@ -20,7 +20,7 @@
 
 ---
 
-## Upstream Core Overview (`v1.2.0` / `1.20.1+ / 1.20.2+ x64`)
+## Upstream Core Overview (`v1.2.1` / `1.20.1+ / 1.20.2.1+ x64`)
 
 A native Windows x64 C++20 performance plugin for **Hearts of Iron IV `1.20.1+` (Windows x64 / Steam Proton — Steam and future x64 builds via 100% Pure 0-RVA dynamic semantic resolution)**.
 

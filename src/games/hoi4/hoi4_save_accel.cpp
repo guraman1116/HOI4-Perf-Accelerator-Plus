@@ -24,6 +24,7 @@ using FnPhysfsOpenWrite   = void*(__fastcall*)(const char* fname);
 using FnPhysfsWriteBytes  = int64_t(__fastcall*)(void* file, const void* buf, uint64_t len);
 using FnPhysfsWrite       = int64_t(__fastcall*)(void* file, const void* buf, uint32_t obj_sz, uint32_t obj_cnt);
 using FnPhysfsFlush       = int(__fastcall*)(void* file);
+using FnPhysfsSetBuffer   = int(__fastcall*)(void* file, uint64_t bufsize);
 using FnPhysfsTell        = int64_t(__fastcall*)(void* file);
 using FnPhysfsSeek        = int(__fastcall*)(void* file, uint64_t pos);
 using FnPhysfsFileLength  = int64_t(__fastcall*)(void* file);
@@ -68,6 +69,7 @@ FnPhysfsDoOpenWrite g_orig_do_open_write = nullptr;
 FnPhysfsWriteBytes  g_orig_write_bytes   = nullptr;
 FnPhysfsWrite       g_orig_write         = nullptr;
 FnPhysfsFlush       g_orig_flush         = nullptr;
+FnPhysfsSetBuffer   g_orig_set_buffer    = nullptr;
 FnPhysfsTell        g_orig_tell          = nullptr;
 FnPhysfsSeek        g_orig_seek          = nullptr;
 FnPhysfsFileLength  g_orig_file_length   = nullptr;
@@ -240,6 +242,12 @@ int __fastcall DetourPhysfsFlush(void* file) {
     if (hoi4_tier2::IsVirtualReadHandle(file)) return 1;
     if (g_spool.IsSpoolHandle(file)) return g_spool.FlushHandle(file);
     return g_orig_flush(file);
+}
+
+int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
+    if (hoi4_tier2::IsVirtualReadHandle(file)) return 1;
+    if (g_spool.IsSpoolHandle(file)) return g_spool.SetBufferHandle(file, bufsize);
+    return g_orig_set_buffer ? g_orig_set_buffer(file, bufsize) : 0;
 }
 
 int64_t __fastcall DetourPhysfsTell(void* file) {
@@ -488,6 +496,7 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
         sp_cfg.install_exit_process_barrier = true;
         sp_cfg.register_vfs_save_barrier    = true;
         sp_cfg.flush_before_open_write      = false;
+        sp_cfg.skip_set_buffer_hook         = cfg.skip_set_buffer_hook;
         sp_cfg.should_spool_path            = &IsLocalHoi4SavePath;
         sp_cfg.is_bypass_active             = cfg.is_mp_active_fn;
         return g_spool.InstallHooks(host_base, sp_cfg);
@@ -501,6 +510,7 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     void* p_write_bytes  = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_writeBytes",     "?PHYSFS_writeBytes@@");
     void* p_write        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_write",          "?PHYSFS_write@@");
     void* p_flush        = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_flush",          "?PHYSFS_flush@@");
+    void* p_set_buffer   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_setBuffer",      "?PHYSFS_setBuffer@@");
     void* p_tell         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_tell",           "?PHYSFS_tell@@");
     void* p_seek         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_seek",           "?PHYSFS_seek@@");
     void* p_file_len     = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_fileLength",     "?PHYSFS_fileLength@@");
@@ -553,6 +563,11 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
         } else ok = false;
         g_get_write_dir = reinterpret_cast<FnPhysfsGetWriteDir>(p_get_wdir);
         spool_ready = ok;
+    }
+
+    if (!cfg.skip_set_buffer_hook && p_set_buffer &&
+        InstallExportHook("PHYSFS_setBuffer(PhysfsLayer)", p_set_buffer, reinterpret_cast<void*>(&DetourPhysfsSetBuffer), &orig)) {
+        g_orig_set_buffer = reinterpret_cast<FnPhysfsSetBuffer>(orig); ++hooks;
     }
 
     if (p_tell && InstallExportHook("PHYSFS_tell(PhysfsLayer)", p_tell, reinterpret_cast<void*>(&DetourPhysfsTell), &orig)) {

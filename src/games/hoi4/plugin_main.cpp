@@ -21,6 +21,8 @@
 #include "compat_shield.h"
 #include "hook_util.h"
 #include "slab_alloc.h"
+#include "large_page_alloc.h"
+#include "mimalloc.h"
 #include "physfs_vfs_cache.h"
 #include "zlib_ng_bridge.h"
 #include "jit_x64.h"
@@ -326,6 +328,9 @@ void InitPlugin(HMODULE hMod) {
         bind.rva_iat_heap_free    = s.iat_heap_free;
         bind.rva_iat_heap_realloc = s.iat_heap_realloc;
         bind.rva_iat_heap_size    = s.iat_heap_size;
+        if (engine_core::TryEnableLockMemoryPrivilege()) {
+            mi_option_set(mi_option_allow_large_os_pages, 1);
+        }
         slab_ok = eng::slab::InitSlabAllocator(bind, log_path);
     }
 
@@ -397,9 +402,10 @@ void InitPlugin(HMODULE hMod) {
     // Zero-stutter asynchronous background save-commit pipeline (atomic temp + FlushFileBuffers + MoveFileExW)
     // Also owns unified PhysFS export hooks so Tier 2 virtual defines overlay never double-hooks PhysFS.
     hoi4_save::SaveAccelConfig save_cfg{};
-    save_cfg.async_save_spool = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
-    save_cfg.enable_tier2_vfs = hoi4_tier2::IsVfsOverlayActive();
-    save_cfg.is_mp_active_fn  = &hoi4_frame::IsMpTransferRecentlyActive;
+    save_cfg.async_save_spool     = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
+    save_cfg.enable_tier2_vfs     = hoi4_tier2::IsVfsOverlayActive();
+    save_cfg.skip_set_buffer_hook = startup_ok && st_cfg.physfs_adaptive_buffer;
+    save_cfg.is_mp_active_fn      = &hoi4_frame::IsMpTransferRecentlyActive;
     const bool save_ok = sub_disabled("save")
         ? false
         : hoi4_save::InitSaveAccel(hoi4_base, save_cfg);

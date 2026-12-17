@@ -18,6 +18,7 @@ struct KswiJitStats {
     uint64_t trade_coalesce_saved  = 0;
     uint64_t trade_coalesce_flushes = 0;
     uint64_t meta_scope_bypasses   = 0;
+    uint64_t l2_jit_reordered      = 0;
 };
 
 // Installs K-SWI FlagContainer, CHasIdeaTrigger SSE2, and S-FOLD Offsite Trade hooks,
@@ -83,5 +84,7 @@ void ShutdownKswiJit(bool process_terminating = false) noexcept;
 
 bool RunKswiJitUnitTests();
 bool RunL2JitTransientAbaRegressionTest();
+bool RunKswiPurityLatticeJitTest();
+bool RunKswiBoolDagFoldJitTest();
 
 } // namespace hoi4_accel

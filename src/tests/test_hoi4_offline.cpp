@@ -26,9 +26,13 @@
 #include "os_tune.h"
 #include "frame_governor_core.h"
 #include "physfs_vfs_cache.h"
+#include "physfs_async_save_spool.h"
 #include "waitpkg_wait.h"
 #include "shadow_soa.h"
 #include "vfs_dir_index.h"
+#include "block_cut_tree.h"
+#include "correlated_predicate_opt.h"
+#include "graph_coloring.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -1439,6 +1443,25 @@ bool RunAutoWildcardAndOverrideUnitTests() {
         return false;
     }
 
+    char all_kill_json[512]{};
+    _snprintf_s(all_kill_json, sizeof(all_kill_json), _TRUNCATE,
+                "{\"size_of_image\":%u,\"pe_sha256\":\"%s\",\"force_disable_subsystems\":[\"ALL\"]}",
+                fp.size_of_image, hdr_hex);
+    sig_engine::OverrideTable ov_all{};
+    if (!ov_all.ParseFromString(all_kill_json, std::strlen(all_kill_json), fp, &pe) ||
+        !ov_all.IsSubsystemForceDisabled("render") ||
+        !ov_all.IsSubsystemForceDisabled("supply")) {
+        printf("[FAIL] OverrideTable case-insensitive \"ALL\" kill-switch failed\n");
+        return false;
+    }
+    hoi4_sigs::ApplyHoi4OverrideTable(pe, ov_all, s);
+    if (!hoi4_sigs::IsSubsystemForceDisabled("all") ||
+        !hoi4_sigs::IsSubsystemForceDisabled("render") ||
+        !hoi4_sigs::IsSubsystemForceDisabled("supply")) {
+        printf("[FAIL] hoi4_sigs::IsSubsystemForceDisabled case-insensitive \"ALL\" kill-switch failed\n");
+        return false;
+    }
+
     sig_engine::OverrideTable empty_ov{};
     hoi4_sigs::ApplyHoi4OverrideTable(pe, empty_ov, s);
     if (hoi4_sigs::IsSubsystemForceDisabled("supply")) {
@@ -1447,6 +1470,194 @@ bool RunAutoWildcardAndOverrideUnitTests() {
     }
 
     printf("[PASS] sig_engine AutoWildcard fallback (rescue + ambiguity reject) & OverrideTable (sym/off/disable + PE fingerprint guard) unit tests\n");
+    return true;
+}
+
+bool RunCombinatorialAlgoCoreUnitTests() {
+    if (!hoi4_accel::RunKswiPurityLatticeJitTest()) {
+        printf("[FAIL] HOI4 K-SWI L2 JIT Purity-Lattice SOS DP parity/barrier test failed!\n");
+        return false;
+    }
+    if (!hoi4_accel::RunKswiBoolDagFoldJitTest()) {
+        printf("[FAIL] HOI4 K-SWI L2 JIT nested Bool-DAG flatten/dedup/barrier test failed!\n");
+        return false;
+    }
+
+    {
+        uint64_t samples[100]{};
+        for (uint32_t t = 0u; t < 100u; ++t) {
+            uint64_t m = 0ULL;
+            if (t < 90u) m |= 1ULL << 0;
+            if (t < 10u) m |= 1ULL << 1;
+            if (t < 95u) m |= 1ULL << 2; // barrier
+            if (t < 85u) m |= 1ULL << 3;
+            if (t < 15u) m |= 1ULL << 4;
+            samples[t] = m;
+        }
+        const algo_core::PredicatePurity purity[5] = {
+            algo_core::PredicatePurity::P0_StrictPure,
+            algo_core::PredicatePurity::P0_StrictPure,
+            algo_core::PredicatePurity::P2_TempWriteBarrier,
+            algo_core::PredicatePurity::P0_StrictPure,
+            algo_core::PredicatePurity::P0_StrictPure
+        };
+        const uint32_t weights[5] = { 24u, 6u, 16u, 10u, 4u };
+        uint32_t order[5]{};
+        if (!algo_core::ScheduleConjunctionWithPurityLattice(5u, purity, nullptr, samples, 100u, weights, order, 0u)) {
+            printf("[FAIL] ScheduleConjunctionWithPurityLattice returned false\n");
+            return false;
+        }
+        if (order[0] != 1u || order[1] != 0u || order[2] != 2u || order[3] != 4u || order[4] != 3u) {
+            printf("[FAIL] ScheduleConjunctionWithPurityLattice order=[%u,%u,%u,%u,%u] expected [1,0,2,4,3]\n",
+                   order[0], order[1], order[2], order[3], order[4]);
+            return false;
+        }
+        auto eval_cost = [&](const uint32_t ord[5]) -> uint64_t {
+            uint64_t c = 0ULL;
+            for (uint32_t t = 0u; t < 100u; ++t) {
+                for (uint32_t k = 0u; k < 5u; ++k) {
+                    const uint32_t idx = ord[k];
+                    c += weights[idx];
+                    if (((samples[t] >> idx) & 1ULL) == 0ULL) break;
+                }
+            }
+            return c;
+        };
+        const uint32_t orig_ord[5] = { 0u, 1u, 2u, 3u, 4u };
+        if (eval_cost(order) >= eval_cost(orig_ord)) {
+            printf("[FAIL] Expected-eval cost did not decrease (%llu vs %llu)\n",
+                   static_cast<unsigned long long>(eval_cost(order)),
+                   static_cast<unsigned long long>(eval_cost(orig_ord)));
+            return false;
+        }
+
+        uint32_t dp_order[3]{};
+        const uint32_t dp_w[3] = { 12u, 12u, 3u };
+        uint64_t dp_samples[64]{};
+        for (uint32_t t = 0u; t < 64u; ++t) {
+            uint64_t m = 0ULL;
+            if (t < 60u) m |= 1ULL << 0;
+            if (t < 4u)  m |= 1ULL << 1;
+            if (t < 60u) m |= 1ULL << 2;
+            dp_samples[t] = m;
+        }
+        if (!algo_core::SolveExactConjunctionDP(3u, dp_samples, 64u, dp_w, dp_order, 0u)) {
+            printf("[FAIL] SolveExactConjunctionDP returned false\n");
+            return false;
+        }
+        if (dp_order[0] != 2u && dp_order[0] != 1u) {
+            printf("[FAIL] SolveExactConjunctionDP unexpected first predicate %u\n", dp_order[0]);
+            return false;
+        }
+    }
+
+    // Synthetic 2-theater rail CSR: cycle {0,1,2,3} joined via articulation hub 3 -> bridge (3,4) -> cycle {4,5,6,7} + pendant 8
+    {
+        constexpr int32_t kN = 9;
+        const int32_t row_ptr[kN + 1] = { 0, 2, 4, 6, 9, 12, 14, 16, 19, 20 };
+        const int32_t col_idx[20] = {
+            1, 3,       // 0
+            0, 2,       // 1
+            1, 3,       // 2
+            0, 2, 4,    // 3 (articulation hub)
+            3, 5, 7,    // 4 (articulation hub)
+            4, 6,       // 5
+            5, 7,       // 6
+            4, 6, 8,    // 7 (articulation to pendant 8)
+            7           // 8 (pendant spur)
+        };
+
+        algo_core::BlockCutTree<> bct;
+        bct.Build(kN, row_ptr, col_idx);
+        if (bct.NumComponents() != 1 ||
+            !bct.IsArticulation(3) || !bct.IsArticulation(4) || !bct.IsArticulation(7) ||
+            bct.IsArticulation(0) || bct.IsArticulation(1) || bct.IsArticulation(5) || bct.IsArticulation(8) ||
+            bct.IsCoreVertex(8) || !bct.IsCoreVertex(0) || bct.CoreRoot(8) != 7 || bct.PendantDist(8) != 1) {
+            printf("[FAIL] BlockCutTree structural invariants failed (art=%d bcc=%d)\n",
+                   bct.NumArticulations(), bct.NumBcc());
+            return false;
+        }
+        algo_core::BlockCutTree<>::ArtBitMask blocked{};
+        blocked.Set(static_cast<uint32_t>(bct.ArtId(3)));
+        if (!bct.IsSeparatedByBlockedArts(0, 5, blocked) ||
+            bct.IsSeparatedByBlockedArts(0, 2, blocked) ||
+            bct.IsSeparatedByBlockedArts(5, 6, blocked)) {
+            printf("[FAIL] BlockCutTree articulation separation query failed\n");
+            return false;
+        }
+
+        algo_core::GraphColoringResult d2_res;
+        algo_core::GraphColoringWorkspace d2_ws;
+        algo_core::ComputeDistance2Coloring(kN, row_ptr, col_idx, d2_res, d2_ws);
+        if (d2_res.num_colors <= 0 || !algo_core::VerifyDistance2Valid(kN, row_ptr, col_idx, d2_res)) {
+            printf("[FAIL] ComputeDistance2Coloring verification failed (colors=%d)\n", d2_res.num_colors);
+            return false;
+        }
+    }
+
+    printf("[PASS] Combinatorial algo_core tests (HOI4 L2 JIT Purity-Lattice SOS DP + Bool-DAG flatten/dedup/barrier + BlockCutTree + Distance2Coloring)\n");
+    return true;
+}
+
+bool RunPhysfsSpoolHandleApiUnitTest() {
+    wchar_t tmp_dir[MAX_PATH]{};
+    const DWORD dlen = GetTempPathW(MAX_PATH, tmp_dir);
+    if (dlen == 0u || dlen >= MAX_PATH - 64u) return false;
+
+    const int n = WideCharToMultiByte(CP_UTF8, 0, tmp_dir, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return false;
+    std::string tmp_dir_utf8(static_cast<size_t>(n - 1), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, tmp_dir, -1, tmp_dir_utf8.data(), n, nullptr, nullptr) != n) {
+        return false;
+    }
+
+    const std::string rel_name =
+        "hoi4_spool_api_test_" + std::to_string(GetCurrentProcessId()) + ".hoi4";
+    std::wstring target_path;
+    if (!ckit::save::PhysfsAsyncSaveSpool::NormalizeUtf8SavePathW(
+            tmp_dir_utf8.c_str(), rel_name.c_str(), target_path)) {
+        return false;
+    }
+    DeleteFileW(target_path.c_str());
+
+    ckit::save::PhysfsAsyncSaveSpool spool{4u};
+    if (ckit::save::PhysfsAsyncSaveSpool::IsActiveSpoolHandle(nullptr) ||
+        spool.SetBufferHandle(nullptr, 65536u) != 0 ||
+        spool.EofHandle(nullptr) != 1) {
+        printf("[FAIL] PhysfsAsyncSaveSpool null-handle guard failed\n");
+        return false;
+    }
+
+    void* h = spool.OpenSpoolHandle(tmp_dir_utf8.c_str(), rel_name.c_str());
+    if (!h || !spool.IsSpoolHandle(h) || ckit::save::PhysfsAsyncSaveSpool::IsActiveSpoolHandle(h)) {
+        printf("[FAIL] PhysfsAsyncSaveSpool OpenSpoolHandle/IsActiveSpoolHandle check failed\n");
+        if (h) spool.CloseSpoolHandle(h);
+        spool.FlushBarrier();
+        DeleteFileW(target_path.c_str());
+        return false;
+    }
+
+    static constexpr char kPayload[] = "HOI4txt\nspool_handle_api_check\n";
+    constexpr uint64_t kLen = sizeof(kPayload) - 1u;
+
+    const bool ok_open_eof  = (spool.EofHandle(h) == 1);
+    const bool ok_setbuf    = (spool.SetBufferHandle(h, 65536u) == 1) && (spool.SetBufferHandle(h, 0u) == 1);
+    const bool ok_write     = (spool.WriteBytes(h, kPayload, kLen) == static_cast<int64_t>(kLen));
+    const bool ok_end_eof   = (spool.EofHandle(h) == 1);
+    const bool ok_seek_mid  = (spool.SeekHandle(h, 0u) == 1) && (spool.EofHandle(h) == 0);
+    const bool ok_seek_end  = (spool.SeekHandle(h, kLen) == 1) && (spool.EofHandle(h) == 1);
+    const bool ok_close     = (spool.CloseSpoolHandle(h) == 1) && !spool.IsSpoolHandle(h);
+    const bool ok_after_cls = (spool.SetBufferHandle(h, 4096u) == 0) && (spool.EofHandle(h) == 1);
+
+    spool.FlushBarrier();
+    DeleteFileW(target_path.c_str());
+
+    if (!ok_open_eof || !ok_setbuf || !ok_write || !ok_end_eof ||
+        !ok_seek_mid || !ok_seek_end || !ok_close || !ok_after_cls) {
+        printf("[FAIL] PhysfsAsyncSaveSpool SetBufferHandle/EofHandle/IsActiveSpoolHandle invariant failed\n");
+        return false;
+    }
+    printf("[PASS] PhysfsAsyncSaveSpool SetBufferHandle/EofHandle/IsActiveSpoolHandle unit tests\n");
     return true;
 }
 
@@ -1487,6 +1698,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Module C K-SWI / Layer-2 W^X JIT / Idea SSE2 / S-FOLD Trade unit tests\n");
+    if (!RunCombinatorialAlgoCoreUnitTests()) return 1;
     if (!hoi4_accel::RunJzmcAccelUnitTests()) {
         printf("[FAIL] Module D J-ZMC / Zero-Alloc ScriptVar / StrHash / Trade BitMatrix unit tests failed!\n");
         return 1;
@@ -1578,6 +1790,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         printf("[PASS] Bug #2 SaveSpool FlushSaveSpoolBarrier drains queued async commits cleanly\n");
+
+        if (!RunPhysfsSpoolHandleApiUnitTest()) return 1;
 
         if (!hoi4_accel::RunL2JitTransientAbaRegressionTest()) {
             printf("[FAIL] Bug #3 Bool-Trigger L2 JIT transient ABA regression test failed!\n");

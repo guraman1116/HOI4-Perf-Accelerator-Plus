@@ -10026,7 +10026,8 @@ bool IsSubsystemForceDisabled(const char* subsystem_name) noexcept {
         return false;
     }
     for (const auto& name : g_override_disabled_subsystems) {
-        if (_stricmp(name.c_str(), subsystem_name) == 0) {
+        if (_stricmp(name.c_str(), "all") == 0 ||
+            _stricmp(name.c_str(), subsystem_name) == 0) {
             return true;
         }
     }
