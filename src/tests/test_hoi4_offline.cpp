@@ -24,6 +24,9 @@
 #include "waitpkg_wait.h"
 #include "shadow_soa.h"
 #include "vfs_dir_index.h"
+#include "block_cut_tree.h"
+#include "correlated_predicate_opt.h"
+#include "graph_coloring.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -517,6 +520,128 @@ bool RunAutoWildcardAndOverrideUnitTests() {
     return true;
 }
 
+bool RunCombinatorialAlgoCoreUnitTests() {
+    if (!hoi4_accel::RunKswiPurityLatticeJitTest()) {
+        printf("[FAIL] HOI4 K-SWI L2 JIT Purity-Lattice SOS DP parity/barrier test failed!\n");
+        return false;
+    }
+
+    {
+        uint64_t samples[100]{};
+        for (uint32_t t = 0u; t < 100u; ++t) {
+            uint64_t m = 0ULL;
+            if (t < 90u) m |= 1ULL << 0;
+            if (t < 10u) m |= 1ULL << 1;
+            if (t < 95u) m |= 1ULL << 2; // barrier
+            if (t < 85u) m |= 1ULL << 3;
+            if (t < 15u) m |= 1ULL << 4;
+            samples[t] = m;
+        }
+        const algo_core::PredicatePurity purity[5] = {
+            algo_core::PredicatePurity::P0_StrictPure,
+            algo_core::PredicatePurity::P0_StrictPure,
+            algo_core::PredicatePurity::P2_TempWriteBarrier,
+            algo_core::PredicatePurity::P0_StrictPure,
+            algo_core::PredicatePurity::P0_StrictPure
+        };
+        const uint32_t weights[5] = { 24u, 6u, 16u, 10u, 4u };
+        uint32_t order[5]{};
+        if (!algo_core::ScheduleConjunctionWithPurityLattice(5u, purity, nullptr, samples, 100u, weights, order, 0u)) {
+            printf("[FAIL] ScheduleConjunctionWithPurityLattice returned false\n");
+            return false;
+        }
+        if (order[0] != 1u || order[1] != 0u || order[2] != 2u || order[3] != 4u || order[4] != 3u) {
+            printf("[FAIL] ScheduleConjunctionWithPurityLattice order=[%u,%u,%u,%u,%u] expected [1,0,2,4,3]\n",
+                   order[0], order[1], order[2], order[3], order[4]);
+            return false;
+        }
+        auto eval_cost = [&](const uint32_t ord[5]) -> uint64_t {
+            uint64_t c = 0ULL;
+            for (uint32_t t = 0u; t < 100u; ++t) {
+                for (uint32_t k = 0u; k < 5u; ++k) {
+                    const uint32_t idx = ord[k];
+                    c += weights[idx];
+                    if (((samples[t] >> idx) & 1ULL) == 0ULL) break;
+                }
+            }
+            return c;
+        };
+        const uint32_t orig_ord[5] = { 0u, 1u, 2u, 3u, 4u };
+        if (eval_cost(order) >= eval_cost(orig_ord)) {
+            printf("[FAIL] Expected-eval cost did not decrease (%llu vs %llu)\n",
+                   static_cast<unsigned long long>(eval_cost(order)),
+                   static_cast<unsigned long long>(eval_cost(orig_ord)));
+            return false;
+        }
+
+        uint32_t dp_order[3]{};
+        const uint32_t dp_w[3] = { 12u, 12u, 3u };
+        uint64_t dp_samples[64]{};
+        for (uint32_t t = 0u; t < 64u; ++t) {
+            uint64_t m = 0ULL;
+            if (t < 60u) m |= 1ULL << 0;
+            if (t < 4u)  m |= 1ULL << 1;
+            if (t < 60u) m |= 1ULL << 2;
+            dp_samples[t] = m;
+        }
+        if (!algo_core::SolveExactConjunctionDP(3u, dp_samples, 64u, dp_w, dp_order, 0u)) {
+            printf("[FAIL] SolveExactConjunctionDP returned false\n");
+            return false;
+        }
+        if (dp_order[0] != 2u && dp_order[0] != 1u) {
+            printf("[FAIL] SolveExactConjunctionDP unexpected first predicate %u\n", dp_order[0]);
+            return false;
+        }
+    }
+
+    // Synthetic 2-theater rail CSR: cycle {0,1,2,3} joined via articulation hub 3 -> bridge (3,4) -> cycle {4,5,6,7} + pendant 8
+    {
+        constexpr int32_t kN = 9;
+        const int32_t row_ptr[kN + 1] = { 0, 2, 4, 6, 9, 12, 14, 16, 19, 20 };
+        const int32_t col_idx[20] = {
+            1, 3,       // 0
+            0, 2,       // 1
+            1, 3,       // 2
+            0, 2, 4,    // 3 (articulation hub)
+            3, 5, 7,    // 4 (articulation hub)
+            4, 6,       // 5
+            5, 7,       // 6
+            4, 6, 8,    // 7 (articulation to pendant 8)
+            7           // 8 (pendant spur)
+        };
+
+        algo_core::BlockCutTree<> bct;
+        bct.Build(kN, row_ptr, col_idx);
+        if (bct.NumComponents() != 1 ||
+            !bct.IsArticulation(3) || !bct.IsArticulation(4) || !bct.IsArticulation(7) ||
+            bct.IsArticulation(0) || bct.IsArticulation(1) || bct.IsArticulation(5) || bct.IsArticulation(8) ||
+            bct.IsCoreVertex(8) || !bct.IsCoreVertex(0) || bct.CoreRoot(8) != 7 || bct.PendantDist(8) != 1) {
+            printf("[FAIL] BlockCutTree structural invariants failed (art=%d bcc=%d)\n",
+                   bct.NumArticulations(), bct.NumBcc());
+            return false;
+        }
+        algo_core::BlockCutTree<>::ArtBitMask blocked{};
+        blocked.Set(static_cast<uint32_t>(bct.ArtId(3)));
+        if (!bct.IsSeparatedByBlockedArts(0, 5, blocked) ||
+            bct.IsSeparatedByBlockedArts(0, 2, blocked) ||
+            bct.IsSeparatedByBlockedArts(5, 6, blocked)) {
+            printf("[FAIL] BlockCutTree articulation separation query failed\n");
+            return false;
+        }
+
+        algo_core::GraphColoringResult d2_res;
+        algo_core::GraphColoringWorkspace d2_ws;
+        algo_core::ComputeDistance2Coloring(kN, row_ptr, col_idx, d2_res, d2_ws);
+        if (d2_res.num_colors <= 0 || !algo_core::VerifyDistance2Valid(kN, row_ptr, col_idx, d2_res)) {
+            printf("[FAIL] ComputeDistance2Coloring verification failed (colors=%d)\n", d2_res.num_colors);
+            return false;
+        }
+    }
+
+    printf("[PASS] Combinatorial algo_core tests (HOI4 L2 JIT Purity-Lattice SOS DP parity/barrier/eval-cost + BlockCutTree + Distance2Coloring)\n");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -548,6 +673,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     printf("[PASS] Module C K-SWI / Layer-2 W^X JIT / Idea SSE2 / S-FOLD Trade unit tests\n");
+    if (!RunCombinatorialAlgoCoreUnitTests()) return 1;
     if (!hoi4_accel::RunJzmcAccelUnitTests()) {
         printf("[FAIL] Module D J-ZMC / Zero-Alloc ScriptVar / StrHash / Trade BitMatrix unit tests failed!\n");
         return 1;

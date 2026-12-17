@@ -6,6 +6,7 @@
 
 #include "hoi4_kswi_jit.h"
 #include "hoi4_sigs.h"
+#include "correlated_predicate_opt.h"
 #include "flag_container_index.h"
 #include "hook_util.h"
 #include "sig_engine.h"
@@ -116,6 +117,7 @@ PaddedAtomic<uint64_t> g_flag_epoch{1u};
 PaddedAtomic<uint64_t> g_stat_l2_jit_hits{0u};
 PaddedAtomic<uint64_t> g_stat_l2_jit_compiled{0u};
 PaddedAtomic<uint64_t> g_stat_l2_jit_leaves_inlined{0u};
+PaddedAtomic<uint64_t> g_stat_l2_jit_reordered{0u};
 PaddedAtomic<uint64_t> g_stat_flag_kswi_hits{0u};
 PaddedAtomic<uint64_t> g_stat_flag_kswi_misses{0u};
 PaddedAtomic<uint64_t> g_stat_idea_sse2_hits{0u};
@@ -421,14 +423,175 @@ struct ColdFallbackStub {
 };
 
 struct L2CompileCtx {
+    struct ChildInfo {
+        const uint8_t* ptr;
+        uintptr_t      vt;
+        uintptr_t      v2;
+        uintptr_t      v3;
+    };
+
     L2Asm                          a;
     std::vector<ColdFallbackStub>  cold_stubs;
-    uint32_t                       nodes_emitted  = 0u;
-    uint32_t                       leaves_inlined = 0u;
-    bool                           needs_country  = false;
+    const uint64_t*                root_pass_masks   = nullptr;
+    uint32_t                       root_sample_count = 0u;
+    uint32_t                       nodes_emitted     = 0u;
+    uint32_t                       leaves_inlined    = 0u;
+    uint32_t                       nodes_reordered   = 0u;
+    bool                           needs_country     = false;
 
     static constexpr uint32_t kMaxDepth = 6u;
     static constexpr uint32_t kMaxNodes = 64u;
+
+    uint32_t ClassifyPureLeafCost(const uint8_t* leaf,
+                                  uintptr_t vt,
+                                  uintptr_t v2,
+                                  uintptr_t v3) const noexcept {
+        if (!needs_country || !g_gamestate_slot || !g_off_gs_tag_to_idx || !g_off_gs_countries ||
+            !IsRetFalseStub(v2) || g_addr_trigger_is_valid == 0u || v3 != g_addr_trigger_is_valid) {
+            return 0u;
+        }
+        const uintptr_t v22 = *reinterpret_cast<const uintptr_t*>(vt + 0xB0u);
+        if (v22 == 0u) return 0u;
+
+        if (v22 == g_addr_is_major_eval) {
+            return 2u;
+        }
+        if (v22 == g_addr_tag_eval) {
+            const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
+            uint32_t target_tag = 0u;
+            return TryResolveStaticTagTarget(leaf, v23, target_tag) ? 4u : 0u;
+        }
+        if (v22 == g_addr_orig_tag_eval) {
+            const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
+            uint32_t target_tag = 0u;
+            return TryResolveStaticTagTarget(leaf, v23, target_tag) ? 5u : 0u;
+        }
+        if (v22 == g_addr_has_gov_eval) {
+            const uint8_t* const ideo = *reinterpret_cast<const uint8_t* const*>(leaf + 0x58);
+            return (reinterpret_cast<uintptr_t>(ideo) >= 0x10000ULL) ? 6u : 0u;
+        }
+        if (v22 == g_addr_is_neighbor_eval) {
+            const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
+            uint32_t target_tag = 0u;
+            return TryResolveStaticTagTarget(leaf, v23, target_tag) ? 7u : 0u;
+        }
+        if (v22 == g_addr_has_tech_eval) {
+            if (!g_off_country_tech || !g_off_tech_id || !g_off_ctech_entries_ptr ||
+                !g_off_ctech_entries_cnt || !g_off_entry_status) {
+                return 0u;
+            }
+            const uint8_t* const tech = *reinterpret_cast<const uint8_t* const*>(leaf + 0x68);
+            if (reinterpret_cast<uintptr_t>(tech) < 0x10000ULL) return 0u;
+            if (*reinterpret_cast<const uint8_t*>(tech + 0x40) == 0u) return 0u;
+            const int32_t tech_id = *reinterpret_cast<const int32_t*>(tech + g_off_tech_id);
+            return (tech_id >= 1 && tech_id <= 65535) ? 8u : 0u;
+        }
+        if (v22 == g_addr_has_war_with_eval) {
+            const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
+            uint32_t target_tag = 0u;
+            return TryResolveStaticTagTarget(leaf, v23, target_tag) ? 10u : 0u;
+        }
+        if (v22 == g_addr_has_idea_eval && g_fn_idea_is_char_token != nullptr) {
+            const uint8_t* const gs = *g_gamestate_slot;
+            if (!gs) return 0u;
+            const void* const idea_db = *reinterpret_cast<const void* const*>(gs + 0x6A8);
+            if (!idea_db) return 0u;
+            if (g_fn_idea_is_char_token(idea_db, leaf + 0xA0) != 0u) return 0u;
+            if (*reinterpret_cast<const int8_t*>(leaf + 0x198) != 1) return 0u;
+            const uint8_t* const idea_ptr = *reinterpret_cast<const uint8_t* const*>(leaf + 0xC8);
+            if (reinterpret_cast<uintptr_t>(idea_ptr) < 0x10000ULL || idea_ptr[0x38] == 0u) return 0u;
+            return 24u;
+        }
+        return 0u;
+    }
+
+    __declspec(noinline)
+    bool ScheduleBoolChildren(const ChildInfo* children,
+                              int32_t count,
+                              uint8_t bmode,
+                              bool use_root_samples,
+                              uint32_t* out_order) const noexcept {
+        for (int32_t i = 0; i < count; ++i) {
+            out_order[i] = static_cast<uint32_t>(i);
+        }
+        if (count <= 1 || count > static_cast<int32_t>(kMaxNodes)) {
+            return false;
+        }
+
+        algo_core::PredicatePurity purity[kMaxNodes]{};
+        uint32_t weights[kMaxNodes]{};
+        for (int32_t i = 0; i < count; ++i) {
+            const uint32_t w = ClassifyPureLeafCost(children[i].ptr, children[i].vt, children[i].v2, children[i].v3);
+            if (w > 0u) {
+                purity[i]  = algo_core::PredicatePurity::P0_StrictPure;
+                weights[i] = w;
+            } else {
+                purity[i]  = algo_core::PredicatePurity::P2_TempWriteBarrier;
+                weights[i] = 16u;
+            }
+        }
+
+        const bool has_samples = use_root_samples && root_pass_masks != nullptr && root_sample_count > 0u;
+        bool has_reorderable_seg = false;
+        int32_t pos = 0;
+        while (pos < count) {
+            if (purity[pos] != algo_core::PredicatePurity::P0_StrictPure) {
+                ++pos;
+                continue;
+            }
+            int32_t end = pos + 1;
+            bool diff_w = false;
+            while (end < count && purity[end] == algo_core::PredicatePurity::P0_StrictPure) {
+                if (weights[end] != weights[pos]) diff_w = true;
+                ++end;
+            }
+            if ((end - pos) >= 2 && (has_samples || diff_w)) {
+                has_reorderable_seg = true;
+                break;
+            }
+            pos = end;
+        }
+        if (!has_reorderable_seg) {
+            return false;
+        }
+
+        const uint64_t* surv_ptr = nullptr;
+        uint32_t        surv_cnt = 0u;
+        uint64_t        surv_buf[algo_core::CorrelatedProfileRing::kRingSize]{};
+        if (has_samples) {
+            surv_cnt = (root_sample_count <= algo_core::CorrelatedProfileRing::kRingSize)
+                           ? root_sample_count
+                           : algo_core::CorrelatedProfileRing::kRingSize;
+            if (bmode == 0u) {
+                surv_ptr = root_pass_masks;
+            } else {
+                for (uint32_t t = 0u; t < surv_cnt; ++t) {
+                    surv_buf[t] = ~root_pass_masks[t];
+                }
+                surv_ptr = surv_buf;
+            }
+        }
+
+        if (!algo_core::ScheduleConjunctionWithPurityLattice(
+                static_cast<uint32_t>(count), purity, nullptr, surv_ptr, surv_cnt, weights, out_order, 4u)) {
+            for (int32_t i = 0; i < count; ++i) out_order[i] = static_cast<uint32_t>(i);
+            return false;
+        }
+
+        uint64_t seen = 0ULL;
+        bool reordered = false;
+        for (int32_t i = 0; i < count; ++i) {
+            const uint32_t idx = out_order[i];
+            if (idx >= static_cast<uint32_t>(count) || ((seen >> idx) & 1ULL) != 0ULL ||
+                (purity[i] != algo_core::PredicatePurity::P0_StrictPure && idx != static_cast<uint32_t>(i))) {
+                for (int32_t j = 0; j < count; ++j) out_order[j] = static_cast<uint32_t>(j);
+                return false;
+            }
+            seen |= (1ULL << idx);
+            if (idx != static_cast<uint32_t>(i)) reordered = true;
+        }
+        return reordered;
+    }
 
     uint32_t AddColdV3(uintptr_t child_ptr, uintptr_t v3_fn, uint32_t true_lbl, uint32_t false_lbl) {
         const uint32_t lbl = a.NewLabel();
@@ -800,7 +963,7 @@ struct L2CompileCtx {
                 return false;
             }
 
-            // Emit children strictly left-to-right (0 .. count-1)
+            ChildInfo children[kMaxNodes]{};
             for (int32_t i = 0; i < count; ++i) {
                 const uint8_t* ch = arr[i];
                 if (!ch || reinterpret_cast<uintptr_t>(ch) < 0x10000ULL) return false;
@@ -810,33 +973,44 @@ struct L2CompileCtx {
                 const uintptr_t ch_v2 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x10u);
                 const uintptr_t ch_v3 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x18u);
                 if (!IsValidHostCodePtr(ch_v2) || !IsValidHostCodePtr(ch_v3)) return false;
+                children[i] = {ch, ch_vt, ch_v2, ch_v3};
+            }
 
-                const bool is_last = (i + 1 == count);
+            uint32_t order[kMaxNodes]{};
+            if (ScheduleBoolChildren(children, count, bmode, is_root_bool, order)) {
+                ++nodes_reordered;
+            }
+
+            for (int32_t slot_i = 0; slot_i < count; ++slot_i) {
+                const ChildInfo& ci = children[order[slot_i]];
+                const uint8_t* ch   = ci.ptr;
+                const uintptr_t ch_v2 = ci.v2;
+                const uintptr_t ch_v3 = ci.v3;
+
+                const bool is_last = (slot_i + 1 == count);
                 const uint32_t next_lbl = is_last ? ((bmode == 2u) ? false_lbl : true_lbl) : a.NewLabel();
 
                 if (IsRetFalseStub(ch_v2)) {
-                    // v[2] statically returns false: elide v[2] call completely!
                     uint32_t ch_t = 0u;
                     uint32_t ch_f = 0u;
-                    if (bmode == 0u) { // AND: true -> next, false -> false_lbl
+                    if (bmode == 0u) {
                         ch_t = next_lbl;
                         ch_f = false_lbl;
-                    } else if (bmode == 1u) { // NOR: true -> false_lbl, false -> next
+                    } else if (bmode == 1u) {
                         ch_t = false_lbl;
                         ch_f = next_lbl;
-                    } else { // OR: true -> true_lbl, false -> next
+                    } else {
                         ch_t = true_lbl;
                         ch_f = next_lbl;
                     }
                     if (!EmitNode(ch, ch_t, ch_f, depth + 1u, false, 0u)) return false;
                 } else {
-                    // Rare custom v[2] (optional child): preserve exact vanilla semantics
                     ++nodes_emitted;
                     a.MovR64Imm64(L2Asm::RCX, reinterpret_cast<uint64_t>(ch));
-                    a.B(0x48u, 0x89u, 0xDAu); // mov rdx, rbx
+                    a.B(0x48u, 0x89u, 0xDAu);
                     a.MovR64Imm64(L2Asm::RAX, ch_v3);
-                    a.B(0xFFu, 0xD0u);        // call v[3]
-                    a.B(0x84u, 0xC0u);        // test al, al
+                    a.B(0xFFu, 0xD0u);
+                    a.B(0x84u, 0xC0u);
                     if (bmode == 0u) {
                         a.EmitJcc(L2Asm::CC_NE, next_lbl);
                     } else {
@@ -844,8 +1018,8 @@ struct L2CompileCtx {
                     }
                     a.MovR64Imm64(L2Asm::RCX, reinterpret_cast<uint64_t>(ch));
                     a.MovR64Imm64(L2Asm::RAX, ch_v2);
-                    a.B(0xFFu, 0xD0u);        // call v[2]
-                    a.B(0x84u, 0xC0u);        // test al, al
+                    a.B(0xFFu, 0xD0u);
+                    a.B(0x84u, 0xC0u);
                     const uint32_t short_lbl = (bmode == 2u) ? true_lbl : false_lbl;
                     a.EmitJcc(L2Asm::CC_E, short_lbl);
                     if (is_last) {
@@ -933,12 +1107,20 @@ struct L2CompileCtx {
     }
 };
 
-FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root, uint8_t mode, uint32_t& out_leaves_inlined) {
+FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
+                                    uint8_t mode,
+                                    uint32_t& out_leaves_inlined,
+                                    const uint64_t* root_pass_masks = nullptr,
+                                    uint32_t root_sample_count = 0u,
+                                    uint32_t* out_nodes_reordered = nullptr) {
     out_leaves_inlined = 0u;
+    if (out_nodes_reordered) *out_nodes_reordered = 0u;
     if (!root || mode > 2u) return nullptr;
 
     L2CompileCtx ctx;
     ctx.a.code.reserve(256u);
+    ctx.root_pass_masks   = root_pass_masks;
+    ctx.root_sample_count = root_sample_count;
 
     uint32_t scan_budget = L2CompileCtx::kMaxNodes;
     ctx.needs_country = (g_gamestate_slot != nullptr) && ctx.ScanNeedsCountry(root, 0u, scan_budget);
@@ -1010,6 +1192,7 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root, uint8_t mode, uint32_t&
     if (!rx) return nullptr;
 
     out_leaves_inlined = ctx.leaves_inlined;
+    if (out_nodes_reordered) *out_nodes_reordered = ctx.nodes_reordered;
     return reinterpret_cast<FnBoolTrigEval>(rx);
 }
 
@@ -1219,8 +1402,9 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                 const int target_way = (stale_aba_way >= 0) ? stale_aba_way
                                      : ((empty_way >= 0) ? empty_way : sentinel_way);
                 if (target_way >= 0) {
-                    uint32_t inlined = 0u;
-                    compiled_fn = CompileBoolTriggerL2(reinterpret_cast<const uint8_t*>(self), mode, inlined);
+                    uint32_t inlined   = 0u;
+                    uint32_t reordered = 0u;
+                    compiled_fn = CompileBoolTriggerL2(reinterpret_cast<const uint8_t*>(self), mode, inlined, nullptr, 0u, &reordered);
                     uint64_t verify_fp = 0u;
                     const bool fp_stable = ComputeTriggerChildFingerprint(
                         reinterpret_cast<const uint8_t* const*>(arr), count, verify_fp) &&
@@ -1242,6 +1426,9 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                             g_stat_l2_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
                             if (inlined > 0u) {
                                 g_stat_l2_jit_leaves_inlined.fetch_add(inlined, std::memory_order_relaxed);
+                            }
+                            if (reordered > 0u) {
+                                g_stat_l2_jit_reordered.fetch_add(reordered, std::memory_order_relaxed);
                             }
                         } else {
                             slot.code_ptr.store(1u, std::memory_order_release);
@@ -1722,6 +1909,7 @@ void GetKswiJitStats(KswiJitStats& out) {
     out.trade_coalesce_saved   = g_stat_trade_coalesce_saved.load(std::memory_order_relaxed);
     out.trade_coalesce_flushes = g_stat_trade_coalesce_flushes.load(std::memory_order_relaxed);
     out.meta_scope_bypasses    = g_stat_meta_scope_bypasses.load(std::memory_order_relaxed);
+    out.l2_jit_reordered       = g_stat_l2_jit_reordered.load(std::memory_order_relaxed);
 }
 
 bool IsInMetaEvalScope() noexcept {
@@ -1941,6 +2129,9 @@ uint8_t __fastcall MockHasWarV22(void*, void*) noexcept      { return 12u; }
 uint8_t __fastcall MockOrigTagV22(void*, void*) noexcept     { return 13u; }
 uint8_t __fastcall MockTagV22(void*, void*) noexcept         { return 14u; }
 uint8_t __fastcall MockHasTechV22(void*, void*) noexcept     { return 15u; }
+uint8_t __fastcall MockIsMajorV22(void*, void*) noexcept     { return 16u; }
+uint8_t __fastcall MockHasIdeaV22(void*, void*) noexcept     { return 17u; }
+uint8_t __fastcall MockIdeaNotCharToken(const void*, const void*) noexcept { return 0u; }
 
 alignas(16) const uint8_t kMockV23AddRcx170[16] = {
     0x48u, 0x81u, 0xC1u, 0x70u, 0x01u, 0x00u, 0x00u, 0xC3u
@@ -2535,6 +2726,391 @@ bool RunL2JitTransientAbaRegressionTest() {
     delete child_old;
     delete child_new;
     delete child_1;
+    return ok;
+}
+
+bool RunKswiPurityLatticeJitTest() {
+    OnKswiJitSessionReset();
+    const uintptr_t prev_lo         = g_host_lo;
+    const uintptr_t prev_hi         = g_host_hi;
+    const auto      prev_gs         = g_gamestate_slot;
+    const auto      prev_mgr        = g_country_tag_mgr_slot;
+    const auto      prev_v3         = g_addr_trigger_is_valid;
+    const auto      prev_rf         = g_addr_trig_ret_false;
+    const auto      prev_rz         = g_addr_trig_req_zero;
+    const auto      prev_and        = g_addr_and_trig_eval;
+    const auto      prev_war        = g_addr_has_war_with_eval;
+    const auto      prev_tag        = g_addr_tag_eval;
+    const auto      prev_tech       = g_addr_has_tech_eval;
+    const auto      prev_major      = g_addr_is_major_eval;
+    const auto      prev_idea       = g_addr_has_idea_eval;
+    const auto      prev_char_tok   = g_fn_idea_is_char_token;
+    const uint32_t  prev_off_tag    = g_off_gs_tag_to_idx;
+    const uint32_t  prev_off_ctry   = g_off_gs_countries;
+    const uint32_t  prev_off_ctech  = g_off_country_tech;
+    const uint32_t  prev_off_tid    = g_off_tech_id;
+    const uint32_t  prev_off_eptr   = g_off_ctech_entries_ptr;
+    const uint32_t  prev_off_ecnt   = g_off_ctech_entries_cnt;
+    const uint32_t  prev_off_estat  = g_off_entry_status;
+
+    g_off_gs_tag_to_idx     = 0x340u;
+    g_off_gs_countries      = 0x310u;
+    g_off_country_tech      = 0xF60u;
+    g_off_tech_id           = 0x38u;
+    g_off_ctech_entries_ptr = 0x88u;
+    g_off_ctech_entries_cnt = 0x94u;
+    g_off_entry_status      = 0x170u;
+
+    g_host_lo                = 0u;
+    g_host_hi                = 0u;
+    g_addr_trigger_is_valid  = reinterpret_cast<uintptr_t>(&MockTriggerIsValid);
+    g_addr_trig_ret_false    = reinterpret_cast<uintptr_t>(&MockRetFalse);
+    g_addr_trig_req_zero     = reinterpret_cast<uintptr_t>(&MockReqZero);
+    g_addr_and_trig_eval     = reinterpret_cast<uintptr_t>(&MockAndRootV22);
+    g_addr_has_war_with_eval = reinterpret_cast<uintptr_t>(&MockHasWarV22);
+    g_addr_tag_eval          = reinterpret_cast<uintptr_t>(&MockTagV22);
+    g_addr_has_tech_eval     = reinterpret_cast<uintptr_t>(&MockHasTechV22);
+    g_addr_is_major_eval     = reinterpret_cast<uintptr_t>(&MockIsMajorV22);
+    g_addr_has_idea_eval     = reinterpret_cast<uintptr_t>(&MockHasIdeaV22);
+    g_fn_idea_is_char_token  = &MockIdeaNotCharToken;
+
+    uint32_t mgr_tags[8]{ 0u, 1u, 2u, 5u, 6u, 0u, 0u, 0u };
+    auto* fake_mgr = new uint8_t[0x60]{};
+    *reinterpret_cast<uint32_t**>(fake_mgr + 0x30) = mgr_tags;
+    *reinterpret_cast<int32_t*>(fake_mgr + 0x3C)   = 8;
+    const uint8_t* mgr_ptr = fake_mgr;
+    g_country_tag_mgr_slot = &mgr_ptr;
+
+    auto* war_obj = new uint8_t[0x60]{};
+    war_obj[0x49] = 0u;
+    auto* war_rel = new uint8_t[0x300]{};
+    *reinterpret_cast<uint8_t**>(war_rel + 0x2E8) = war_obj;
+    uint8_t* rel_arr[4]{ nullptr, nullptr, war_rel, nullptr };
+    auto* diplo_mgr = new uint8_t[0x20]{};
+    *reinterpret_cast<uint8_t***>(diplo_mgr + 0x08) = rel_arr;
+    *reinterpret_cast<int32_t*>(diplo_mgr + 0x14)   = 4;
+
+    auto* idea_def = new uint8_t[0x50]{};
+    idea_def[0x38] = 1u;
+    void* idea_arr[4]{ idea_def, nullptr, nullptr, nullptr };
+    auto* politics = new uint8_t[0xE0]{};
+    *reinterpret_cast<void***>(politics + 0x50) = idea_arr;
+    *reinterpret_cast<int32_t*>(politics + 0x5C) = 1;
+
+    auto* tech_def = new uint8_t[0x50]{};
+    *reinterpret_cast<int32_t*>(tech_def + g_off_tech_id) = 1;
+    tech_def[0x40] = 1u;
+    auto* tech_entry = new uint8_t[0x180]{};
+    *reinterpret_cast<int32_t*>(tech_entry + g_off_entry_status) = 4;
+    uint8_t* tech_entries[4]{ tech_entry, nullptr, nullptr, nullptr };
+    auto* tech_mgr = new uint8_t[0xA0]{};
+    *reinterpret_cast<uint8_t***>(tech_mgr + g_off_ctech_entries_ptr) = tech_entries;
+    *reinterpret_cast<int32_t*>(tech_mgr + g_off_ctech_entries_cnt)   = 4;
+
+    auto* ctry_src = new uint8_t[0x1500]{};
+    auto* ctry_tgt = new uint8_t[0x1500]{};
+    *reinterpret_cast<int32_t*>(ctry_src + 0x08)    = 1;
+    *reinterpret_cast<int32_t*>(ctry_src + 0x484)   = 1;
+    ctry_src[0x145A]                                = 1u;
+    *reinterpret_cast<uint8_t**>(ctry_src + g_off_country_tech) = tech_mgr;
+    *reinterpret_cast<uint8_t**>(ctry_src + 0xF88)  = diplo_mgr;
+    *reinterpret_cast<uint8_t**>(ctry_src + 0xF90)  = politics;
+
+    *reinterpret_cast<int32_t*>(ctry_tgt + 0x08)    = 5;
+    *reinterpret_cast<int32_t*>(ctry_tgt + 0x484)   = 1;
+    ctry_tgt[0x145A]                                = 1u;
+    *reinterpret_cast<uint8_t**>(ctry_tgt + g_off_country_tech) = tech_mgr;
+    *reinterpret_cast<uint8_t**>(ctry_tgt + 0xF88)  = diplo_mgr;
+    *reinterpret_cast<uint8_t**>(ctry_tgt + 0xF90)  = politics;
+
+    uint8_t* countries[4]{ nullptr, ctry_src, ctry_tgt, nullptr };
+    int32_t  tag_to_idx[8]{ 0, 1, 0, 0, 0, 2, 0, 0 };
+    auto* fake_idea_db = new uint8_t[0x20]{};
+    auto* fake_gs = new uint8_t[0x700]{};
+    *reinterpret_cast<uint8_t***>(fake_gs + g_off_gs_countries)        = countries;
+    *reinterpret_cast<int32_t*>(fake_gs + g_off_gs_countries + 0x0Cu)  = 4;
+    *reinterpret_cast<int32_t**>(fake_gs + g_off_gs_tag_to_idx)        = tag_to_idx;
+    *reinterpret_cast<int32_t*>(fake_gs + g_off_gs_tag_to_idx + 0x0Cu) = 8;
+    *reinterpret_cast<uint8_t**>(fake_gs + 0x6A8)                      = fake_idea_db;
+    const uint8_t* gs_ptr = fake_gs;
+    g_gamestate_slot = &gs_ptr;
+
+    void* vt_idea[24]{};
+    vt_idea[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_idea[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    vt_idea[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_idea[22] = reinterpret_cast<void*>(&MockHasIdeaV22);
+    auto* lf_idea = new uint8_t[0x1A0]{};
+    *reinterpret_cast<void***>(lf_idea)         = vt_idea;
+    *reinterpret_cast<uint8_t**>(lf_idea + 0xC8) = idea_def;
+    *reinterpret_cast<int8_t*>(lf_idea + 0x198)  = 1;
+
+    void* vt_major[24]{};
+    vt_major[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_major[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    vt_major[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_major[22] = reinterpret_cast<void*>(&MockIsMajorV22);
+    auto* lf_major = new uint8_t[0x70]{};
+    *reinterpret_cast<void***>(lf_major) = vt_major;
+    lf_major[0x58] = 1u;
+
+    void* vt_barrier[24]{};
+    vt_barrier[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_barrier[3]  = reinterpret_cast<void*>(&MockLeafEval);
+    vt_barrier[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_barrier[22] = reinterpret_cast<void*>(&MockLeafEval);
+    int barrier_calls = 0;
+    auto* lf_barrier = new MockLeaf{vt_barrier, 1u, &barrier_calls};
+
+    auto make_tag_leaf = [&](void* v22_fn, void* vt_out[24]) -> uint8_t* {
+        vt_out[2]  = reinterpret_cast<void*>(&MockRetFalse);
+        vt_out[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+        vt_out[14] = reinterpret_cast<void*>(&MockReqZero);
+        vt_out[22] = v22_fn;
+        vt_out[23] = const_cast<uint8_t*>(kMockV23AddRcx170);
+        auto* lf = new uint8_t[0x190]{};
+        *reinterpret_cast<void***>(lf)           = vt_out;
+        *reinterpret_cast<int32_t*>(lf + 0x170)  = 3; // tag 5
+        *reinterpret_cast<uint64_t*>(lf + 0x178) = 0ULL;
+        return lf;
+    };
+    void* vt_war[24]{}; uint8_t* lf_war = make_tag_leaf(reinterpret_cast<void*>(&MockHasWarV22), vt_war);
+    void* vt_tag[24]{}; uint8_t* lf_tag = make_tag_leaf(reinterpret_cast<void*>(&MockTagV22), vt_tag);
+
+    void* vt_tech[24]{};
+    vt_tech[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_tech[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    vt_tech[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_tech[22] = reinterpret_cast<void*>(&MockHasTechV22);
+    auto* lf_tech = new uint8_t[0x80]{};
+    *reinterpret_cast<void***>(lf_tech)          = vt_tech;
+    *reinterpret_cast<uint8_t**>(lf_tech + 0x68) = tech_def;
+
+    void* root_vt[24]{};
+    root_vt[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    root_vt[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    root_vt[14] = reinterpret_cast<void*>(&MockReqZero);
+    root_vt[22] = reinterpret_cast<void*>(&MockAndRootV22);
+
+    bool ok = true;
+
+    // 1. Mixed pure + barrier root: [0: has_idea(24), 1: is_major(2), 2: barrier(P2), 3: has_war(10), 4: tag(4)]
+    {
+        auto* ch5 = new void*[5]{ lf_idea, lf_major, lf_barrier, lf_war, lf_tag };
+        auto* rt5 = new uint8_t[0x40]{};
+        *reinterpret_cast<void***>(rt5 + 0x00) = root_vt;
+        *reinterpret_cast<void***>(rt5 + 0x08) = ch5;
+        *reinterpret_cast<int32_t*>(rt5 + 0x14) = 5;
+
+        L2CompileCtx probe_ctx;
+        probe_ctx.needs_country = true;
+        L2CompileCtx::ChildInfo ci[5]{};
+        for (int i = 0; i < 5; ++i) {
+            const auto* p = reinterpret_cast<const uint8_t*>(ch5[i]);
+            const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(p);
+            ci[i] = { p, vt, *reinterpret_cast<const uintptr_t*>(vt + 0x10u), *reinterpret_cast<const uintptr_t*>(vt + 0x18u) };
+        }
+        uint32_t ord[5]{};
+        const bool did_reord = probe_ctx.ScheduleBoolChildren(ci, 5, 0u, false, ord);
+        if (!did_reord || ord[0] != 1u || ord[1] != 0u || ord[2] != 2u || ord[3] != 4u || ord[4] != 3u) {
+            ok = false;
+        }
+
+        uint32_t inl_and = 0u, reord_and = 0u;
+        uint32_t inl_nor = 0u, reord_nor = 0u;
+        uint32_t inl_or  = 0u, reord_or  = 0u;
+        FnBoolTrigEval fn_and = CompileBoolTriggerL2(rt5, 0u, inl_and, nullptr, 0u, &reord_and);
+        FnBoolTrigEval fn_nor = CompileBoolTriggerL2(rt5, 1u, inl_nor, nullptr, 0u, &reord_nor);
+        FnBoolTrigEval fn_or  = CompileBoolTriggerL2(rt5, 2u, inl_or,  nullptr, 0u, &reord_or);
+        if (!fn_and || !fn_nor || !fn_or ||
+            inl_and != 4u || inl_nor != 4u || inl_or != 4u ||
+            reord_and != 1u || reord_nor != 1u || reord_or != 1u) {
+            ok = false;
+        }
+
+        uint8_t scope[0x80]{};
+        if (ok) {
+            for (uint32_t mask = 0u; mask < 32u; ++mask) {
+                const bool b_idea = (mask & 1u) != 0u;
+                const bool b_maj  = (mask & 2u) != 0u;
+                const bool b_bar  = (mask & 4u) != 0u;
+                const bool b_war  = (mask & 8u) != 0u;
+                const bool b_tag  = (mask & 16u) != 0u;
+
+                *reinterpret_cast<int32_t*>(politics + 0x5C) = b_idea ? 1 : 0;
+                ctry_src[0x145A] = b_maj ? 1u : 0u;
+                ctry_tgt[0x145A] = b_maj ? 1u : 0u;
+                lf_barrier->result = b_bar ? 1u : 0u;
+                war_obj[0x49] = b_war ? 0u : 1u;
+                *reinterpret_cast<int32_t*>(scope + 0x08) = b_tag ? 5 : 1;
+
+                const uint8_t want_and = (b_idea && b_maj && b_bar && b_war && b_tag) ? 1u : 0u;
+                const uint8_t want_or  = (b_idea || b_maj || b_bar || b_war || b_tag) ? 1u : 0u;
+                const uint8_t want_nor = (want_or == 0u) ? 1u : 0u;
+
+                barrier_calls = 0;
+                const uint8_t got_and = fn_and(nullptr, scope);
+                const int bar_and = barrier_calls;
+
+                barrier_calls = 0;
+                const uint8_t got_nor = fn_nor(nullptr, scope);
+                const int bar_nor = barrier_calls;
+
+                barrier_calls = 0;
+                const uint8_t got_or = fn_or(nullptr, scope);
+                const int bar_or = barrier_calls;
+
+                if (got_and != want_and || got_nor != want_nor || got_or != want_or) {
+                    ok = false;
+                    break;
+                }
+                // Barrier preservation: barrier runs iff prefix (idea, major) did not short-circuit.
+                const int exp_bar_and = (b_idea && b_maj) ? 1 : 0;
+                const int exp_bar_or  = (!b_idea && !b_maj) ? 1 : 0;
+                if (bar_and != exp_bar_and || bar_or != exp_bar_or || bar_nor != exp_bar_or) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        delete[] rt5;
+        delete[] ch5;
+    }
+
+    // 2. Correlated empirical pass-masks SOS DP: [0: is_major(2), 1: tag(4), 2: has_tech(8)]
+    //    With tag failing 95% and is_major/has_tech passing 98%, DP must place tag FIRST -> [1, 0, 2].
+    {
+        auto* ch3 = new void*[3]{ lf_major, lf_tag, lf_tech };
+        auto* rt3 = new uint8_t[0x40]{};
+        *reinterpret_cast<void***>(rt3 + 0x00) = root_vt;
+        *reinterpret_cast<void***>(rt3 + 0x08) = ch3;
+        *reinterpret_cast<int32_t*>(rt3 + 0x14) = 3;
+
+        uint64_t samples[100]{};
+        for (uint32_t t = 0u; t < 100u; ++t) {
+            uint64_t m = 0ULL;
+            if (t < 98u) m |= 1ULL << 0; // is_major passes 98%
+            if (t < 5u)  m |= 1ULL << 1; // tag passes 5% (95% fail-fast!)
+            if (t < 98u) m |= 1ULL << 2; // has_tech passes 98%
+            samples[t] = m;
+        }
+
+        L2CompileCtx probe_ctx;
+        probe_ctx.needs_country     = true;
+        probe_ctx.root_pass_masks   = samples;
+        probe_ctx.root_sample_count = 100u;
+        L2CompileCtx::ChildInfo ci[3]{};
+        for (int i = 0; i < 3; ++i) {
+            const auto* p = reinterpret_cast<const uint8_t*>(ch3[i]);
+            const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(p);
+            ci[i] = { p, vt, *reinterpret_cast<const uintptr_t*>(vt + 0x10u), *reinterpret_cast<const uintptr_t*>(vt + 0x18u) };
+        }
+        uint32_t ord[3]{};
+        const bool did_reord = probe_ctx.ScheduleBoolChildren(ci, 3, 0u, true, ord);
+        if (!did_reord || ord[0] != 1u || ord[1] != 0u || ord[2] != 2u) {
+            ok = false;
+        }
+
+        // Verify measurable expected evaluation cost reduction on empirical samples.
+        const uint32_t w[3] = { 2u, 4u, 8u };
+        auto eval_sample_cost = [&](const uint32_t order_arr[3]) -> uint64_t {
+            uint64_t total = 0ULL;
+            for (uint32_t t = 0u; t < 100u; ++t) {
+                for (uint32_t k = 0u; k < 3u; ++k) {
+                    const uint32_t idx = order_arr[k];
+                    total += w[idx];
+                    if (((samples[t] >> idx) & 1ULL) == 0ULL) break;
+                }
+            }
+            return total;
+        };
+        const uint32_t orig_ord[3] = { 0u, 1u, 2u };
+        if (eval_sample_cost(ord) >= eval_sample_cost(orig_ord)) {
+            ok = false;
+        }
+
+        uint32_t inl3 = 0u, reord3 = 0u;
+        FnBoolTrigEval fn3 = CompileBoolTriggerL2(rt3, 0u, inl3, samples, 100u, &reord3);
+        if (!fn3 || inl3 != 3u || reord3 != 1u) {
+            ok = false;
+        }
+        uint8_t scope[0x80]{};
+        if (ok) {
+            for (uint32_t mask = 0u; mask < 8u; ++mask) {
+                const bool b_maj  = (mask & 1u) != 0u;
+                const bool b_tag  = (mask & 2u) != 0u;
+                const bool b_tech = (mask & 4u) != 0u;
+                ctry_src[0x145A] = b_maj ? 1u : 0u;
+                ctry_tgt[0x145A] = b_maj ? 1u : 0u;
+                *reinterpret_cast<int32_t*>(scope + 0x08) = b_tag ? 5 : 1;
+                *reinterpret_cast<int32_t*>(tech_entry + g_off_entry_status) = b_tech ? 4 : 0;
+                const uint8_t want = (b_maj && b_tag && b_tech) ? 1u : 0u;
+                if (fn3(nullptr, scope) != want) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+
+        delete[] rt3;
+        delete[] ch3;
+    }
+
+    // 3. Fast fallback: identical weights or purity barrier isolating singletons -> identity order, reordered == 0
+    {
+        auto* ch_eq = new void*[3]{ lf_major, lf_major, lf_major };
+        auto* rt_eq = new uint8_t[0x40]{};
+        *reinterpret_cast<void***>(rt_eq + 0x00) = root_vt;
+        *reinterpret_cast<void***>(rt_eq + 0x08) = ch_eq;
+        *reinterpret_cast<int32_t*>(rt_eq + 0x14) = 3;
+        uint32_t inl_eq = 0u, reord_eq = 0u;
+        FnBoolTrigEval fn_eq = CompileBoolTriggerL2(rt_eq, 0u, inl_eq, nullptr, 0u, &reord_eq);
+        if (!fn_eq || inl_eq != 3u || reord_eq != 0u) ok = false;
+        delete[] rt_eq;
+        delete[] ch_eq;
+
+        auto* ch_bar = new void*[3]{ lf_idea, lf_barrier, lf_major };
+        auto* rt_bar = new uint8_t[0x40]{};
+        *reinterpret_cast<void***>(rt_bar + 0x00) = root_vt;
+        *reinterpret_cast<void***>(rt_bar + 0x08) = ch_bar;
+        *reinterpret_cast<int32_t*>(rt_bar + 0x14) = 3;
+        uint32_t inl_bar = 0u, reord_bar = 0u;
+        FnBoolTrigEval fn_bar = CompileBoolTriggerL2(rt_bar, 0u, inl_bar, nullptr, 0u, &reord_bar);
+        if (!fn_bar || inl_bar != 2u || reord_bar != 0u) ok = false;
+        delete[] rt_bar;
+        delete[] ch_bar;
+    }
+
+    OnKswiJitSessionReset();
+    g_host_lo                = prev_lo;
+    g_host_hi                = prev_hi;
+    g_gamestate_slot         = prev_gs;
+    g_country_tag_mgr_slot   = prev_mgr;
+    g_addr_trigger_is_valid  = prev_v3;
+    g_addr_trig_ret_false    = prev_rf;
+    g_addr_trig_req_zero     = prev_rz;
+    g_addr_and_trig_eval     = prev_and;
+    g_addr_has_war_with_eval = prev_war;
+    g_addr_tag_eval          = prev_tag;
+    g_addr_has_tech_eval     = prev_tech;
+    g_addr_is_major_eval     = prev_major;
+    g_addr_has_idea_eval     = prev_idea;
+    g_fn_idea_is_char_token  = prev_char_tok;
+    g_off_gs_tag_to_idx      = prev_off_tag;
+    g_off_gs_countries       = prev_off_ctry;
+    g_off_country_tech       = prev_off_ctech;
+    g_off_tech_id            = prev_off_tid;
+    g_off_ctech_entries_ptr  = prev_off_eptr;
+    g_off_ctech_entries_cnt  = prev_off_ecnt;
+    g_off_entry_status       = prev_off_estat;
+
+    delete[] lf_idea; delete[] lf_major; delete lf_barrier;
+    delete[] lf_war; delete[] lf_tag; delete[] lf_tech;
+    delete[] fake_gs; delete[] fake_idea_db; delete[] ctry_src; delete[] ctry_tgt;
+    delete[] tech_mgr; delete[] tech_entry; delete[] tech_def;
+    delete[] politics; delete[] idea_def;
+    delete[] diplo_mgr; delete[] war_rel; delete[] war_obj; delete[] fake_mgr;
     return ok;
 }
 
