@@ -270,8 +270,9 @@ void InitPlugin(HMODULE hMod) {
 
     // Zero-stutter asynchronous background save-commit pipeline (atomic temp + FlushFileBuffers + MoveFileExW)
     hoi4_save::SaveAccelConfig save_cfg{};
-    save_cfg.async_save_spool = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
-    save_cfg.is_mp_active_fn  = &hoi4_frame::IsMpTransferRecentlyActive;
+    save_cfg.async_save_spool     = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
+    save_cfg.skip_set_buffer_hook = startup_ok && st_cfg.physfs_adaptive_buffer;
+    save_cfg.is_mp_active_fn      = &hoi4_frame::IsMpTransferRecentlyActive;
     const bool save_ok = sub_disabled("save")
         ? false
         : hoi4_save::InitSaveAccel(hoi4_base, save_cfg);

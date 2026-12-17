@@ -4,8 +4,9 @@
 namespace hoi4_save {
 
 struct SaveAccelConfig {
-    bool   async_save_spool          = true;    // Background atomic disk commit for local .hoi4 saves via AsyncCommitSpool
-    bool (*is_mp_active_fn)() noexcept = nullptr; // Optional MP transfer active probe (bypasses async spool during Hotjoin)
+    bool   async_save_spool            = true;
+    bool   skip_set_buffer_hook        = false;
+    bool (*is_mp_active_fn)() noexcept = nullptr;
 };
 
 struct SaveAccelStats {

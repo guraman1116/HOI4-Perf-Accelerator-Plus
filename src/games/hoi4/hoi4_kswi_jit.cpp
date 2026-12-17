@@ -344,8 +344,6 @@ void ResolveAddOffsiteBuildingEffectRtti(uintptr_t base) noexcept {
     }
 }
 
-//     W^X dual-mapped slab pool & CompactX64Asm provided by clausewitz_kit.
-
 ckit::jit::DualMapWxCodeSlabPool g_l2_slab_pool;
 
 void* CommitL2JitCode(const uint8_t* code_bytes, size_t len, bool is_leaf) {
