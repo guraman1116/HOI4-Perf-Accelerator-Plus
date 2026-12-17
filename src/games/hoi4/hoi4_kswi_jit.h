@@ -85,5 +85,6 @@ void ShutdownKswiJit(bool process_terminating = false) noexcept;
 bool RunKswiJitUnitTests();
 bool RunL2JitTransientAbaRegressionTest();
 bool RunKswiPurityLatticeJitTest();
+bool RunKswiBoolDagFoldJitTest();
 
 } // namespace hoi4_accel

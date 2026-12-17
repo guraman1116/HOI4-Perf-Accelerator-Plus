@@ -6,6 +6,7 @@
 
 #include "hoi4_kswi_jit.h"
 #include "hoi4_sigs.h"
+#include "bool_dag_fold.h"
 #include "correlated_predicate_opt.h"
 #include "flag_container_index.h"
 #include "hook_util.h"
@@ -439,13 +440,41 @@ struct L2CompileCtx {
     uint32_t                       nodes_reordered   = 0u;
     bool                           needs_country     = false;
 
-    static constexpr uint32_t kMaxDepth = 6u;
-    static constexpr uint32_t kMaxNodes = 64u;
+    static constexpr uint32_t kMaxDepth        = 6u;
+    static constexpr uint32_t kMaxFlattenDepth = 4u;
+    static constexpr uint32_t kMaxNodes        = 64u;
+
+    struct FoldedChildrenResult {
+        ChildInfo                 items[ckit::jit::kMaxBoolExprNodes]{};
+        int32_t                   count       = 0;
+        ckit::jit::FoldResultKind kind        = ckit::jit::FoldResultKind::kEvalList;
+        bool                      did_flatten = false;
+        bool                      did_dedup   = false;
+    };
+
+    static uint64_t MakePureLeafCanonicalKey(uintptr_t vt, uint64_t payload_key) noexcept {
+        const uint64_t vt_id = (g_host_lo != 0u && vt >= g_host_lo)
+                                   ? static_cast<uint64_t>(vt - g_host_lo)
+                                   : static_cast<uint64_t>(vt);
+        uint64_t h = 0xCBF29CE484222325ULL;
+        h ^= vt_id;
+        h *= 0x100000001B3ULL;
+        h ^= payload_key;
+        h *= 0x100000001B3ULL;
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27;
+        h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31;
+        return (h != 0ULL) ? h : 1ULL;
+    }
 
     uint32_t ClassifyPureLeafCost(const uint8_t* leaf,
                                   uintptr_t vt,
                                   uintptr_t v2,
-                                  uintptr_t v3) const noexcept {
+                                  uintptr_t v3,
+                                  uint64_t* out_canonical_key = nullptr) const noexcept {
+        if (out_canonical_key) *out_canonical_key = 0u;
         if (!needs_country || !g_gamestate_slot || !g_off_gs_tag_to_idx || !g_off_gs_countries ||
             !IsRetFalseStub(v2) || g_addr_trigger_is_valid == 0u || v3 != g_addr_trigger_is_valid) {
             return 0u;
@@ -454,26 +483,39 @@ struct L2CompileCtx {
         if (v22 == 0u) return 0u;
 
         if (v22 == g_addr_is_major_eval) {
+            const uint8_t expected = *reinterpret_cast<const uint8_t*>(leaf + 0x58);
+            if (out_canonical_key) *out_canonical_key = MakePureLeafCanonicalKey(vt, static_cast<uint64_t>(expected));
             return 2u;
         }
         if (v22 == g_addr_tag_eval) {
             const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
             uint32_t target_tag = 0u;
-            return TryResolveStaticTagTarget(leaf, v23, target_tag) ? 4u : 0u;
+            if (!TryResolveStaticTagTarget(leaf, v23, target_tag)) return 0u;
+            if (out_canonical_key) *out_canonical_key = MakePureLeafCanonicalKey(vt, static_cast<uint64_t>(target_tag));
+            return 4u;
         }
         if (v22 == g_addr_orig_tag_eval) {
             const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
             uint32_t target_tag = 0u;
-            return TryResolveStaticTagTarget(leaf, v23, target_tag) ? 5u : 0u;
+            if (!TryResolveStaticTagTarget(leaf, v23, target_tag)) return 0u;
+            if (out_canonical_key) *out_canonical_key = MakePureLeafCanonicalKey(vt, static_cast<uint64_t>(target_tag));
+            return 5u;
         }
         if (v22 == g_addr_has_gov_eval) {
             const uint8_t* const ideo = *reinterpret_cast<const uint8_t* const*>(leaf + 0x58);
-            return (reinterpret_cast<uintptr_t>(ideo) >= 0x10000ULL) ? 6u : 0u;
+            if (reinterpret_cast<uintptr_t>(ideo) < 0x10000ULL) return 0u;
+            const int32_t expected_id = *reinterpret_cast<const int32_t*>(ideo + 0x08);
+            if (out_canonical_key) {
+                *out_canonical_key = MakePureLeafCanonicalKey(vt, static_cast<uint64_t>(static_cast<uint32_t>(expected_id)));
+            }
+            return 6u;
         }
         if (v22 == g_addr_is_neighbor_eval) {
             const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
             uint32_t target_tag = 0u;
-            return TryResolveStaticTagTarget(leaf, v23, target_tag) ? 7u : 0u;
+            if (!TryResolveStaticTagTarget(leaf, v23, target_tag)) return 0u;
+            if (out_canonical_key) *out_canonical_key = MakePureLeafCanonicalKey(vt, static_cast<uint64_t>(target_tag));
+            return 7u;
         }
         if (v22 == g_addr_has_tech_eval) {
             if (!g_off_country_tech || !g_off_tech_id || !g_off_ctech_entries_ptr ||
@@ -484,12 +526,18 @@ struct L2CompileCtx {
             if (reinterpret_cast<uintptr_t>(tech) < 0x10000ULL) return 0u;
             if (*reinterpret_cast<const uint8_t*>(tech + 0x40) == 0u) return 0u;
             const int32_t tech_id = *reinterpret_cast<const int32_t*>(tech + g_off_tech_id);
-            return (tech_id >= 1 && tech_id <= 65535) ? 8u : 0u;
+            if (tech_id < 1 || tech_id > 65535) return 0u;
+            if (out_canonical_key) {
+                *out_canonical_key = MakePureLeafCanonicalKey(vt, static_cast<uint64_t>(static_cast<uint32_t>(tech_id)));
+            }
+            return 8u;
         }
         if (v22 == g_addr_has_war_with_eval) {
             const uintptr_t v23 = *reinterpret_cast<const uintptr_t*>(vt + 0xB8u);
             uint32_t target_tag = 0u;
-            return TryResolveStaticTagTarget(leaf, v23, target_tag) ? 10u : 0u;
+            if (!TryResolveStaticTagTarget(leaf, v23, target_tag)) return 0u;
+            if (out_canonical_key) *out_canonical_key = MakePureLeafCanonicalKey(vt, static_cast<uint64_t>(target_tag));
+            return 10u;
         }
         if (v22 == g_addr_has_idea_eval && g_fn_idea_is_char_token != nullptr) {
             const uint8_t* const gs = *g_gamestate_slot;
@@ -500,9 +548,197 @@ struct L2CompileCtx {
             if (*reinterpret_cast<const int8_t*>(leaf + 0x198) != 1) return 0u;
             const uint8_t* const idea_ptr = *reinterpret_cast<const uint8_t* const*>(leaf + 0xC8);
             if (reinterpret_cast<uintptr_t>(idea_ptr) < 0x10000ULL || idea_ptr[0x38] == 0u) return 0u;
+            if (out_canonical_key) {
+                *out_canonical_key = MakePureLeafCanonicalKey(vt, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(idea_ptr)));
+            }
             return 24u;
         }
         return 0u;
+    }
+
+    static ckit::jit::BoolOp ModeToBoolOp(uint8_t bmode) noexcept {
+        if (bmode == 0u) return ckit::jit::BoolOp::kAnd;
+        if (bmode == 1u) return ckit::jit::BoolOp::kNor;
+        return ckit::jit::BoolOp::kOr;
+    }
+
+    bool IsFlattenableChildCombinator(const uint8_t* ch,
+                                      uintptr_t ch_vt,
+                                      uintptr_t ch_v2,
+                                      uintptr_t ch_v3,
+                                      uint8_t parent_bmode,
+                                      uint8_t& out_ch_bmode) const noexcept {
+        if (!IsRetFalseStub(ch_v2) || g_addr_trigger_is_valid == 0u || ch_v3 != g_addr_trigger_is_valid) {
+            return false;
+        }
+        const uintptr_t ch_v14 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x70u);
+        const uintptr_t ch_v22 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0xB0u);
+        if (!IsReqZeroStub(ch_v14) || (*reinterpret_cast<const uint32_t*>(ch + 0x24) & 0x800u) != 0u) {
+            return false;
+        }
+        if (parent_bmode == 0u) {
+            if (g_addr_and_trig_eval != 0u && ch_v22 == g_addr_and_trig_eval) {
+                out_ch_bmode = 0u;
+                return true;
+            }
+        } else {
+            if (g_addr_or_trig_eval != 0u && ch_v22 == g_addr_or_trig_eval) {
+                out_ch_bmode = 2u;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    uint16_t BuildBoolExprSubtree(ckit::jit::BoolExprTree& tree,
+                                  ChildInfo* pool,
+                                  uint32_t& pool_cnt,
+                                  const uint8_t* node,
+                                  uint8_t bmode,
+                                  uint32_t sub_depth,
+                                  bool& did_flatten) const noexcept {
+        const int32_t count = *reinterpret_cast<const int32_t*>(node + 0x14);
+        if (count < 0 || count > static_cast<int32_t>(ckit::jit::kMaxBoolExprNodes)) {
+            return ckit::jit::kInvalidBoolNode;
+        }
+        if (count == 0) {
+            return tree.AddOp(ModeToBoolOp(bmode), nullptr, 0u, true, 0u);
+        }
+        const auto* const* arr = *reinterpret_cast<const uint8_t* const* const*>(node + 0x08);
+        if (reinterpret_cast<uintptr_t>(arr) < 0x10000ULL) {
+            return ckit::jit::kInvalidBoolNode;
+        }
+
+        uint16_t child_nodes[ckit::jit::kMaxBoolExprNodes]{};
+        for (int32_t i = 0; i < count; ++i) {
+            const uint8_t* ch = arr[i];
+            if (!ch || reinterpret_cast<uintptr_t>(ch) < 0x10000ULL) return ckit::jit::kInvalidBoolNode;
+            if (IsPointerOnCurrentStack(reinterpret_cast<uintptr_t>(ch))) return ckit::jit::kInvalidBoolNode;
+            const uintptr_t ch_vt = *reinterpret_cast<const uintptr_t*>(ch);
+            if (ch_vt < 0x10000ULL) return ckit::jit::kInvalidBoolNode;
+            const uintptr_t ch_v2 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x10u);
+            const uintptr_t ch_v3 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x18u);
+            if (!IsValidHostCodePtr(ch_v2) || !IsValidHostCodePtr(ch_v3)) return ckit::jit::kInvalidBoolNode;
+
+            uint8_t ch_bmode = 0u;
+            bool expanded = false;
+            if (sub_depth < kMaxFlattenDepth && ch != node &&
+                IsFlattenableChildCombinator(ch, ch_vt, ch_v2, ch_v3, bmode, ch_bmode)) {
+                const int32_t sub_cnt    = *reinterpret_cast<const int32_t*>(ch + 0x14);
+                const uint32_t rem_nodes = ckit::jit::kMaxBoolExprNodes - tree.node_count;
+                const uint32_t rem_edges = ckit::jit::kMaxBoolExprEdges - tree.edge_count;
+                const uint32_t rem_pool  = ckit::jit::kMaxBoolExprNodes - pool_cnt;
+                const uint32_t sib_res   = static_cast<uint32_t>(count - i);
+                if (sub_cnt >= 0 &&
+                    static_cast<uint32_t>(sub_cnt) + sib_res + 1u <= rem_nodes &&
+                    static_cast<uint32_t>(sub_cnt) + static_cast<uint32_t>(count) <= rem_edges &&
+                    static_cast<uint32_t>(sub_cnt) + sib_res <= rem_pool) {
+                    const uint32_t snap_nodes = tree.node_count;
+                    const uint32_t snap_edges = tree.edge_count;
+                    const uint32_t snap_pool  = pool_cnt;
+                    const bool     snap_ovf   = tree.overflowed;
+                    const bool     snap_flat  = did_flatten;
+                    const uint16_t sub_idx = BuildBoolExprSubtree(
+                        tree, pool, pool_cnt, ch, ch_bmode, sub_depth + 1u, did_flatten);
+                    if (sub_idx != ckit::jit::kInvalidBoolNode && !tree.overflowed) {
+                        child_nodes[i] = sub_idx;
+                        did_flatten    = true;
+                        expanded       = true;
+                    } else {
+                        tree.node_count = snap_nodes;
+                        tree.edge_count = snap_edges;
+                        tree.overflowed = snap_ovf;
+                        pool_cnt        = snap_pool;
+                        did_flatten     = snap_flat;
+                    }
+                }
+            }
+
+            if (!expanded) {
+                if (pool_cnt >= ckit::jit::kMaxBoolExprNodes) {
+                    return ckit::jit::kInvalidBoolNode;
+                }
+                const uint32_t leaf_id = pool_cnt++;
+                pool[leaf_id] = { ch, ch_vt, ch_v2, ch_v3 };
+
+                uint64_t canon_key = 0u;
+                const uint32_t w   = ClassifyPureLeafCost(ch, ch_vt, ch_v2, ch_v3, &canon_key);
+                const bool is_pure = (w > 0u);
+                const uint16_t lf_idx = tree.AddLeaf(
+                    leaf_id,
+                    is_pure ? canon_key : 0u,
+                    is_pure ? static_cast<uint16_t>(w) : 16u,
+                    is_pure,
+                    false);
+                if (lf_idx == ckit::jit::kInvalidBoolNode) {
+                    return ckit::jit::kInvalidBoolNode;
+                }
+                child_nodes[i] = lf_idx;
+            }
+        }
+
+        return tree.AddOp(ModeToBoolOp(bmode), child_nodes, static_cast<uint32_t>(count), true, 0u);
+    }
+
+    bool FoldBoolNode(const uint8_t* node, uint8_t bmode, FoldedChildrenResult& out) const noexcept {
+        out = FoldedChildrenResult{};
+        if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000ULL ||
+            IsPointerOnCurrentStack(reinterpret_cast<uintptr_t>(node))) {
+            return false;
+        }
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(node);
+        if (vt < 0x10000ULL) return false;
+        const uintptr_t v2 = *reinterpret_cast<const uintptr_t*>(vt + 0x10u);
+        const uintptr_t v3 = *reinterpret_cast<const uintptr_t*>(vt + 0x18u);
+        if (!IsValidHostCodePtr(v2) || !IsValidHostCodePtr(v3)) return false;
+
+        const int32_t raw_cnt = *reinterpret_cast<const int32_t*>(node + 0x14);
+        if (raw_cnt < 0 || raw_cnt > static_cast<int32_t>(ckit::jit::kMaxBoolExprNodes)) {
+            return false;
+        }
+
+        ckit::jit::BoolExprTree tree{};
+        ChildInfo pool[ckit::jit::kMaxBoolExprNodes]{};
+        uint32_t pool_cnt = 0u;
+        bool did_flatten  = false;
+        const uint16_t root_idx = BuildBoolExprSubtree(tree, pool, pool_cnt, node, bmode, 0u, did_flatten);
+        if (root_idx == ckit::jit::kInvalidBoolNode || tree.overflowed) {
+            return false;
+        }
+
+        const ckit::jit::FoldedBoolPlan plan =
+            ckit::jit::FlattenAndFoldBoolExpr(tree, root_idx, kMaxFlattenDepth);
+        if (plan.overflowed) {
+            return false;
+        }
+
+        out.kind        = plan.kind;
+        out.did_flatten = did_flatten;
+        if (plan.kind == ckit::jit::FoldResultKind::kConstTrue ||
+            plan.kind == ckit::jit::FoldResultKind::kConstFalse) {
+            out.count     = 0;
+            out.did_dedup = (pool_cnt > 0u);
+            return true;
+        }
+        if (plan.force_short_circuit_tail || plan.count > ckit::jit::kMaxBoolExprNodes) {
+            return false;
+        }
+
+        const bool expect_single_nor_inv =
+            (bmode == 1u && plan.count == 1u && plan.eval_op == ckit::jit::BoolOp::kAnd);
+        for (uint32_t i = 0u; i < plan.count; ++i) {
+            const ckit::jit::FoldedBoolItem& it = plan.items[i];
+            if (it.kind != ckit::jit::FoldItemKind::kLeaf || it.leaf_id >= pool_cnt) {
+                return false;
+            }
+            if (it.invert != expect_single_nor_inv) {
+                return false;
+            }
+            out.items[i] = pool[it.leaf_id];
+        }
+        out.count     = static_cast<int32_t>(plan.count);
+        out.did_dedup = (plan.count < pool_cnt);
+        return true;
     }
 
     __declspec(noinline)
@@ -914,8 +1150,13 @@ struct L2CompileCtx {
         return false;
     }
 
-    // Emits a single child node strictly in-order, jumping to `true_lbl` or `false_lbl`.
-    bool EmitNode(const uint8_t* node, uint32_t true_lbl, uint32_t false_lbl, uint32_t depth, bool is_root_bool, uint8_t root_mode) {
+    bool EmitNode(const uint8_t* node,
+                  uint32_t true_lbl,
+                  uint32_t false_lbl,
+                  uint32_t depth,
+                  bool is_root_bool,
+                  uint8_t root_mode,
+                  const FoldedChildrenResult* pre_folded = nullptr) {
         if (!node || reinterpret_cast<uintptr_t>(node) < 0x10000ULL) return false;
         if (IsPointerOnCurrentStack(reinterpret_cast<uintptr_t>(node))) return false;
         if (nodes_emitted >= kMaxNodes) return false;
@@ -939,23 +1180,60 @@ struct L2CompileCtx {
         }
 
         if (is_bool) {
-            const int32_t count = *reinterpret_cast<const int32_t*>(node + 0x14);
-            if (count <= 0) {
-                a.EmitJmp((bmode == 2u) ? false_lbl : true_lbl);
-                return true;
+            FoldedChildrenResult local_folded{};
+            const FoldedChildrenResult* folded = pre_folded;
+            if (!folded && FoldBoolNode(node, bmode, local_folded)) {
+                folded = &local_folded;
             }
-            if (count > static_cast<int32_t>(kMaxNodes)) return false;
-            const auto* const* arr = *reinterpret_cast<const uint8_t* const* const*>(node + 0x08);
-            if (reinterpret_cast<uintptr_t>(arr) < 0x10000ULL) return false;
+
+            const ChildInfo* emit_children = nullptr;
+            ChildInfo raw_children[kMaxNodes]{};
+            int32_t count = 0;
+            bool samples_aligned = is_root_bool;
+
+            if (folded) {
+                if (folded->kind == ckit::jit::FoldResultKind::kConstTrue) {
+                    a.EmitJmp(true_lbl);
+                    return true;
+                }
+                if (folded->kind == ckit::jit::FoldResultKind::kConstFalse) {
+                    a.EmitJmp(false_lbl);
+                    return true;
+                }
+                emit_children   = folded->items;
+                count           = folded->count;
+                samples_aligned = is_root_bool && !folded->did_flatten && !folded->did_dedup;
+            } else {
+                count = *reinterpret_cast<const int32_t*>(node + 0x14);
+                if (count <= 0) {
+                    a.EmitJmp((bmode == 2u) ? false_lbl : true_lbl);
+                    return true;
+                }
+                if (count > static_cast<int32_t>(kMaxNodes)) return false;
+                const auto* const* arr = *reinterpret_cast<const uint8_t* const* const*>(node + 0x08);
+                if (reinterpret_cast<uintptr_t>(arr) < 0x10000ULL) return false;
+                for (int32_t i = 0; i < count; ++i) {
+                    const uint8_t* ch = arr[i];
+                    if (!ch || reinterpret_cast<uintptr_t>(ch) < 0x10000ULL) return false;
+                    if (IsPointerOnCurrentStack(reinterpret_cast<uintptr_t>(ch))) return false;
+                    const uintptr_t ch_vt = *reinterpret_cast<const uintptr_t*>(ch);
+                    if (ch_vt < 0x10000ULL) return false;
+                    const uintptr_t ch_v2 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x10u);
+                    const uintptr_t ch_v3 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x18u);
+                    if (!IsValidHostCodePtr(ch_v2) || !IsValidHostCodePtr(ch_v3)) return false;
+                    raw_children[i] = {ch, ch_vt, ch_v2, ch_v3};
+                }
+                emit_children = raw_children;
+            }
+
             if (nodes_emitted + static_cast<uint32_t>(count) > kMaxNodes) {
-                // Too large to flatten inner composite — emit direct call if non-root
                 if (!is_root_bool) {
                     ++nodes_emitted;
                     a.MovR64Imm64(L2Asm::RCX, reinterpret_cast<uint64_t>(node));
-                    a.B(0x48u, 0x89u, 0xDAu); // mov rdx, rbx
+                    a.B(0x48u, 0x89u, 0xDAu);
                     a.MovR64Imm64(L2Asm::RAX, v22);
-                    a.B(0xFFu, 0xD0u);        // call rax
-                    a.B(0x84u, 0xC0u);        // test al, al
+                    a.B(0xFFu, 0xD0u);
+                    a.B(0x84u, 0xC0u);
                     a.EmitJcc(L2Asm::CC_NE, true_lbl);
                     a.EmitJmp(false_lbl);
                     return true;
@@ -963,26 +1241,13 @@ struct L2CompileCtx {
                 return false;
             }
 
-            ChildInfo children[kMaxNodes]{};
-            for (int32_t i = 0; i < count; ++i) {
-                const uint8_t* ch = arr[i];
-                if (!ch || reinterpret_cast<uintptr_t>(ch) < 0x10000ULL) return false;
-                if (IsPointerOnCurrentStack(reinterpret_cast<uintptr_t>(ch))) return false;
-                const uintptr_t ch_vt = *reinterpret_cast<const uintptr_t*>(ch);
-                if (ch_vt < 0x10000ULL) return false;
-                const uintptr_t ch_v2 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x10u);
-                const uintptr_t ch_v3 = *reinterpret_cast<const uintptr_t*>(ch_vt + 0x18u);
-                if (!IsValidHostCodePtr(ch_v2) || !IsValidHostCodePtr(ch_v3)) return false;
-                children[i] = {ch, ch_vt, ch_v2, ch_v3};
-            }
-
             uint32_t order[kMaxNodes]{};
-            if (ScheduleBoolChildren(children, count, bmode, is_root_bool, order)) {
+            if (ScheduleBoolChildren(emit_children, count, bmode, samples_aligned, order)) {
                 ++nodes_reordered;
             }
 
             for (int32_t slot_i = 0; slot_i < count; ++slot_i) {
-                const ChildInfo& ci = children[order[slot_i]];
+                const ChildInfo& ci = emit_children[order[slot_i]];
                 const uint8_t* ch   = ci.ptr;
                 const uintptr_t ch_v2 = ci.v2;
                 const uintptr_t ch_v3 = ci.v3;
@@ -1125,6 +1390,22 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
     uint32_t scan_budget = L2CompileCtx::kMaxNodes;
     ctx.needs_country = (g_gamestate_slot != nullptr) && ctx.ScanNeedsCountry(root, 0u, scan_budget);
 
+    L2CompileCtx::FoldedChildrenResult root_folded{};
+    const bool root_fold_ok = ctx.FoldBoolNode(root, mode, root_folded);
+    if (root_fold_ok &&
+        (root_folded.kind == ckit::jit::FoldResultKind::kConstTrue ||
+         root_folded.kind == ckit::jit::FoldResultKind::kConstFalse)) {
+        if (root_folded.kind == ckit::jit::FoldResultKind::kConstTrue) {
+            ctx.a.B(0xB8u); ctx.a.I32(1);
+        } else {
+            ctx.a.B(0x31u, 0xC0u);
+        }
+        ctx.a.B(0xC3u);
+        void* const rx = CommitL2JitCode(ctx.a.code.data(), ctx.a.code.size(), true);
+        if (!rx) return nullptr;
+        return reinterpret_cast<FnBoolTrigEval>(rx);
+    }
+
     ctx.a.EmitPrologue();
 
     if (ctx.needs_country && g_off_gs_tag_to_idx && g_off_gs_countries) {
@@ -1162,7 +1443,7 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
     const uint32_t false_lbl = ctx.a.NewLabel();
     const uint32_t epi_lbl   = ctx.a.NewLabel();
 
-    if (!ctx.EmitNode(root, true_lbl, false_lbl, 0u, true, mode)) {
+    if (!ctx.EmitNode(root, true_lbl, false_lbl, 0u, true, mode, root_fold_ok ? &root_folded : nullptr)) {
         return nullptr;
     }
 
@@ -2124,6 +2405,8 @@ uint8_t __fastcall MockLeafEval(void* self, void*) noexcept {
 int g_mock_v3_calls = 0;
 uint8_t __fastcall MockTriggerIsValid(void*, void*) noexcept { ++g_mock_v3_calls; return 0u; }
 uint8_t __fastcall MockAndRootV22(void*, void*) noexcept     { return 10u; }
+uint8_t __fastcall MockNorRootV22(void*, void*) noexcept     { return 18u; }
+uint8_t __fastcall MockOrRootV22(void*, void*) noexcept      { return 19u; }
 uint8_t __fastcall MockNeighborV22(void*, void*) noexcept    { return 11u; }
 uint8_t __fastcall MockHasWarV22(void*, void*) noexcept      { return 12u; }
 uint8_t __fastcall MockOrigTagV22(void*, void*) noexcept     { return 13u; }
@@ -3057,7 +3340,6 @@ bool RunKswiPurityLatticeJitTest() {
         delete[] ch3;
     }
 
-    // 3. Fast fallback: identical weights or purity barrier isolating singletons -> identity order, reordered == 0
     {
         auto* ch_eq = new void*[3]{ lf_major, lf_major, lf_major };
         auto* rt_eq = new uint8_t[0x40]{};
@@ -3066,9 +3348,24 @@ bool RunKswiPurityLatticeJitTest() {
         *reinterpret_cast<int32_t*>(rt_eq + 0x14) = 3;
         uint32_t inl_eq = 0u, reord_eq = 0u;
         FnBoolTrigEval fn_eq = CompileBoolTriggerL2(rt_eq, 0u, inl_eq, nullptr, 0u, &reord_eq);
-        if (!fn_eq || inl_eq != 3u || reord_eq != 0u) ok = false;
+        if (!fn_eq || inl_eq != 1u || reord_eq != 0u) ok = false;
         delete[] rt_eq;
         delete[] ch_eq;
+
+        auto* lf_major0 = new uint8_t[0x70]{};
+        *reinterpret_cast<void***>(lf_major0) = vt_major;
+        lf_major0[0x58] = 0u;
+        auto* ch_dist = new void*[2]{ lf_major, lf_major0 };
+        auto* rt_dist = new uint8_t[0x40]{};
+        *reinterpret_cast<void***>(rt_dist + 0x00) = root_vt;
+        *reinterpret_cast<void***>(rt_dist + 0x08) = ch_dist;
+        *reinterpret_cast<int32_t*>(rt_dist + 0x14) = 2;
+        uint32_t inl_dist = 0u, reord_dist = 0u;
+        FnBoolTrigEval fn_dist = CompileBoolTriggerL2(rt_dist, 0u, inl_dist, nullptr, 0u, &reord_dist);
+        if (!fn_dist || inl_dist != 2u || reord_dist != 0u) ok = false;
+        delete[] rt_dist;
+        delete[] ch_dist;
+        delete[] lf_major0;
 
         auto* ch_bar = new void*[3]{ lf_idea, lf_barrier, lf_major };
         auto* rt_bar = new uint8_t[0x40]{};
@@ -3111,6 +3408,319 @@ bool RunKswiPurityLatticeJitTest() {
     delete[] tech_mgr; delete[] tech_entry; delete[] tech_def;
     delete[] politics; delete[] idea_def;
     delete[] diplo_mgr; delete[] war_rel; delete[] war_obj; delete[] fake_mgr;
+    return ok;
+}
+
+bool RunKswiBoolDagFoldJitTest() {
+    OnKswiJitSessionReset();
+    const uintptr_t prev_lo         = g_host_lo;
+    const uintptr_t prev_hi         = g_host_hi;
+    const auto      prev_gs         = g_gamestate_slot;
+    const auto      prev_v3         = g_addr_trigger_is_valid;
+    const auto      prev_rf         = g_addr_trig_ret_false;
+    const auto      prev_rz         = g_addr_trig_req_zero;
+    const auto      prev_and        = g_addr_and_trig_eval;
+    const auto      prev_nor        = g_addr_nor_trig_eval;
+    const auto      prev_or         = g_addr_or_trig_eval;
+    const auto      prev_major      = g_addr_is_major_eval;
+    const auto      prev_idea       = g_addr_has_idea_eval;
+    const auto      prev_char_tok   = g_fn_idea_is_char_token;
+    const uint32_t  prev_off_tag    = g_off_gs_tag_to_idx;
+    const uint32_t  prev_off_ctry   = g_off_gs_countries;
+
+    g_off_gs_tag_to_idx     = 0x340u;
+    g_off_gs_countries      = 0x310u;
+    g_host_lo               = 0u;
+    g_host_hi               = 0u;
+    g_addr_trigger_is_valid = reinterpret_cast<uintptr_t>(&MockTriggerIsValid);
+    g_addr_trig_ret_false   = reinterpret_cast<uintptr_t>(&MockRetFalse);
+    g_addr_trig_req_zero    = reinterpret_cast<uintptr_t>(&MockReqZero);
+    g_addr_and_trig_eval    = reinterpret_cast<uintptr_t>(&MockAndRootV22);
+    g_addr_nor_trig_eval    = reinterpret_cast<uintptr_t>(&MockNorRootV22);
+    g_addr_or_trig_eval     = reinterpret_cast<uintptr_t>(&MockOrRootV22);
+    g_addr_is_major_eval    = reinterpret_cast<uintptr_t>(&MockIsMajorV22);
+    g_addr_has_idea_eval    = reinterpret_cast<uintptr_t>(&MockHasIdeaV22);
+    g_fn_idea_is_char_token = &MockIdeaNotCharToken;
+
+    auto* idea_def = new uint8_t[0x50]{};
+    idea_def[0x38] = 1u;
+    void* idea_arr[4]{ idea_def, nullptr, nullptr, nullptr };
+    auto* politics = new uint8_t[0xE0]{};
+    *reinterpret_cast<void***>(politics + 0x50) = idea_arr;
+    *reinterpret_cast<int32_t*>(politics + 0x5C) = 1;
+
+    auto* ctry_src = new uint8_t[0x1500]{};
+    *reinterpret_cast<int32_t*>(ctry_src + 0x08)  = 1;
+    *reinterpret_cast<int32_t*>(ctry_src + 0x484) = 1;
+    ctry_src[0x145A]                              = 1u;
+    *reinterpret_cast<uint8_t**>(ctry_src + 0xF90) = politics;
+
+    uint8_t* countries[4]{ nullptr, ctry_src, nullptr, nullptr };
+    int32_t  tag_to_idx[8]{ 0, 1, 0, 0, 0, 0, 0, 0 };
+    auto* fake_idea_db = new uint8_t[0x20]{};
+    auto* fake_gs      = new uint8_t[0x700]{};
+    *reinterpret_cast<uint8_t***>(fake_gs + g_off_gs_countries)        = countries;
+    *reinterpret_cast<int32_t*>(fake_gs + g_off_gs_countries + 0x0Cu)  = 4;
+    *reinterpret_cast<int32_t**>(fake_gs + g_off_gs_tag_to_idx)        = tag_to_idx;
+    *reinterpret_cast<int32_t*>(fake_gs + g_off_gs_tag_to_idx + 0x0Cu) = 8;
+    *reinterpret_cast<uint8_t**>(fake_gs + 0x6A8)                      = fake_idea_db;
+    const uint8_t* gs_ptr = fake_gs;
+    g_gamestate_slot      = &gs_ptr;
+
+    void* vt_major[24]{};
+    vt_major[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_major[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    vt_major[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_major[22] = reinterpret_cast<void*>(&MockIsMajorV22);
+    auto* lf_a1 = new uint8_t[0x70]{};
+    auto* lf_a2 = new uint8_t[0x70]{};
+    *reinterpret_cast<void***>(lf_a1) = vt_major;
+    *reinterpret_cast<void***>(lf_a2) = vt_major;
+    lf_a1[0x58] = 1u;
+    lf_a2[0x58] = 1u;
+
+    void* vt_idea[24]{};
+    vt_idea[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_idea[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    vt_idea[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_idea[22] = reinterpret_cast<void*>(&MockHasIdeaV22);
+    auto* lf_b1 = new uint8_t[0x1A0]{};
+    auto* lf_b2 = new uint8_t[0x1A0]{};
+    *reinterpret_cast<void***>(lf_b1)          = vt_idea;
+    *reinterpret_cast<uint8_t**>(lf_b1 + 0xC8) = idea_def;
+    *reinterpret_cast<int8_t*>(lf_b1 + 0x198)  = 1;
+    *reinterpret_cast<void***>(lf_b2)          = vt_idea;
+    *reinterpret_cast<uint8_t**>(lf_b2 + 0xC8) = idea_def;
+    *reinterpret_cast<int8_t*>(lf_b2 + 0x198)  = 1;
+
+    struct MutatingBarrier {
+        void**   vtable;
+        uint8_t  result;
+        int*     calls;
+        uint8_t* mutate_byte;
+        uint8_t  mutate_val;
+    };
+    static auto eval_mut_bar = +[](void* self, void*) noexcept -> uint8_t {
+        auto* m = reinterpret_cast<MutatingBarrier*>(self);
+        if (m->calls) ++(*m->calls);
+        if (m->mutate_byte) *m->mutate_byte = m->mutate_val;
+        return m->result;
+    };
+    void* vt_bar[24]{};
+    vt_bar[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_bar[3]  = reinterpret_cast<void*>(eval_mut_bar);
+    vt_bar[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_bar[22] = reinterpret_cast<void*>(eval_mut_bar);
+    int bar_calls = 0;
+    auto* lf_bar = new MutatingBarrier{ vt_bar, 1u, &bar_calls, nullptr, 0u };
+
+    void* vt_and[24]{};
+    vt_and[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_and[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    vt_and[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_and[22] = reinterpret_cast<void*>(&MockAndRootV22);
+
+    void* vt_nor[24]{};
+    vt_nor[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_nor[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    vt_nor[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_nor[22] = reinterpret_cast<void*>(&MockNorRootV22);
+
+    void* vt_or[24]{};
+    vt_or[2]  = reinterpret_cast<void*>(&MockRetFalse);
+    vt_or[3]  = reinterpret_cast<void*>(&MockTriggerIsValid);
+    vt_or[14] = reinterpret_cast<void*>(&MockReqZero);
+    vt_or[22] = reinterpret_cast<void*>(&MockOrRootV22);
+
+    auto make_comb = [](void** vt, void** arr, int32_t cnt) -> uint8_t* {
+        auto* n = new uint8_t[0x40]{};
+        *reinterpret_cast<void***>(n + 0x00) = vt;
+        *reinterpret_cast<void***>(n + 0x08) = arr;
+        *reinterpret_cast<int32_t*>(n + 0x14) = cnt;
+        return n;
+    };
+
+    uint8_t scope[0x80]{};
+    *reinterpret_cast<int32_t*>(scope + 0x08) = 1;
+    bool ok = true;
+
+    // 1. Nested AND(a1, AND(b1, a2)) -> flattens and deduplicates distinct-instance equal-key leaves to 2 leaves
+    {
+        auto* inner_ch = new void*[2]{ lf_b1, lf_a2 };
+        auto* inner_nd = make_comb(vt_and, inner_ch, 2);
+        auto* outer_ch = new void*[2]{ lf_a1, inner_nd };
+        auto* outer_nd = make_comb(vt_and, outer_ch, 2);
+
+        uint32_t inl = 0u, reord = 0u;
+        FnBoolTrigEval fn = CompileBoolTriggerL2(outer_nd, 0u, inl, nullptr, 0u, &reord);
+        if (!fn || inl != 2u) {
+            ok = false;
+        }
+        for (uint32_t m = 0u; m < 4u && ok; ++m) {
+            const bool ba = (m & 1u) != 0u;
+            const bool bb = (m & 2u) != 0u;
+            ctry_src[0x145A] = ba ? 1u : 0u;
+            *reinterpret_cast<int32_t*>(politics + 0x5C) = bb ? 1 : 0;
+            const uint8_t want = (ba && bb) ? 1u : 0u;
+            if (fn(nullptr, scope) != want) ok = false;
+        }
+        delete[] outer_nd; delete[] outer_ch; delete[] inner_nd; delete[] inner_ch;
+    }
+
+    // 2. Nested AND(b1, AND(a1, b2)) -> flattens, deduplicates b2, then SOS-DP schedules cheaper a1 before b1
+    {
+        auto* inner_ch = new void*[2]{ lf_a1, lf_b2 };
+        auto* inner_nd = make_comb(vt_and, inner_ch, 2);
+        auto* outer_ch = new void*[2]{ lf_b1, inner_nd };
+        auto* outer_nd = make_comb(vt_and, outer_ch, 2);
+
+        uint32_t inl = 0u, reord = 0u;
+        FnBoolTrigEval fn = CompileBoolTriggerL2(outer_nd, 0u, inl, nullptr, 0u, &reord);
+        if (!fn || inl != 2u || reord != 1u) {
+            ok = false;
+        }
+        for (uint32_t m = 0u; m < 4u && ok; ++m) {
+            const bool ba = (m & 1u) != 0u;
+            const bool bb = (m & 2u) != 0u;
+            ctry_src[0x145A] = ba ? 1u : 0u;
+            *reinterpret_cast<int32_t*>(politics + 0x5C) = bb ? 1 : 0;
+            const uint8_t want = (ba && bb) ? 1u : 0u;
+            if (fn(nullptr, scope) != want) ok = false;
+        }
+        delete[] outer_nd; delete[] outer_ch; delete[] inner_nd; delete[] inner_ch;
+    }
+
+    // 3. Barrier preservation: AND(a1, AND(bar, a2)) must NOT deduplicate a2 across bar, and bar call count exact
+    {
+        auto* inner_ch = new void*[2]{ lf_bar, lf_a2 };
+        auto* inner_nd = make_comb(vt_and, inner_ch, 2);
+        auto* outer_ch = new void*[2]{ lf_a1, inner_nd };
+        auto* outer_nd = make_comb(vt_and, outer_ch, 2);
+
+        uint32_t inl = 0u, reord = 0u;
+        FnBoolTrigEval fn = CompileBoolTriggerL2(outer_nd, 0u, inl, nullptr, 0u, &reord);
+        if (!fn || inl != 2u || reord != 0u) {
+            ok = false;
+        }
+        lf_bar->mutate_byte = nullptr;
+        for (uint32_t m = 0u; m < 4u && ok; ++m) {
+            const bool ba  = (m & 1u) != 0u;
+            const bool bar = (m & 2u) != 0u;
+            ctry_src[0x145A] = ba ? 1u : 0u;
+            lf_bar->result   = bar ? 1u : 0u;
+            bar_calls        = 0;
+            const uint8_t got  = fn(nullptr, scope);
+            const uint8_t want = (ba && bar) ? 1u : 0u;
+            const int exp_bar  = ba ? 1 : 0;
+            if (got != want || bar_calls != exp_bar) ok = false;
+        }
+        if (ok) {
+            ctry_src[0x145A]    = 1u;
+            lf_bar->result      = 1u;
+            lf_bar->mutate_byte = &ctry_src[0x145A];
+            lf_bar->mutate_val  = 0u;
+            bar_calls           = 0;
+            const uint8_t got   = fn(nullptr, scope);
+            lf_bar->mutate_byte = nullptr;
+            if (got != 0u || bar_calls != 1) ok = false;
+        }
+        delete[] outer_nd; delete[] outer_ch; delete[] inner_nd; delete[] inner_ch;
+    }
+
+    // 4. Same-segment dedup before barrier: AND(a1, AND(a2, bar)) deduplicates a2 while preserving bar calls
+    {
+        auto* inner_ch = new void*[2]{ lf_a2, lf_bar };
+        auto* inner_nd = make_comb(vt_and, inner_ch, 2);
+        auto* outer_ch = new void*[2]{ lf_a1, inner_nd };
+        auto* outer_nd = make_comb(vt_and, outer_ch, 2);
+
+        uint32_t inl = 0u, reord = 0u;
+        FnBoolTrigEval fn = CompileBoolTriggerL2(outer_nd, 0u, inl, nullptr, 0u, &reord);
+        if (!fn || inl != 1u || reord != 0u) {
+            ok = false;
+        }
+        for (uint32_t m = 0u; m < 4u && ok; ++m) {
+            const bool ba  = (m & 1u) != 0u;
+            const bool bar = (m & 2u) != 0u;
+            ctry_src[0x145A] = ba ? 1u : 0u;
+            lf_bar->result   = bar ? 1u : 0u;
+            bar_calls        = 0;
+            const uint8_t got  = fn(nullptr, scope);
+            const uint8_t want = (ba && bar) ? 1u : 0u;
+            const int exp_bar  = ba ? 1 : 0;
+            if (got != want || bar_calls != exp_bar) ok = false;
+        }
+        delete[] outer_nd; delete[] outer_ch; delete[] inner_nd; delete[] inner_ch;
+    }
+
+    // 5. Nested OR(a1, OR(b1, a2)) and NOR(a1, OR(b1, a2)) flattening + dedup
+    {
+        auto* inner_ch = new void*[2]{ lf_b1, lf_a2 };
+        auto* inner_or = make_comb(vt_or, inner_ch, 2);
+        auto* outer_ch = new void*[2]{ lf_a1, inner_or };
+        auto* outer_or  = make_comb(vt_or, outer_ch, 2);
+        auto* outer_nor = make_comb(vt_nor, outer_ch, 2);
+
+        uint32_t inl_or = 0u, inl_nor = 0u;
+        FnBoolTrigEval fn_or  = CompileBoolTriggerL2(outer_or,  2u, inl_or);
+        FnBoolTrigEval fn_nor = CompileBoolTriggerL2(outer_nor, 1u, inl_nor);
+        if (!fn_or || !fn_nor || inl_or != 2u || inl_nor != 2u) {
+            ok = false;
+        }
+        for (uint32_t m = 0u; m < 4u && ok; ++m) {
+            const bool ba = (m & 1u) != 0u;
+            const bool bb = (m & 2u) != 0u;
+            ctry_src[0x145A] = ba ? 1u : 0u;
+            *reinterpret_cast<int32_t*>(politics + 0x5C) = bb ? 1 : 0;
+            const uint8_t want_or  = (ba || bb) ? 1u : 0u;
+            const uint8_t want_nor = (want_or == 0u) ? 1u : 0u;
+            if (fn_or(nullptr, scope) != want_or || fn_nor(nullptr, scope) != want_nor) {
+                ok = false;
+            }
+        }
+        delete[] outer_nor; delete[] outer_or; delete[] outer_ch; delete[] inner_or; delete[] inner_ch;
+    }
+
+    // 6. Constant folding: AND(AND(), AND()) -> 1, OR(OR(), OR()) -> 0, NOR(OR(), OR()) -> 1
+    {
+        auto* empty_and = make_comb(vt_and, nullptr, 0);
+        auto* empty_or  = make_comb(vt_or, nullptr, 0);
+        auto* ch_and    = new void*[2]{ empty_and, empty_and };
+        auto* ch_or     = new void*[2]{ empty_or, empty_or };
+        auto* rt_and    = make_comb(vt_and, ch_and, 2);
+        auto* rt_or     = make_comb(vt_or, ch_or, 2);
+        auto* rt_nor    = make_comb(vt_nor, ch_or, 2);
+
+        uint32_t i0 = 99u, i1 = 99u, i2 = 99u;
+        FnBoolTrigEval f_and = CompileBoolTriggerL2(rt_and, 0u, i0);
+        FnBoolTrigEval f_or  = CompileBoolTriggerL2(rt_or,  2u, i1);
+        FnBoolTrigEval f_nor = CompileBoolTriggerL2(rt_nor, 1u, i2);
+        if (!f_and || !f_or || !f_nor || i0 != 0u || i1 != 0u || i2 != 0u ||
+            f_and(nullptr, scope) != 1u || f_or(nullptr, scope) != 0u || f_nor(nullptr, scope) != 1u) {
+            ok = false;
+        }
+        delete[] rt_nor; delete[] rt_or; delete[] rt_and;
+        delete[] ch_or; delete[] ch_and; delete[] empty_or; delete[] empty_and;
+    }
+
+    OnKswiJitSessionReset();
+    g_host_lo               = prev_lo;
+    g_host_hi               = prev_hi;
+    g_gamestate_slot        = prev_gs;
+    g_addr_trigger_is_valid = prev_v3;
+    g_addr_trig_ret_false   = prev_rf;
+    g_addr_trig_req_zero    = prev_rz;
+    g_addr_and_trig_eval    = prev_and;
+    g_addr_nor_trig_eval    = prev_nor;
+    g_addr_or_trig_eval     = prev_or;
+    g_addr_is_major_eval    = prev_major;
+    g_addr_has_idea_eval    = prev_idea;
+    g_fn_idea_is_char_token = prev_char_tok;
+    g_off_gs_tag_to_idx     = prev_off_tag;
+    g_off_gs_countries      = prev_off_ctry;
+
+    delete lf_bar; delete[] lf_a1; delete[] lf_a2; delete[] lf_b1; delete[] lf_b2;
+    delete[] fake_gs; delete[] fake_idea_db; delete[] ctry_src; delete[] politics; delete[] idea_def;
     return ok;
 }
 

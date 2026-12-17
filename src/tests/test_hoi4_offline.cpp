@@ -21,6 +21,7 @@
 #include "os_tune.h"
 #include "frame_governor_core.h"
 #include "physfs_vfs_cache.h"
+#include "physfs_async_save_spool.h"
 #include "waitpkg_wait.h"
 #include "shadow_soa.h"
 #include "vfs_dir_index.h"
@@ -525,6 +526,10 @@ bool RunCombinatorialAlgoCoreUnitTests() {
         printf("[FAIL] HOI4 K-SWI L2 JIT Purity-Lattice SOS DP parity/barrier test failed!\n");
         return false;
     }
+    if (!hoi4_accel::RunKswiBoolDagFoldJitTest()) {
+        printf("[FAIL] HOI4 K-SWI L2 JIT nested Bool-DAG flatten/dedup/barrier test failed!\n");
+        return false;
+    }
 
     {
         uint64_t samples[100]{};
@@ -638,7 +643,69 @@ bool RunCombinatorialAlgoCoreUnitTests() {
         }
     }
 
-    printf("[PASS] Combinatorial algo_core tests (HOI4 L2 JIT Purity-Lattice SOS DP parity/barrier/eval-cost + BlockCutTree + Distance2Coloring)\n");
+    printf("[PASS] Combinatorial algo_core tests (HOI4 L2 JIT Purity-Lattice SOS DP + Bool-DAG flatten/dedup/barrier + BlockCutTree + Distance2Coloring)\n");
+    return true;
+}
+
+bool RunPhysfsSpoolHandleApiUnitTest() {
+    wchar_t tmp_dir[MAX_PATH]{};
+    const DWORD dlen = GetTempPathW(MAX_PATH, tmp_dir);
+    if (dlen == 0u || dlen >= MAX_PATH - 64u) return false;
+
+    const int n = WideCharToMultiByte(CP_UTF8, 0, tmp_dir, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return false;
+    std::string tmp_dir_utf8(static_cast<size_t>(n - 1), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, tmp_dir, -1, tmp_dir_utf8.data(), n, nullptr, nullptr) != n) {
+        return false;
+    }
+
+    const std::string rel_name =
+        "hoi4_spool_api_test_" + std::to_string(GetCurrentProcessId()) + ".hoi4";
+    std::wstring target_path;
+    if (!ckit::save::PhysfsAsyncSaveSpool::NormalizeUtf8SavePathW(
+            tmp_dir_utf8.c_str(), rel_name.c_str(), target_path)) {
+        return false;
+    }
+    DeleteFileW(target_path.c_str());
+
+    ckit::save::PhysfsAsyncSaveSpool spool{4u};
+    if (ckit::save::PhysfsAsyncSaveSpool::IsActiveSpoolHandle(nullptr) ||
+        spool.SetBufferHandle(nullptr, 65536u) != 0 ||
+        spool.EofHandle(nullptr) != 1) {
+        printf("[FAIL] PhysfsAsyncSaveSpool null-handle guard failed\n");
+        return false;
+    }
+
+    void* h = spool.OpenSpoolHandle(tmp_dir_utf8.c_str(), rel_name.c_str());
+    if (!h || !spool.IsSpoolHandle(h) || ckit::save::PhysfsAsyncSaveSpool::IsActiveSpoolHandle(h)) {
+        printf("[FAIL] PhysfsAsyncSaveSpool OpenSpoolHandle/IsActiveSpoolHandle check failed\n");
+        if (h) spool.CloseSpoolHandle(h);
+        spool.FlushBarrier();
+        DeleteFileW(target_path.c_str());
+        return false;
+    }
+
+    static constexpr char kPayload[] = "HOI4txt\nspool_handle_api_check\n";
+    constexpr uint64_t kLen = sizeof(kPayload) - 1u;
+
+    const bool ok_open_eof  = (spool.EofHandle(h) == 1);
+    const bool ok_setbuf    = (spool.SetBufferHandle(h, 65536u) == 1) && (spool.SetBufferHandle(h, 0u) == 1);
+    const bool ok_write     = (spool.WriteBytes(h, kPayload, kLen) == static_cast<int64_t>(kLen));
+    const bool ok_end_eof   = (spool.EofHandle(h) == 1);
+    const bool ok_seek_mid  = (spool.SeekHandle(h, 0u) == 1) && (spool.EofHandle(h) == 0);
+    const bool ok_seek_end  = (spool.SeekHandle(h, kLen) == 1) && (spool.EofHandle(h) == 1);
+    const bool ok_close     = (spool.CloseSpoolHandle(h) == 1) && !spool.IsSpoolHandle(h);
+    const bool ok_after_cls = (spool.SetBufferHandle(h, 4096u) == 0) && (spool.EofHandle(h) == 1);
+
+    spool.FlushBarrier();
+    DeleteFileW(target_path.c_str());
+
+    if (!ok_open_eof || !ok_setbuf || !ok_write || !ok_end_eof ||
+        !ok_seek_mid || !ok_seek_end || !ok_close || !ok_after_cls) {
+        printf("[FAIL] PhysfsAsyncSaveSpool SetBufferHandle/EofHandle/IsActiveSpoolHandle invariant failed\n");
+        return false;
+    }
+    printf("[PASS] PhysfsAsyncSaveSpool SetBufferHandle/EofHandle/IsActiveSpoolHandle unit tests\n");
     return true;
 }
 
@@ -765,6 +832,8 @@ int main(int argc, char** argv) {
             return 1;
         }
         printf("[PASS] Bug #2 SaveSpool FlushSaveSpoolBarrier drains queued async commits cleanly\n");
+
+        if (!RunPhysfsSpoolHandleApiUnitTest()) return 1;
 
         if (!hoi4_accel::RunL2JitTransientAbaRegressionTest()) {
             printf("[FAIL] Bug #3 Bool-Trigger L2 JIT transient ABA regression test failed!\n");
