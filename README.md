@@ -1,4 +1,4 @@
-# HOI4 Performance Accelerator `v1.2.0` (`1.20.1+ / 1.20.2+ x64`)
+# HOI4 Performance Accelerator `v1.2.1` (`1.20.1+ / 1.20.2.1+ x64`)
 
 **English** | [简体中文](README_CN.md)
 
