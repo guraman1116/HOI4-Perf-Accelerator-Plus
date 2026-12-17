@@ -1,11 +1,6 @@
 #pragma once
 #include <cstdint>
 
-// Auto-generated Normalized Body & Struct-Displacement Contracts for HOI4.
-// Source PE: ts=0x6B201DE4 img=0x38B5000
-// Refresh after any HOI4 game update via:
-//   test_hoi4_offline.exe --dump-contracts <path/to/hoi4.exe> <out_header.h>
-// Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define HOI4_BODY_CONTRACT_SLOTS(X) \
     X("ingame_idler_rndr", rva_ingame_idler_rndr, near_ingame_idler_rndr, 0x5B907BF1B9F08F82ULL, 0xB9637E2C06A19DB5ULL, 0x4536C1BADE989D34ULL, 0x418C7B1A70CEC028ULL) \
     X("var_map_find", rva_var_map_find, near_var_map_find, 0x1AA3EE461D442FF6ULL, 0xF40E1A6973EB2C16ULL, 0x8153D72F9967B624ULL, 0x0000000000000000ULL) \

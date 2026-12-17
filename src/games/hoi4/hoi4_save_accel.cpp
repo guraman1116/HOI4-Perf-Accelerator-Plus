@@ -78,7 +78,7 @@ void* ResolveHostExportByNameOrPrefix(uintptr_t host_base,
     }
 }
 
-} // namespace
+}
 
 bool IsLocalHoi4SavePath(const char* fname) noexcept {
     if (!fname || !fname[0]) return false;
@@ -241,4 +241,4 @@ bool RunSaveSpoolBarrierUnitTest() {
            file_ok;
 }
 
-} // namespace hoi4_save
+}

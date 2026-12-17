@@ -43,7 +43,6 @@ const uint8_t*        g_prof_enabled_slot    = nullptr;
 const uint8_t*        g_trig_log_slot        = nullptr;
 const uint32_t*       g_hoi4_tls_index_slot  = nullptr;
 
-// Resolved struct offsets (with verified defaults)
 uint32_t g_off_gs_tag_to_idx     = 0u;
 uint32_t g_off_gs_countries      = 0u;
 uint32_t g_off_country_tech      = 0u;
@@ -68,7 +67,6 @@ uintptr_t g_addr_orig_tag_eval      = 0u;
 uintptr_t g_addr_tag_eval           = 0u;
 uintptr_t g_addr_has_idea_eval      = 0u;
 
-// Resolved CAddOffsiteBuildingEffect identity (RTTI)
 uintptr_t g_add_offsite_bldg_vtbl = 0u;
 uintptr_t g_add_offsite_bldg_v13  = 0u;
 
@@ -99,8 +97,6 @@ bool g_flag_mutators_hooked      = false;
 bool g_trade_coalesce_active     = false;
 bool g_meta_eval_guards_installed = false;
 
-// Global epochs & telemetry counters (full 64B cache-line isolated to prevent cross-core false sharing
-// and prevent MSVC linker from packing hot read-only pointers into dirty atomic tails)
 template <typename T>
 struct alignas(64) PaddedAtomic {
     std::atomic<T> val;
@@ -224,7 +220,6 @@ __forceinline const uint8_t* InlineResolveCountry(const uint8_t* gs, int32_t raw
     return countries ? countries[idx] : nullptr;
 }
 
-// Baseline SSE2 pointer array scan (ZERO SSE4.1, ZERO AVX2, unaligned loads only)
 uint8_t __fastcall ScanPtrArraySse2U8(const void* const* arr, int32_t count, const void* target) noexcept {
     if (!arr || count <= 0) return 0u;
     const uint64_t key = reinterpret_cast<uint64_t>(target);
@@ -280,8 +275,6 @@ bool InstallOneHook(uintptr_t base,
     return true;
 }
 
-// Dynamically resolves CAddOffsiteBuildingEffect vtable & v[13] via MSVC x64 RTTI prefix scan
-// (handles anonymous namespace hash changes across game builds with zero hardcoded RVAs).
 void ResolveAddOffsiteBuildingEffectRtti(uintptr_t base) noexcept {
     g_add_offsite_bldg_vtbl = 0u;
     g_add_offsite_bldg_v13  = 0u;
@@ -311,8 +304,6 @@ void ResolveAddOffsiteBuildingEffectRtti(uintptr_t base) noexcept {
     const uint32_t rdata_sz = pe.rdata.SpanSize();
     if (rdata_sz < 24u) return;
 
-    // Locate MSVC x64 RTTICompleteObjectLocator (24 bytes):
-    // +0x00 signature==1, +0x04 offset==0, +0x08 cdOffset==0, +0x0C pTypeDescriptor==td_rva, +0x14 pSelf==col_rva
     uint32_t col_rva = 0u;
     for (uint32_t off = 0u; off + 24u <= rdata_sz; off += 4u) {
         uint32_t sig = 0u, voff = 0u, cdoff = 0u, ptd = 0u, pself = 0u;
@@ -356,7 +347,6 @@ bool IsRetFalseStub(uintptr_t fn) noexcept {
     if (fn == 0u) return false;
     if (g_addr_trig_ret_false != 0u && fn == g_addr_trig_ret_false) return true;
     const auto* p = reinterpret_cast<const uint8_t*>(fn);
-    // xor al, al; ret (32 C0 C3 / 30 C0 C3) or xor eax, eax; ret (33 C0 C3 / 31 C0 C3)
     return ((p[0] == 0x32u || p[0] == 0x30u || p[0] == 0x33u || p[0] == 0x31u) &&
             p[1] == 0xC0u && p[2] == 0xC3u);
 }
@@ -371,12 +361,10 @@ bool IsReqZeroStub(uintptr_t fn) noexcept {
 bool IsReqCountryStub(uintptr_t fn) noexcept {
     if (fn < 0x10000ULL) return false;
     const auto* p = reinterpret_cast<const uint8_t*>(fn);
-    // mov eax, 4; ret -> B8 04 00 00 00 C3
     return p[0] == 0xB8u && p[1] == 0x04u && p[2] == 0x00u &&
            p[3] == 0x00u && p[4] == 0x00u && p[5] == 0xC3u;
 }
 
-// Verifies v[23] contains `add rcx, 0x170` (48 81 C1 70 01 00 00) within first 48 bytes.
 bool HasStaticTagTargetLayout170(uintptr_t v23_fn) noexcept {
     if (!IsValidHostCodePtr(v23_fn)) return false;
     const auto* p = reinterpret_cast<const uint8_t*>(v23_fn);
@@ -389,7 +377,6 @@ bool HasStaticTagTargetLayout170(uintptr_t v23_fn) noexcept {
     return false;
 }
 
-// Does NOT bake tag_to_idx[tag] — country index resolution always happens at runtime.
 bool TryResolveStaticTagTarget(const uint8_t* leaf,
                                uintptr_t v23_fn,
                                uint32_t& out_tag) noexcept {
@@ -870,27 +857,24 @@ struct L2CompileCtx {
         return false;
     }
 
-    // Resolves immutable `target_tag` -> runtime `target_idx` in RCX (zero-extended)
-    // and live `CCountry*` in RDX (`[rdx + 0x484] > 0`), else jumps to `cold_lbl`.
-    // Requires RDI = non-null CGameState*. Clobbers ONLY RAX, RCX, RDX.
     void EmitResolveTargetTagAndAlive(uint32_t target_tag, uint32_t cold_lbl) {
         a.CmpMem32Imm32(L2Asm::RDI, static_cast<int32_t>(g_off_gs_tag_to_idx + 0x0Cu),
                         static_cast<int32_t>(target_tag));
         a.EmitJcc(L2Asm::CC_LE, cold_lbl);
         a.MovR64Mem(L2Asm::RAX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_tag_to_idx));
-        a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+        a.B(0x48u, 0x85u, 0xC0u);
         a.EmitJcc(L2Asm::CC_E, cold_lbl);
-        a.MovR32Mem(L2Asm::RCX, L2Asm::RAX, static_cast<int32_t>(target_tag * 4u)); // ecx = tag_to_idx[target_tag]
+        a.MovR32Mem(L2Asm::RCX, L2Asm::RAX, static_cast<int32_t>(target_tag * 4u));
         a.MovR32Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_countries + 0x0Cu));
-        a.B(0x85u, 0xD2u); // test edx, edx
+        a.B(0x85u, 0xD2u);
         a.EmitJcc(L2Asm::CC_LE, cold_lbl);
-        a.B(0x39u, 0xD1u); // cmp ecx, edx
+        a.B(0x39u, 0xD1u);
         a.EmitJcc(L2Asm::CC_AE, cold_lbl);
         a.MovR64Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_countries));
-        a.B(0x48u, 0x85u, 0xD2u); // test rdx, rdx
+        a.B(0x48u, 0x85u, 0xD2u);
         a.EmitJcc(L2Asm::CC_E, cold_lbl);
-        a.B(0x48u, 0x8Bu, 0x14u, 0xCAu); // mov rdx, [rdx + rcx*8]
-        a.B(0x48u, 0x85u, 0xD2u); // test rdx, rdx
+        a.B(0x48u, 0x8Bu, 0x14u, 0xCAu);
+        a.B(0x48u, 0x85u, 0xD2u);
         a.EmitJcc(L2Asm::CC_E, cold_lbl);
         a.CmpMem32Imm32(L2Asm::RDX, 0x484, 0);
         a.EmitJcc(L2Asm::CC_LE, cold_lbl);
@@ -911,7 +895,7 @@ struct L2CompileCtx {
         if (v22 == g_addr_is_major_eval) {
             const uint8_t expected = *reinterpret_cast<const uint8_t*>(leaf + 0x58);
             const uint32_t cold_lbl = AddColdV3(leaf_u, v3, true_lbl, false_lbl);
-            a.B(0x48u, 0x85u, 0xF6u); // test rsi, rsi
+            a.B(0x48u, 0x85u, 0xF6u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.CmpMem8Imm8(L2Asm::RSI, 0x145A, expected);
             a.EmitJcc(L2Asm::CC_E, true_lbl);
@@ -933,18 +917,18 @@ struct L2CompileCtx {
             const int32_t idx = tech_id - 1;
 
             const uint32_t cold_lbl = AddColdV3(leaf_u, v3, true_lbl, false_lbl);
-            a.B(0x48u, 0x85u, 0xF6u); // test rsi, rsi
+            a.B(0x48u, 0x85u, 0xF6u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RSI, static_cast<int32_t>(g_off_country_tech));
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.CmpMem32Imm32(L2Asm::RAX, static_cast<int32_t>(g_off_ctech_entries_cnt), idx);
-            a.EmitJcc(L2Asm::CC_LE, false_lbl); // entries_cnt <= idx -> not researched
+            a.EmitJcc(L2Asm::CC_LE, false_lbl);
             a.MovR64Mem(L2Asm::RCX, L2Asm::RAX, static_cast<int32_t>(g_off_ctech_entries_ptr));
-            a.B(0x48u, 0x85u, 0xC9u); // test rcx, rcx
+            a.B(0x48u, 0x85u, 0xC9u);
             a.EmitJcc(L2Asm::CC_E, false_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RCX, idx * 8);
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, false_lbl);
             a.CmpMem32Imm32(L2Asm::RAX, static_cast<int32_t>(g_off_entry_status), 4);
             a.EmitJcc(L2Asm::CC_E, true_lbl);
@@ -959,16 +943,16 @@ struct L2CompileCtx {
             const int32_t expected_id = *reinterpret_cast<const int32_t*>(ideo + 0x08);
 
             const uint32_t cold_lbl = AddColdV3(leaf_u, v3, true_lbl, false_lbl);
-            a.B(0x48u, 0x85u, 0xF6u); // test rsi, rsi
+            a.B(0x48u, 0x85u, 0xF6u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RSI, 0xF90);
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RAX, 0xD0);
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RAX, 0x18);
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.CmpMem32Imm32(L2Asm::RAX, 0x08, expected_id);
             a.EmitJcc(L2Asm::CC_E, true_lbl);
@@ -983,16 +967,16 @@ struct L2CompileCtx {
             if (!TryResolveStaticTagTarget(leaf, v23, target_tag)) return false;
 
             const uint32_t cold_lbl = AddColdV3(leaf_u, v3, true_lbl, false_lbl);
-            a.B(0x48u, 0x85u, 0xF6u); // test rsi, rsi
+            a.B(0x48u, 0x85u, 0xF6u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            EmitResolveTargetTagAndAlive(target_tag, cold_lbl); // rcx = runtime target_idx, rdx = target_country
+            EmitResolveTargetTagAndAlive(target_tag, cold_lbl);
             a.MovR32Mem(L2Asm::RAX, L2Asm::RSI, 0x107C);
-            a.B(0x39u, 0xC8u); // cmp eax, ecx
+            a.B(0x39u, 0xC8u);
             a.EmitJcc(L2Asm::CC_LE, cold_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RSI, 0x1070);
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            a.B(0x80u, 0x3Cu, 0x08u, 0x00u); // cmp byte ptr [rax + rcx], 0
+            a.B(0x80u, 0x3Cu, 0x08u, 0x00u);
             a.EmitJcc(L2Asm::CC_NE, true_lbl);
             a.EmitJmp(false_lbl);
             ++leaves_inlined;
@@ -1005,23 +989,23 @@ struct L2CompileCtx {
             if (!TryResolveStaticTagTarget(leaf, v23, target_tag)) return false;
 
             const uint32_t cold_lbl = AddColdV3(leaf_u, v3, true_lbl, false_lbl);
-            a.B(0x48u, 0x85u, 0xF6u); // test rsi, rsi
+            a.B(0x48u, 0x85u, 0xF6u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            EmitResolveTargetTagAndAlive(target_tag, cold_lbl); // rcx = runtime target_idx, rdx = target_country
+            EmitResolveTargetTagAndAlive(target_tag, cold_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RSI, 0xF88);
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
             a.MovR32Mem(L2Asm::RDX, L2Asm::RAX, 0x14);
-            a.B(0x39u, 0xCAu); // cmp edx, ecx
+            a.B(0x39u, 0xCAu);
             a.EmitJcc(L2Asm::CC_LE, cold_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RAX, 0x08);
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            a.B(0x48u, 0x8Bu, 0x04u, 0xC8u); // mov rax, [rax + rcx*8]
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x8Bu, 0x04u, 0xC8u);
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, false_lbl);
             a.MovR64Mem(L2Asm::RAX, L2Asm::RAX, 0x2E8);
-            a.B(0x48u, 0x85u, 0xC0u); // test rax, rax
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, false_lbl);
             a.CmpMem8Imm8(L2Asm::RAX, 0x49, 0u);
             a.EmitJcc(L2Asm::CC_E, true_lbl);
@@ -1039,45 +1023,42 @@ struct L2CompileCtx {
             const uint32_t have_tgt_l  = a.NewLabel();
             const uint32_t have_src_l  = a.NewLabel();
 
-            a.B(0x48u, 0x85u, 0xF6u); // test rsi, rsi
+            a.B(0x48u, 0x85u, 0xF6u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            EmitResolveTargetTagAndAlive(target_tag, cold_lbl); // rdx = runtime target_country
+            EmitResolveTargetTagAndAlive(target_tag, cold_lbl);
 
-            // ecx = (rdx->+0x130C > 0) ? rdx->+0x130C : rdx->+0x08
             a.MovR32Mem(L2Asm::RCX, L2Asm::RDX, 0x130C);
-            a.B(0x85u, 0xC9u); // test ecx, ecx
+            a.B(0x85u, 0xC9u);
             a.EmitJcc(L2Asm::CC_G, have_tgt_l);
             a.MovR32Mem(L2Asm::RCX, L2Asm::RDX, 0x08);
             a.Bind(have_tgt_l);
 
-            // eax = (rsi->+0x130C > 0) ? rsi->+0x130C : rsi->+0x08
             a.MovR32Mem(L2Asm::RAX, L2Asm::RSI, 0x130C);
-            a.B(0x85u, 0xC0u); // test eax, eax
+            a.B(0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_G, have_src_l);
             a.MovR32Mem(L2Asm::RAX, L2Asm::RSI, 0x08);
             a.Bind(have_src_l);
 
-            a.B(0x39u, 0xC8u); // cmp eax, ecx
+            a.B(0x39u, 0xC8u);
             a.EmitJcc(L2Asm::CC_E, true_lbl);
-            a.B(0x85u, 0xC0u); // test eax, eax
+            a.B(0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, false_lbl);
-            a.B(0x85u, 0xC9u); // test ecx, ecx
+            a.B(0x85u, 0xC9u);
             a.EmitJcc(L2Asm::CC_E, false_lbl);
 
-            // Resolve tag_to_idx[eax] == tag_to_idx[ecx] (exact IsSameCountry)
             a.MovR32Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_tag_to_idx + 0x0Cu));
-            a.B(0x85u, 0xD2u); // test edx, edx
+            a.B(0x85u, 0xD2u);
             a.EmitJcc(L2Asm::CC_LE, cold_lbl);
-            a.B(0x39u, 0xD0u); // cmp eax, edx
+            a.B(0x39u, 0xD0u);
             a.EmitJcc(L2Asm::CC_AE, cold_lbl);
-            a.B(0x39u, 0xD1u); // cmp ecx, edx
+            a.B(0x39u, 0xD1u);
             a.EmitJcc(L2Asm::CC_AE, cold_lbl);
             a.MovR64Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_tag_to_idx));
-            a.B(0x48u, 0x85u, 0xD2u); // test rdx, rdx
+            a.B(0x48u, 0x85u, 0xD2u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            a.B(0x8Bu, 0x04u, 0x82u); // mov eax, [rdx + rax*4]
-            a.B(0x8Bu, 0x0Cu, 0x8Au); // mov ecx, [rdx + rcx*4]
-            a.B(0x39u, 0xC8u);        // cmp eax, ecx
+            a.B(0x8Bu, 0x04u, 0x82u);
+            a.B(0x8Bu, 0x0Cu, 0x8Au);
+            a.B(0x39u, 0xC8u);
             a.EmitJcc(L2Asm::CC_E, true_lbl);
             a.EmitJmp(false_lbl);
             ++leaves_inlined;
@@ -1094,21 +1075,21 @@ struct L2CompileCtx {
             a.EmitJcc(L2Asm::CC_NE, cold_lbl);
             a.CmpMem64Zero(L2Asm::RBX, 0x50);
             a.EmitJcc(L2Asm::CC_NE, cold_lbl);
-            a.B(0x48u, 0x85u, 0xF6u); // test rsi, rsi (implies scope+8 > 0 and rdi != null)
+            a.B(0x48u, 0x85u, 0xF6u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            EmitResolveTargetTagAndAlive(target_tag, cold_lbl); // ecx = runtime target_idx
+            EmitResolveTargetTagAndAlive(target_tag, cold_lbl);
 
             a.MovR32Mem(L2Asm::RAX, L2Asm::RBX, 0x08);
-            a.B(0x3Du); a.I32(static_cast<int32_t>(target_tag)); // cmp eax, target_tag
+            a.B(0x3Du); a.I32(static_cast<int32_t>(target_tag));
             a.EmitJcc(L2Asm::CC_E, true_lbl);
             a.MovR32Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_tag_to_idx + 0x0Cu));
-            a.B(0x39u, 0xD0u); // cmp eax, edx
+            a.B(0x39u, 0xD0u);
             a.EmitJcc(L2Asm::CC_AE, cold_lbl);
             a.MovR64Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_tag_to_idx));
-            a.B(0x48u, 0x85u, 0xD2u); // test rdx, rdx
+            a.B(0x48u, 0x85u, 0xD2u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            a.B(0x8Bu, 0x04u, 0x82u); // mov eax, [rdx + rax*4]
-            a.B(0x39u, 0xC8u);        // cmp eax, ecx (compare against runtime target_idx!)
+            a.B(0x8Bu, 0x04u, 0x82u);
+            a.B(0x39u, 0xC8u);
             a.EmitJcc(L2Asm::CC_E, true_lbl);
             a.EmitJmp(false_lbl);
             ++leaves_inlined;
@@ -1126,19 +1107,19 @@ struct L2CompileCtx {
             if (reinterpret_cast<uintptr_t>(idea_ptr) < 0x10000ULL || idea_ptr[0x38] == 0u) return false;
 
             const uint32_t cold_lbl = AddColdV3(leaf_u, v3, true_lbl, false_lbl);
-            a.B(0x48u, 0x85u, 0xF6u); // test rsi, rsi
+            a.B(0x48u, 0x85u, 0xF6u);
             a.EmitJcc(L2Asm::CC_E, cold_lbl);
-            a.MovR64Mem(L2Asm::RAX, L2Asm::RSI, 0xF90); // CPolitics*
-            a.B(0x48u, 0x85u, 0xC0u);                   // test rax, rax
+            a.MovR64Mem(L2Asm::RAX, L2Asm::RSI, 0xF90);
+            a.B(0x48u, 0x85u, 0xC0u);
             a.EmitJcc(L2Asm::CC_E, false_lbl);
-            a.MovR32Mem(L2Asm::RDX, L2Asm::RAX, 0x5C);  // count
-            a.B(0x85u, 0xD2u);                          // test edx, edx
+            a.MovR32Mem(L2Asm::RDX, L2Asm::RAX, 0x5C);
+            a.B(0x85u, 0xD2u);
             a.EmitJcc(L2Asm::CC_LE, false_lbl);
-            a.MovR64Mem(L2Asm::RCX, L2Asm::RAX, 0x50);  // arr
+            a.MovR64Mem(L2Asm::RCX, L2Asm::RAX, 0x50);
             a.MovR64Imm64(L2Asm::R8, reinterpret_cast<uint64_t>(idea_ptr));
             a.MovR64Imm64(L2Asm::RAX, reinterpret_cast<uint64_t>(&ScanPtrArraySse2U8));
-            a.B(0xFFu, 0xD0u);                          // call rax
-            a.B(0x84u, 0xC0u);                          // test al, al
+            a.B(0xFFu, 0xD0u);
+            a.B(0x84u, 0xC0u);
             a.EmitJcc(L2Asm::CC_NE, true_lbl);
             a.EmitJmp(false_lbl);
             ++leaves_inlined;
@@ -1297,7 +1278,6 @@ struct L2CompileCtx {
             return true;
         }
 
-        // Flatten CScriptedTrigger (0x1441970): inner->v[3](inner, scope) == byte [this+0x58]
         if (depth < kMaxDepth && g_addr_scripted_trig_eval && v22 == g_addr_scripted_trig_eval &&
             v3 == g_addr_trigger_is_valid && IsReqZeroStub(v14)) {
             const uint8_t* const inner = *reinterpret_cast<const uint8_t* const*>(node + 0x60);
@@ -1331,14 +1311,13 @@ struct L2CompileCtx {
             return true;
         }
 
-        // Direct v[22] elision of CTrigger::IsValid (v[3]) when statically proven safe!
         if (g_addr_trigger_is_valid && v3 == g_addr_trigger_is_valid && IsValidHostCodePtr(v22)) {
             if (IsReqZeroStub(v14)) {
                 a.MovR64Imm64(L2Asm::RCX, reinterpret_cast<uint64_t>(node));
-                a.B(0x48u, 0x89u, 0xDAu); // mov rdx, rbx
+                a.B(0x48u, 0x89u, 0xDAu);
                 a.MovR64Imm64(L2Asm::RAX, v22);
-                a.B(0xFFu, 0xD0u);        // call v[22] directly!
-                a.B(0x84u, 0xC0u);        // test al, al
+                a.B(0xFFu, 0xD0u);
+                a.B(0x84u, 0xC0u);
                 a.EmitJcc(L2Asm::CC_NE, true_lbl);
                 a.EmitJmp(false_lbl);
                 return true;
@@ -1348,22 +1327,21 @@ struct L2CompileCtx {
                 a.CmpMem32Imm32(L2Asm::RBX, 0x08, 0);
                 a.EmitJcc(L2Asm::CC_LE, cold_lbl);
                 a.MovR64Imm64(L2Asm::RCX, reinterpret_cast<uint64_t>(node));
-                a.B(0x48u, 0x89u, 0xDAu); // mov rdx, rbx
+                a.B(0x48u, 0x89u, 0xDAu);
                 a.MovR64Imm64(L2Asm::RAX, v22);
-                a.B(0xFFu, 0xD0u);        // call v[22] directly!
-                a.B(0x84u, 0xC0u);        // test al, al
+                a.B(0xFFu, 0xD0u);
+                a.B(0x84u, 0xC0u);
                 a.EmitJcc(L2Asm::CC_NE, true_lbl);
                 a.EmitJmp(false_lbl);
                 return true;
             }
         }
 
-        // General devirtualized fallback: call v[3](node, scope)
         a.MovR64Imm64(L2Asm::RCX, reinterpret_cast<uint64_t>(node));
-        a.B(0x48u, 0x89u, 0xDAu); // mov rdx, rbx
+        a.B(0x48u, 0x89u, 0xDAu);
         a.MovR64Imm64(L2Asm::RAX, v3);
-        a.B(0xFFu, 0xD0u);        // call v[3]
-        a.B(0x84u, 0xC0u);        // test al, al
+        a.B(0xFFu, 0xD0u);
+        a.B(0x84u, 0xC0u);
         a.EmitJcc(L2Asm::CC_NE, true_lbl);
         a.EmitJmp(false_lbl);
         return true;
@@ -1407,33 +1385,32 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
     ctx.a.EmitPrologue();
 
     if (ctx.needs_country && g_off_gs_tag_to_idx && g_off_gs_countries) {
-        // Hoist CGameState* -> rdi and CCountry* -> rsi ONCE at entry (safe on non-country scopes: leaves rsi = 0)
         const uint32_t skip_ctry = ctx.a.NewLabel();
         ctx.a.MovR64Imm64(L2Asm::RAX, reinterpret_cast<uint64_t>(g_gamestate_slot));
-        ctx.a.MovR64Mem(L2Asm::RDI, L2Asm::RAX, 0); // rdi = *g_gamestate_slot
-        ctx.a.B(0x48u, 0x85u, 0xFFu);               // test rdi, rdi
+        ctx.a.MovR64Mem(L2Asm::RDI, L2Asm::RAX, 0);
+        ctx.a.B(0x48u, 0x85u, 0xFFu);
         ctx.a.EmitJcc(L2Asm::CC_E, skip_ctry);
-        ctx.a.MovR32Mem(L2Asm::RAX, L2Asm::RBX, 0x08); // eax = scope->country_tag
-        ctx.a.B(0x85u, 0xC0u);                         // test eax, eax
+        ctx.a.MovR32Mem(L2Asm::RAX, L2Asm::RBX, 0x08);
+        ctx.a.B(0x85u, 0xC0u);
         ctx.a.EmitJcc(L2Asm::CC_LE, skip_ctry);
         ctx.a.MovR32Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_tag_to_idx + 0x0Cu));
-        ctx.a.B(0x85u, 0xD2u);                         // test edx, edx
+        ctx.a.B(0x85u, 0xD2u);
         ctx.a.EmitJcc(L2Asm::CC_LE, skip_ctry);
-        ctx.a.B(0x39u, 0xD0u);                         // cmp eax, edx
+        ctx.a.B(0x39u, 0xD0u);
         ctx.a.EmitJcc(L2Asm::CC_AE, skip_ctry);
         ctx.a.MovR64Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_tag_to_idx));
-        ctx.a.B(0x48u, 0x85u, 0xD2u);                  // test rdx, rdx
+        ctx.a.B(0x48u, 0x85u, 0xD2u);
         ctx.a.EmitJcc(L2Asm::CC_E, skip_ctry);
-        ctx.a.B(0x8Bu, 0x04u, 0x82u);                  // mov eax, [rdx + rax*4]
+        ctx.a.B(0x8Bu, 0x04u, 0x82u);
         ctx.a.MovR32Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_countries + 0x0Cu));
-        ctx.a.B(0x85u, 0xD2u);                         // test edx, edx
+        ctx.a.B(0x85u, 0xD2u);
         ctx.a.EmitJcc(L2Asm::CC_LE, skip_ctry);
-        ctx.a.B(0x39u, 0xD0u);                         // cmp eax, edx
+        ctx.a.B(0x39u, 0xD0u);
         ctx.a.EmitJcc(L2Asm::CC_AE, skip_ctry);
         ctx.a.MovR64Mem(L2Asm::RDX, L2Asm::RDI, static_cast<int32_t>(g_off_gs_countries));
-        ctx.a.B(0x48u, 0x85u, 0xD2u);                  // test rdx, rdx
+        ctx.a.B(0x48u, 0x85u, 0xD2u);
         ctx.a.EmitJcc(L2Asm::CC_E, skip_ctry);
-        ctx.a.B(0x48u, 0x8Bu, 0x34u, 0xC2u);           // mov rsi, [rdx + rax*8]
+        ctx.a.B(0x48u, 0x8Bu, 0x34u, 0xC2u);
         ctx.a.Bind(skip_ctry);
     }
 
@@ -1446,11 +1423,11 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
     }
 
     ctx.a.Bind(true_lbl);
-    ctx.a.B(0xB8u); ctx.a.I32(1); // mov eax, 1
+    ctx.a.B(0xB8u); ctx.a.I32(1);
     ctx.a.EmitJmp(epi_lbl);
 
     ctx.a.Bind(false_lbl);
-    ctx.a.B(0x31u, 0xC0u);        // xor eax, eax
+    ctx.a.B(0x31u, 0xC0u);
 
     ctx.a.Bind(epi_lbl);
     ctx.a.EmitEpilogue();
@@ -1458,10 +1435,10 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
     for (const ColdFallbackStub& st : ctx.cold_stubs) {
         ctx.a.Bind(st.entry_lbl);
         ctx.a.MovR64Imm64(L2Asm::RCX, st.child_ptr);
-        ctx.a.B(0x48u, 0x89u, 0xDAu); // mov rdx, rbx
+        ctx.a.B(0x48u, 0x89u, 0xDAu);
         ctx.a.MovR64Imm64(L2Asm::RAX, st.v3_fn);
-        ctx.a.B(0xFFu, 0xD0u);        // call v[3]
-        ctx.a.B(0x84u, 0xC0u);        // test al, al
+        ctx.a.B(0xFFu, 0xD0u);
+        ctx.a.B(0x84u, 0xC0u);
         ctx.a.EmitJcc(L2Asm::CC_NE, st.true_lbl);
         ctx.a.EmitJmp(st.false_lbl);
     }
@@ -1475,7 +1452,6 @@ FnBoolTrigEval CompileBoolTriggerL2(const uint8_t* root,
     return reinterpret_cast<FnBoolTrigEval>(rx);
 }
 
-// 65,536-slot 4-way set-associative table (16,384 sets × 4 ways)
 constexpr size_t   kL2Sets          = 16384u;
 constexpr size_t   kL2SetMask       = kL2Sets - 1u;
 constexpr size_t   kL2Ways          = 4u;
@@ -1486,7 +1462,7 @@ constexpr size_t   kL2StripeMask    = kL2StripeCount - 1u;
 struct L2JitEntry {
     std::atomic<uint32_t>  seq{0u};      // seqlock: odd = writer active, even = stable
     uint32_t               count          = 0u;
-    std::atomic<uintptr_t> code_ptr{0u}; // 0 = empty, 1 = uncompilable sentinel, >1 = RX fn
+    std::atomic<uintptr_t> code_ptr{0u};
     uintptr_t              self_ptr       = 0u;
     uintptr_t              arr_ptr        = 0u;
     uint64_t               child_fp       = 0u; // child ptr + vtable + first 16B payload fingerprint (ABA shield)
@@ -1498,9 +1474,6 @@ struct alignas(64) L2JitSet {
     L2JitEntry ways[kL2Ways]{};
 };
 
-// 16B lock-free 2-slot Misra-Gries heavy-hitter candidate filter (0-byte RAM increase vs single-slot).
-// Packs 48-bit aligned trigger tag ((sp >> 3) << 16) | 16-bit hit count into one atomic uint64_t,
-// preventing both A->C1->A->C2 ping-pong starvation and (ptr, hits) non-atomic tearing.
 struct L2HotFilterMG2 {
     std::atomic<uint64_t> slot[2]{};
 
@@ -1570,8 +1543,6 @@ __forceinline size_t HashL2Set(uintptr_t self_ptr, uint8_t mode) noexcept {
     return static_cast<size_t>((x * 0x9E3779B97F4A7C15ULL) >> 50) & kL2SetMask;
 }
 
-// Fast 64-bit child-node fingerprint over arr[0..count-1] (child ptr, vtable, first 16B payload).
-// Returns false on invalid/stack pointers or count > kMaxNodes to force an immediate L2 bypass.
 __forceinline bool ComputeTriggerChildFingerprint(const uint8_t* const* arr,
                                                   int32_t count,
                                                   uint64_t& out_fp) noexcept {
@@ -1657,7 +1628,6 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                 if (cp == 0u) {
                     if (empty_way < 0) empty_way = w;
                 } else if (set.ways[w].epoch_and_mode != em && (set.ways[w].epoch_and_mode >> 2) != cur_epoch) {
-                    // Safe to reclaim stale-epoch slot (reset only happens on session boundary)
                     if (empty_way < 0) empty_way = w;
                 } else if (set.ways[w].self_ptr == sp && set.ways[w].arr_ptr == arr &&
                            set.ways[w].count == static_cast<uint32_t>(count) &&
@@ -1669,7 +1639,6 @@ uint8_t EvalBoolTriggerL2Cold(void* self,
                     // Address recycled with different children (ABA): reclaim this stale slot.
                     if (stale_aba_way < 0) stale_aba_way = w;
                 } else if (cp == 1u && sentinel_way < 0) {
-                    // Uncompilable sentinel slot can be reclaimed if a hot compilable sibling arrives
                     sentinel_way = w;
                 }
             }
@@ -1813,7 +1782,7 @@ struct IdeaClassEntry {
     const void* idea_db     = nullptr;
     const void* static_idea = nullptr;
     uint32_t    epoch       = 0u;
-    uint8_t     kind        = 0u; // 0 = empty, 1 = static regular idea, 2 = dynamic/char idea
+    uint8_t     kind        = 0u;
     uint8_t     pad_[3]{};
 };
 
@@ -1916,7 +1885,6 @@ void FlushDeferredCountryTradesImpl(TradeCoalesceTls* tls) {
     IncTradeCoalesceFlushes();
 
     __try {
-        // Exact FIFO insertion order for 100% determinism
         for (uint32_t i = 0u; i < n; ++i) {
             g_orig_update_country_trade(local[i]);
         }
@@ -1998,7 +1966,7 @@ void __fastcall DetourUpdateCountryTrade(void* country) {
     tls.pending[tls.count++] = country;
 }
 
-} // namespace
+}
 
 void InstallKswiJitHooks(uintptr_t base,
                          const hoi4_sigs::ResolvedSigs& sigs,
@@ -2215,7 +2183,6 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
         return orig_fn ? orig_fn(self, scope) : 0u;
     }
 
-    // LIFO allocators (mimalloc) immediately recycle their addresses on the next while_loop step.
     if (t_meta_eval_depth != 0u) {
         IncMetaScopeBypasses();
         return orig_fn ? orig_fn(self, scope)
@@ -2233,7 +2200,6 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
 
     const uintptr_t sp  = reinterpret_cast<uintptr_t>(self);
     const uintptr_t arr = *reinterpret_cast<const uintptr_t*>(s + 0x08);
-    // Guard against stack-allocated or dynamic meta-trigger instances (flag 0x800 at +0x24)
     if (IsPointerOnCurrentStack(sp) ||
         (*reinterpret_cast<const uint32_t*>(s + 0x24) & 0x800u) != 0u ||
         arr < 0x10000ULL) {
@@ -2247,7 +2213,6 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
                        : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
     }
 
-    // Ensure outer CScopeGuard is active before bypassing child CTrigger::IsValid (v[3])
     if (g_hoi4_tls_index_slot) {
         const uint32_t tls_idx = *g_hoi4_tls_index_slot;
         const auto* const tls_base = reinterpret_cast<const uint8_t* const*>(__readgsqword(0x58))[tls_idx];
@@ -2307,7 +2272,6 @@ uint8_t EvalBoolTriggerL2Jit(void* self,
                 }
                 return reinterpret_cast<FnBoolTrigEval>(fn)(self, scope);
             }
-            // Non-compilable sentinel (1u)
             return orig_fn ? orig_fn(self, scope)
                            : EvalBoolTriggerHoisted(reinterpret_cast<const uint8_t* const*>(arr), count, mode, scope);
         }
@@ -2351,7 +2315,6 @@ bool IsOffsiteBuildingEffect(void* effect_ptr) {
 void ShutdownKswiJit(bool process_terminating) noexcept {
     if (process_terminating) return;
 
-    // Invalidate all L2 JIT slots under stripe locks BEFORE releasing W^X code slabs
     for (size_t st = 0u; st < kL2StripeCount; ++st) {
         AcquireSRWLockExclusive(&g_l2_stripe_locks[st].lock);
     }
@@ -2418,7 +2381,7 @@ alignas(16) const uint8_t kMockV23AddRcx170[16] = {
     0x48u, 0x81u, 0xC1u, 0x70u, 0x01u, 0x00u, 0x00u, 0xC3u
 };
 
-} // namespace
+}
 
 bool RunKswiJitUnitTests() {
     {
@@ -2483,7 +2446,6 @@ bool RunKswiJitUnitTests() {
         void* cD = reinterpret_cast<void*>(0x44440000ULL);
 
         ++t_trade_coal.depth;
-        // Outside CAddOffsiteBuildingEffect scope: MUST execute immediately (never defer)
         DetourUpdateCountryTrade(cD);
         bool scope_ok = (g_test_trade_order.size() == 1u && g_test_trade_order[0] == cD);
         g_test_trade_order.clear();
@@ -2492,9 +2454,9 @@ bool RunKswiJitUnitTests() {
             ScopedOffsiteBuildingEffect offsite_scope(true);
             DetourUpdateCountryTrade(cA);
             DetourUpdateCountryTrade(cB);
-            DetourUpdateCountryTrade(cA); // deduped
+            DetourUpdateCountryTrade(cA);
             DetourUpdateCountryTrade(cC);
-            DetourUpdateCountryTrade(cB); // deduped
+            DetourUpdateCountryTrade(cB);
             scope_ok = scope_ok && g_test_trade_order.empty();
         }
         DetourUpdateCountryTrade(cD);
@@ -2514,7 +2476,6 @@ bool RunKswiJitUnitTests() {
         }
     }
 
-    // 4. Test Layer-2 W^X JIT compilation, W^X protection, AND/NOR/OR short-circuit & evaluation order
     {
         void* leaf_vt[24]{};
         leaf_vt[2]  = reinterpret_cast<void*>(&MockRetFalse);
@@ -2624,7 +2585,7 @@ bool RunKswiJitUnitTests() {
         g_country_tag_mgr_slot = &mgr_ptr;
 
         auto* war_obj   = new uint8_t[0x60]{};
-        war_obj[0x49]   = 0u; // active war
+        war_obj[0x49]   = 0u;
         auto* war_rel   = new uint8_t[0x300]{};
         *reinterpret_cast<uint8_t**>(war_rel + 0x2E8) = war_obj;
         uint8_t* rel_arr[4]{ nullptr, nullptr, war_rel, nullptr };
@@ -2660,7 +2621,7 @@ bool RunKswiJitUnitTests() {
         *reinterpret_cast<int32_t*>(ctry_tgt_b + 0x484) = 1;
 
         uint8_t* countries[4]{ nullptr, ctry_src, ctry_tgt_a, ctry_tgt_b };
-        int32_t  tag_to_idx[8]{ 0, 1, 0, 0, 0, 2, 3, 0 }; // tag 5 -> idx 2, tag 6 -> idx 3
+        int32_t  tag_to_idx[8]{ 0, 1, 0, 0, 0, 2, 3, 0 };
         auto* fake_gs = new uint8_t[0x400]{};
         *reinterpret_cast<uint8_t***>(fake_gs + g_off_gs_countries)        = countries;
         *reinterpret_cast<int32_t*>(fake_gs + g_off_gs_countries + 0x0Cu)  = 4;
@@ -2677,7 +2638,7 @@ bool RunKswiJitUnitTests() {
             vt_out[23] = const_cast<uint8_t*>(kMockV23AddRcx170);
             auto* lf = new uint8_t[0x190]{};
             *reinterpret_cast<void***>(lf)           = vt_out;
-            *reinterpret_cast<int32_t*>(lf + 0x170)  = 3; // mgr_tags[3] == tag 5
+            *reinterpret_cast<int32_t*>(lf + 0x170)  = 3;
             *reinterpret_cast<uint64_t*>(lf + 0x178) = 0ULL;
             return lf;
         };
@@ -2733,7 +2694,6 @@ bool RunKswiJitUnitTests() {
             dyn_ok = dyn_ok && (fn_tag(nullptr, scope_tgt_b) == 0u);
             dyn_ok = dyn_ok && (fn_orig(nullptr, scope_tgt_b) == 0u);
 
-            // Mutate tag_to_idx[5] = 3 mid-campaign WITHOUT recompiling JIT!
             tag_to_idx[5] = 3;
             dyn_ok = dyn_ok && (fn_nbr(nullptr, scope_src) == 0u);
             dyn_ok = dyn_ok && (fn_war(nullptr, scope_src) == 0u);
@@ -2783,7 +2743,6 @@ bool RunKswiJitUnitTests() {
         }
     }
 
-    // Reproduces Expert AI 5.0's while_loop_effect + meta_trigger pattern where mimalloc LIFO
     {
         OnKswiJitSessionReset();
         const uintptr_t prev_lo = g_host_lo;
@@ -2805,8 +2764,8 @@ bool RunKswiJitUnitTests() {
 
         alignas(16) auto* heap_nor = new uint8_t[0x40]{};
         alignas(16) auto* heap_arr = new uint8_t*[2]{};
-        auto* child_a = new MockLeaf{kChildVtbl, 0u, nullptr}; // iter 1: child returns 0 -> NOR returns 1
-        auto* child_b = new MockLeaf{kChildVtbl, 1u, nullptr}; // iter 2: recycled slot returns 1 -> NOR returns 0
+        auto* child_a = new MockLeaf{kChildVtbl, 0u, nullptr};
+        auto* child_b = new MockLeaf{kChildVtbl, 1u, nullptr};
 
         heap_arr[0] = reinterpret_cast<uint8_t*>(child_a);
         *reinterpret_cast<void**>(heap_nor)            = kChildVtbl;
@@ -2816,7 +2775,6 @@ bool RunKswiJitUnitTests() {
         const size_t hot_set = HashL2Set(reinterpret_cast<uintptr_t>(heap_nor), 1u);
         g_l2_hot_filter[hot_set].SeedHotForTest(reinterpret_cast<uintptr_t>(heap_nor), kL2HotThreshold + 4u);
 
-        // Verify L2HotFilterMG2 resists A->C1->A->C2 ping-pong starvation.
         {
             L2HotFilterMG2 mg{};
             const uintptr_t ptr_a = 0x10000000ULL;
@@ -2893,10 +2851,10 @@ bool RunL2JitTransientAbaRegressionTest() {
 
     struct AbaNode {
         void**   vtable;
-        uint64_t payload0; // +0x08
-        uint64_t payload1; // +0x10
-        int*     counter;  // +0x18
-        uint8_t  ret_val;  // +0x20
+        uint64_t payload0;
+        uint64_t payload1;
+        int*     counter;
+        uint8_t  ret_val;
     };
 
     static auto eval_old = +[](void* self, void*) noexcept -> uint8_t {
@@ -2944,7 +2902,6 @@ bool RunL2JitTransientAbaRegressionTest() {
     const uint64_t comp0 = g_stat_l2_jit_compiled.load(std::memory_order_relaxed);
     bool ok = true;
 
-    // 1. Warm & compile (root, children, count=2, mode=AND) -> returns 0 via child_old
     for (int i = 0; i < 12; ++i) {
         if (EvalBoolTriggerL2Jit(root, nullptr, 0u, nullptr) != 0u) ok = false;
     }
@@ -2952,8 +2909,6 @@ bool RunL2JitTransientAbaRegressionTest() {
         ok = false;
     }
 
-    // 2. ABA Case A: EXACT same (root, children, count, epoch), swap child pointer arr[0] -> child_new.
-    //    Stale JIT code baked child_old; child_fp MUST miss and never invoke child_old!
     old_calls = 0;
     new_calls = 0;
     children[0] = child_new;
@@ -2961,9 +2916,6 @@ bool RunL2JitTransientAbaRegressionTest() {
         ok = false;
     }
 
-    // 3. ABA Case B: EXACT same (root, children, arr[0]==child_old, count, epoch), swap child vtable!
-    //    Re-point arr[0] back to child_old, change its vtable to vtbl_new (returns 1u).
-    //    Stale JIT code baked eval_old; child_fp MUST miss and invoke vtbl_new[3] instead!
     old_calls = 0;
     children[0] = child_old;
     child_old->vtable = vtbl_new;
@@ -2971,14 +2923,11 @@ bool RunL2JitTransientAbaRegressionTest() {
         ok = false;
     }
 
-    // 4. ABA Case C: EXACT same (root, children, arr[0]==child_old, vtable==vtbl_old, count, epoch),
-    //    change first 16B payload at child+0x08/+0x10 and return value -> MUST NOT hit stale JIT!
     child_old->vtable   = vtbl_old;
     child_old->ret_val  = 1u;
     child_old->payload0 = 0xDEADBEEFCAFEBABEULL;
     old_calls = 0;
     c1_calls  = 0;
-    // Compile with payload0=0xDEADBEEFCAFEBABE (returns 1u), then mutate payload1 & ret_val=0u
     for (int i = 0; i < 12; ++i) {
         if (EvalBoolTriggerL2Jit(root, nullptr, 0u, nullptr) != 1u) ok = false;
     }
@@ -2988,7 +2937,6 @@ bool RunL2JitTransientAbaRegressionTest() {
         ok = false;
     }
 
-    // 5. ABA Case D: Invalid child pointer (< 0x10000) MUST bypass L2 safely without dereferencing it.
     s_bypass_calls = 0;
     children[0] = reinterpret_cast<void*>(0x1000ULL);
     if (EvalBoolTriggerL2Jit(root, nullptr, 0u, orig_bypass_fn) != 1u || s_bypass_calls != 1) {
@@ -3151,7 +3099,7 @@ bool RunKswiPurityLatticeJitTest() {
         vt_out[23] = const_cast<uint8_t*>(kMockV23AddRcx170);
         auto* lf = new uint8_t[0x190]{};
         *reinterpret_cast<void***>(lf)           = vt_out;
-        *reinterpret_cast<int32_t*>(lf + 0x170)  = 3; // tag 5
+        *reinterpret_cast<int32_t*>(lf + 0x170)  = 3;
         *reinterpret_cast<uint64_t*>(lf + 0x178) = 0ULL;
         return lf;
     };
@@ -3175,7 +3123,6 @@ bool RunKswiPurityLatticeJitTest() {
 
     bool ok = true;
 
-    // 1. Mixed pure + barrier root: [0: has_idea(24), 1: is_major(2), 2: barrier(P2), 3: has_war(10), 4: tag(4)]
     {
         auto* ch5 = new void*[5]{ lf_idea, lf_major, lf_barrier, lf_war, lf_tag };
         auto* rt5 = new uint8_t[0x40]{};
@@ -3259,8 +3206,6 @@ bool RunKswiPurityLatticeJitTest() {
         delete[] ch5;
     }
 
-    // 2. Correlated empirical pass-masks SOS DP: [0: is_major(2), 1: tag(4), 2: has_tech(8)]
-    //    With tag failing 95% and is_major/has_tech passing 98%, DP must place tag FIRST -> [1, 0, 2].
     {
         auto* ch3 = new void*[3]{ lf_major, lf_tag, lf_tech };
         auto* rt3 = new uint8_t[0x40]{};
@@ -3271,9 +3216,9 @@ bool RunKswiPurityLatticeJitTest() {
         uint64_t samples[100]{};
         for (uint32_t t = 0u; t < 100u; ++t) {
             uint64_t m = 0ULL;
-            if (t < 98u) m |= 1ULL << 0; // is_major passes 98%
-            if (t < 5u)  m |= 1ULL << 1; // tag passes 5% (95% fail-fast!)
-            if (t < 98u) m |= 1ULL << 2; // has_tech passes 98%
+            if (t < 98u) m |= 1ULL << 0;
+            if (t < 5u)  m |= 1ULL << 1;
+            if (t < 98u) m |= 1ULL << 2;
             samples[t] = m;
         }
 
@@ -3293,7 +3238,6 @@ bool RunKswiPurityLatticeJitTest() {
             ok = false;
         }
 
-        // Verify measurable expected evaluation cost reduction on empirical samples.
         const uint32_t w[3] = { 2u, 4u, 8u };
         auto eval_sample_cost = [&](const uint32_t order_arr[3]) -> uint64_t {
             uint64_t total = 0ULL;
@@ -3542,7 +3486,6 @@ bool RunKswiBoolDagFoldJitTest() {
     *reinterpret_cast<int32_t*>(scope + 0x08) = 1;
     bool ok = true;
 
-    // 1. Nested AND(a1, AND(b1, a2)) -> flattens and deduplicates distinct-instance equal-key leaves to 2 leaves
     {
         auto* inner_ch = new void*[2]{ lf_b1, lf_a2 };
         auto* inner_nd = make_comb(vt_and, inner_ch, 2);
@@ -3565,7 +3508,6 @@ bool RunKswiBoolDagFoldJitTest() {
         delete[] outer_nd; delete[] outer_ch; delete[] inner_nd; delete[] inner_ch;
     }
 
-    // 2. Nested AND(b1, AND(a1, b2)) -> flattens, deduplicates b2, then SOS-DP schedules cheaper a1 before b1
     {
         auto* inner_ch = new void*[2]{ lf_a1, lf_b2 };
         auto* inner_nd = make_comb(vt_and, inner_ch, 2);
@@ -3588,7 +3530,6 @@ bool RunKswiBoolDagFoldJitTest() {
         delete[] outer_nd; delete[] outer_ch; delete[] inner_nd; delete[] inner_ch;
     }
 
-    // 3. Barrier preservation: AND(a1, AND(bar, a2)) must NOT deduplicate a2 across bar, and bar call count exact
     {
         auto* inner_ch = new void*[2]{ lf_bar, lf_a2 };
         auto* inner_nd = make_comb(vt_and, inner_ch, 2);
@@ -3625,7 +3566,6 @@ bool RunKswiBoolDagFoldJitTest() {
         delete[] outer_nd; delete[] outer_ch; delete[] inner_nd; delete[] inner_ch;
     }
 
-    // 4. Same-segment dedup before barrier: AND(a1, AND(a2, bar)) deduplicates a2 while preserving bar calls
     {
         auto* inner_ch = new void*[2]{ lf_a2, lf_bar };
         auto* inner_nd = make_comb(vt_and, inner_ch, 2);
@@ -3651,7 +3591,6 @@ bool RunKswiBoolDagFoldJitTest() {
         delete[] outer_nd; delete[] outer_ch; delete[] inner_nd; delete[] inner_ch;
     }
 
-    // 5. Nested OR(a1, OR(b1, a2)) and NOR(a1, OR(b1, a2)) flattening + dedup
     {
         auto* inner_ch = new void*[2]{ lf_b1, lf_a2 };
         auto* inner_or = make_comb(vt_or, inner_ch, 2);
@@ -3679,7 +3618,6 @@ bool RunKswiBoolDagFoldJitTest() {
         delete[] outer_nor; delete[] outer_or; delete[] outer_ch; delete[] inner_or; delete[] inner_ch;
     }
 
-    // 6. Constant folding: AND(AND(), AND()) -> 1, OR(OR(), OR()) -> 0, NOR(OR(), OR()) -> 1
     {
         auto* empty_and = make_comb(vt_and, nullptr, 0);
         auto* empty_or  = make_comb(vt_or, nullptr, 0);
@@ -3722,4 +3660,4 @@ bool RunKswiBoolDagFoldJitTest() {
     return ok;
 }
 
-} // namespace hoi4_accel
+}

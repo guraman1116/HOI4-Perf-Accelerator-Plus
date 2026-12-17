@@ -377,7 +377,7 @@ bool InstallOneHook(uintptr_t host_base,
     return true;
 }
 
-} // namespace
+}
 
 void SetCollapseMainThreadId(uint32_t tid) noexcept {
     if (tid != 0u) {
@@ -522,7 +522,7 @@ bool RunCollapseAccelUnitTests() {
     if (idx.InsertFirst(1u, 2u, 0)) return false;
     if (!idx.Reset(64u)) return false;
     if (!idx.InsertFirst(0x1111ull, 0x2222ull, 7)) return false;
-    if (!idx.InsertFirst(0x1111ull, 0x2222ull, 99)) return false; // preserves first index 7
+    if (!idx.InsertFirst(0x1111ull, 0x2222ull, 99)) return false;
     if (!idx.InsertFirst(0x3333ull, 0ull, 12)) return false;
     if (idx.Find(0x1111ull, 0x2222ull) != 7) return false;
     if (idx.Find(0x3333ull, 0ull) != 12) return false;
@@ -530,7 +530,6 @@ bool RunCollapseAccelUnitTests() {
     if (!idx.Reset(64u)) return false;
     if (idx.Find(0x1111ull, 0x2222ull) != -1) return false;
 
-    // Saturation check on minimum-capacity table (64 slots) must return false instead of looping forever
     eng::algo::PairKeyIndex small_idx;
     if (!small_idx.Reset(1u)) return false;
     for (uint32_t i = 0u; i < eng::algo::PairKeyIndex::kMinCap; ++i) {
@@ -557,11 +556,11 @@ bool RunCollapseAccelUnitTests() {
     static const int32_t kMap[8] = { 0, 50, 10, 40, 20, 30, 60, 5 };
     auto map_fn = [](uint32_t t) noexcept -> int32_t { return t < 8u ? kMap[t] : 0; };
     const Entry12 tbl[5] = {
-        { 9,  7u, 1 }, // (9,  5)
-        { 9,  2u, 2 }, // (9,  10)
-        { 9,  1u, 3 }, // (9,  50)
-        { 10, 4u, 4 }, // (10, 20)
-        { 11, 6u, 5 }, // (11, 60)
+        { 9,  7u, 1 },
+        { 9,  2u, 2 },
+        { 9,  1u, 3 },
+        { 10, 4u, 4 },
+        { 11, 6u, 5 },
     };
     if (!eng::algo::ContainsSortedComposite12Branchless(tbl, 5, 9,  kMap[7], map_fn)) return false;
     if (!eng::algo::ContainsSortedComposite12Branchless(tbl, 5, 9,  kMap[1], map_fn)) return false;
@@ -590,4 +589,4 @@ bool RunCollapseAccelUnitTests() {
     return true;
 }
 
-} // namespace hoi4_sim
+}

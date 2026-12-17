@@ -34,4 +34,4 @@ LptSchedStats GetLptSchedStats() noexcept;
 
 bool RunLptSchedUnitTests();
 
-} // namespace hoi4_sim
+}

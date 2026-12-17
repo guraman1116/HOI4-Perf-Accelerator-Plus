@@ -34,6 +34,8 @@ using FnGetOrLoadShader  = int32_t(__fastcall*)(void* self,
 using FnOpenTextureFile  = void**(__fastcall*)(void** out_file, void* path_str_byval, uint8_t log_err);
 using FnMsvcStrDtor      = void(__fastcall*)(void* str_obj);
 using FnFileLoggerFlush  = void(__fastcall*)(void* logger);
+using FnGetLoggerMutex   = void*(__fastcall*)();
+using FnLoggerMutexOp    = void(__fastcall*)(void* mtx);
 
 FnPhysfsSetBuffer  g_orig_physfs_set_buffer  = nullptr;
 FnPhysfsSetBuffer  g_raw_physfs_set_buffer   = nullptr;
@@ -42,6 +44,9 @@ FnGetOrLoadShader  g_orig_get_or_load_shader = nullptr;
 FnOpenTextureFile  g_orig_open_texture_file  = nullptr;
 FnMsvcStrDtor      g_msvc_str_dtor           = nullptr;
 FnFileLoggerFlush  g_orig_file_logger_flush  = nullptr;
+FnGetLoggerMutex   g_fn_get_logger_mutex     = nullptr;
+FnLoggerMutexOp    g_fn_lock_logger_mutex    = nullptr;
+FnLoggerMutexOp    g_fn_unlock_logger_mutex  = nullptr;
 uintptr_t          g_vfile_physfs_vtbl       = 0u;
 
 std::atomic<bool>     g_shader_active{false};
@@ -136,7 +141,6 @@ int32_t __fastcall DetourGetOrLoadShader(void* self,
         return g_orig_get_or_load_shader(self, a2, a3, shader_name, a5, a6, defines_arr);
     }
 
-    // Zero-allocation shared-lock O(1) lookup across all worker threads during startup.
     AcquireSRWLockShared(&g_shader_lk_lock);
     auto it = g_shader_lk_map.find(h);
     if (it != g_shader_lk_map.end()) {
@@ -290,7 +294,7 @@ uint64_t ComputeHoi4PlaysetHash(const char* host_exe_dir, uint32_t pe_ts, uint32
             h *= 1099511628211ULL;
         }
     };
-    static constexpr uint32_t kManifestSalt = 0x5245414Cu; // "REAL"
+    static constexpr uint32_t kManifestSalt = 0x5245414Cu;
     feed(&kManifestSalt, sizeof(kManifestSalt));
     feed(&pe_ts, sizeof(pe_ts));
     feed(&pe_img, sizeof(pe_img));
@@ -346,9 +350,6 @@ int __fastcall DetourPhysfsSetBuffer(void* file, uint64_t bufsize) {
     return g_orig_physfs_set_buffer(file, bufsize);
 }
 
-// Buffered CFileLogger (0x02293500) — 64KB PHYSFS_setBuffer + 300ms flush coalesce.
-// Tracks (logger_ptr, physfs_file_ptr) pairs passively (NEVER dereferences stale cached pointers;
-// PHYSFS_close flushes buffered diagnostic log files automatically on close/exit -> zero UAF!).
 constexpr size_t kLogBufSlots = 32u;
 struct LogBufSlot {
     const void* logger         = nullptr;
@@ -359,18 +360,99 @@ SRWLOCK    g_log_buf_lock = SRWLOCK_INIT;
 LogBufSlot g_log_buf_slots[kLogBufSlots]{};
 int64_t    g_log_flush_interval_qpc = 0;
 
+bool ResolveLoggerMutexHelpers(uintptr_t flush_addr) noexcept {
+    uint8_t buf[0x180]{};
+    if (!eng::patch::SafeReadBytes(flush_addr, buf, sizeof(buf))) {
+        return false;
+    }
+    size_t after_jne = 0u;
+    size_t epilogue_off = 0u;
+    for (size_t off = 0u; off + 10u < 0x40u;) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + off, sizeof(buf) - off);
+        if (ins.len == 0u) break;
+        if (ins.len == 4u &&
+            buf[off] == 0xF6u && buf[off + 1u] == 0x41u &&
+            buf[off + 2u] == 0x50u && buf[off + 3u] == 0x01u) {
+            const size_t joff = off + 4u;
+            if (joff + 6u <= sizeof(buf) && buf[joff] == 0x0Fu && buf[joff + 1u] == 0x85u) {
+                int32_t rel = 0;
+                std::memcpy(&rel, buf + joff + 2u, 4u);
+                const ptrdiff_t dst = static_cast<ptrdiff_t>(joff + 6u) + static_cast<ptrdiff_t>(rel);
+                if (dst > static_cast<ptrdiff_t>(joff + 0x26u) && dst < static_cast<ptrdiff_t>(sizeof(buf))) {
+                    after_jne = joff + 6u;
+                    epilogue_off = static_cast<size_t>(dst);
+                }
+            } else if (joff + 2u <= sizeof(buf) && buf[joff] == 0x75u) {
+                const int8_t rel = static_cast<int8_t>(buf[joff + 1u]);
+                const ptrdiff_t dst = static_cast<ptrdiff_t>(joff + 2u) + static_cast<ptrdiff_t>(rel);
+                if (dst > static_cast<ptrdiff_t>(joff + 0x22u) && dst < static_cast<ptrdiff_t>(sizeof(buf))) {
+                    after_jne = joff + 2u;
+                    epilogue_off = static_cast<size_t>(dst);
+                }
+            }
+            break;
+        }
+        off += ins.len;
+    }
+    if (!after_jne || !epilogue_off) return false;
+
+    uintptr_t get_mtx = 0u;
+    uintptr_t lock_mtx = 0u;
+    uintptr_t unlock_mtx = 0u;
+    size_t unlock_call_off = 0u;
+    for (size_t off = after_jne; off < epilogue_off;) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(buf + off, epilogue_off - off);
+        if (ins.len == 0u) break;
+        if (ins.is_direct_call_rel32) {
+            const uintptr_t tgt = flush_addr + off + ins.len + static_cast<ptrdiff_t>(ins.rel32);
+            if (!get_mtx && off < after_jne + 0x20u) {
+                get_mtx = tgt;
+            } else if (get_mtx && !lock_mtx && off < after_jne + 0x30u) {
+                lock_mtx = tgt;
+            }
+            unlock_mtx = tgt;
+            unlock_call_off = off;
+        }
+        off += ins.len;
+    }
+    if (!get_mtx || !lock_mtx || !unlock_mtx ||
+        get_mtx == lock_mtx || lock_mtx == unlock_mtx ||
+        unlock_call_off + 0x10u < epilogue_off) {
+        return false;
+    }
+    uint8_t get_bytes[8]{};
+    if (!eng::patch::SafeReadBytes(get_mtx, get_bytes, sizeof(get_bytes)) ||
+        get_bytes[0] != 0x48u || get_bytes[1] != 0x8Du || get_bytes[2] != 0x05u || get_bytes[7] != 0xC3u) {
+        return false;
+    }
+    g_fn_get_logger_mutex    = reinterpret_cast<FnGetLoggerMutex>(get_mtx);
+    g_fn_lock_logger_mutex   = reinterpret_cast<FnLoggerMutexOp>(lock_mtx);
+    g_fn_unlock_logger_mutex = reinterpret_cast<FnLoggerMutexOp>(unlock_mtx);
+    return true;
+}
+
 void __fastcall DetourFileLoggerFlush(void* logger) {
-    if (!logger) {
+    if (!logger || !g_fn_get_logger_mutex || !g_fn_lock_logger_mutex || !g_fn_unlock_logger_mutex) {
         g_orig_file_logger_flush(logger);
         return;
     }
     const auto* const lg = reinterpret_cast<const uint8_t*>(logger);
-    // Exact vanilla fast-exit at 0x02293512: test byte ptr [rcx + 0x50], 1; jne ret
     if ((lg[0x50] & 1u) != 0u) {
         return;
     }
 
-    // Defensively extract PHYSFS_File* via CFileLogger+0x48 -> CArchiveFile+0x08 -> SVirtualFile_PHYSFS+0x10
+    struct LoggerMutexGuard {
+        void* mtx = nullptr;
+        LoggerMutexGuard() noexcept {
+            mtx = g_fn_get_logger_mutex();
+            if (mtx) g_fn_lock_logger_mutex(mtx);
+        }
+        ~LoggerMutexGuard() noexcept {
+            if (mtx) g_fn_unlock_logger_mutex(mtx);
+        }
+    };
+    LoggerMutexGuard logger_guard;
+
     void* physfs_file = nullptr;
     const uint8_t* const archive_file = *reinterpret_cast<const uint8_t* const*>(lg + 0x48);
     if (archive_file != nullptr && g_vfile_physfs_vtbl != 0u) {
@@ -452,7 +534,7 @@ void __fastcall DetourFileLoggerFlush(void* logger) {
     g_orig_file_logger_flush(logger);
 }
 
-} // namespace
+}
 
 uint64_t ComputeAdaptivePhysfsReadBufferSize(uint64_t requested, int64_t file_length) noexcept {
     if (requested <= 65536ULL || file_length <= 0) {
@@ -567,23 +649,25 @@ bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg) {
         (g_orig_physfs_set_buffer != nullptr || g_raw_physfs_set_buffer != nullptr)) {
         LARGE_INTEGER qpc_freq{};
         if (QueryPerformanceFrequency(&qpc_freq) && qpc_freq.QuadPart > 0) {
-            g_log_flush_interval_qpc = (qpc_freq.QuadPart * 300LL) / 1000LL; // 300ms coalesce window
+            g_log_flush_interval_qpc = (qpc_freq.QuadPart * 300LL) / 1000LL;
         }
         g_vfile_physfs_vtbl = host_base + hoi4_sigs::g_sigs.rva_vfile_physfs_vtbl;
         const uintptr_t flush_addr = host_base + hoi4_sigs::g_sigs.rva_file_logger_flush;
-        const size_t abs_len = sig_x64::AutoComputeNearLen(
-            reinterpret_cast<const uint8_t*>(flush_addr), 32u, 14u);
-        void* orig = nullptr;
-        if (eng::patch::InstallInlineAuto(
-                "HOI4_CFileLogger_Flush(Buffered64K)",
-                flush_addr,
-                hoi4_sigs::g_sigs.near_file_logger_flush,
-                abs_len ? abs_len : 14u,
-                reinterpret_cast<void*>(&DetourFileLoggerFlush),
-                &orig) && orig) {
-            g_orig_file_logger_flush = reinterpret_cast<FnFileLoggerFlush>(orig);
-            g_file_logger_hooked.store(true, std::memory_order_release);
-            any_ok = true;
+        if (ResolveLoggerMutexHelpers(flush_addr)) {
+            const size_t abs_len = sig_x64::AutoComputeNearLen(
+                reinterpret_cast<const uint8_t*>(flush_addr), 32u, 14u);
+            void* orig = nullptr;
+            if (eng::patch::InstallInlineAuto(
+                    "HOI4_CFileLogger_Flush(Buffered64K)",
+                    flush_addr,
+                    hoi4_sigs::g_sigs.near_file_logger_flush,
+                    abs_len ? abs_len : 14u,
+                    reinterpret_cast<void*>(&DetourFileLoggerFlush),
+                    &orig) && orig) {
+                g_orig_file_logger_flush = reinterpret_cast<FnFileLoggerFlush>(orig);
+                g_file_logger_hooked.store(true, std::memory_order_release);
+                any_ok = true;
+            }
         }
     }
 
@@ -697,4 +781,4 @@ StartupAccelStats GetStartupAccelStats() noexcept {
     return st;
 }
 
-} // namespace hoi4_startup
+}

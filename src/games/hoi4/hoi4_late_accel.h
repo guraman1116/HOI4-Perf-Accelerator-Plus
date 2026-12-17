@@ -19,7 +19,7 @@ struct LateAccelContext {
     using FnStatePathRecon    = void(__fastcall*)(void* node, void* out_path, int32_t depth);
     using FnGetProvEdgeTarget = void*(__fastcall*)(const uint8_t* prov, int32_t idx);
 
-    FnScriptValEval       eval_sv_fn              = nullptr; // &DetourScriptValEval
+    FnScriptValEval       eval_sv_fn              = nullptr;
     FnGetTempVarMap       get_temp_vm_fn          = nullptr;
     FnResolveVarMap       resolve_vm_fn           = nullptr;
     FnHoi4OpNew           op_new_fn               = nullptr;
@@ -76,8 +76,6 @@ struct LateAccelStats {
     uint64_t e5_collect_wings_fast  = 0u;
 };
 
-// DetourScriptValEval (hoi4_sim_accel.cpp) and DetourBuildVarName/DetourIsInArrayTrigger (hoi4_late_accel.cpp).
-// Writes resolved suffix into dst[0..max_len) and sets out_len. Returns false -> caller falls back to vanilla.
 bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
                                void* scope_ctx,
                                char* dst,
@@ -113,4 +111,4 @@ bool VerifyWaveE4BindingsOffline(uintptr_t mapped_base,
 bool VerifyWaveE5BindingsOffline(uintptr_t mapped_base,
                                  const hoi4_sigs::ResolvedSigs& s) noexcept;
 
-} // namespace hoi4_sim
+}

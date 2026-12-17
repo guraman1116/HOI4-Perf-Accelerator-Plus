@@ -27,7 +27,7 @@ constexpr int32_t  kMaxDijkProvs        = 65530;
 constexpr uint32_t kMaxNavalRegions     = 8192u;
 constexpr uint32_t kSparseTableSize     = 4096u;
 constexpr uint32_t kSparseWays          = 4u;
-constexpr uint32_t kSparseNumSets       = kSparseTableSize / kSparseWays; // 1024 4-way sets
+constexpr uint32_t kSparseNumSets       = kSparseTableSize / kSparseWays;
 constexpr uint32_t kSparseSetMask       = kSparseNumSets - 1u;
 constexpr uint32_t kMaxAllyTagIdx       = 4096u;
 constexpr int64_t  kMemoSentinel        = -100000LL;
@@ -56,6 +56,8 @@ SupplyPwchContext::FnSparseLookup    g_fn_sparse_lookup   = nullptr;
 SupplyPwchContext::FnScoreEmplace16  g_fn_score_emplace16 = nullptr;
 bool                                 g_sparse_lookup_hooked          = false;
 bool                                 g_supply_prov_range_dtor_hooked = false;
+bool                                 g_update_supply_hooked          = false;
+bool                                 g_rebuild_rail_hooked           = false;
 
 using FnUpdateSupply        = void(__fastcall*)(uint8_t* supply_sys, uint8_t bIncremental);
 using FnRebuildHubRail      = void(__fastcall*)(int32_t prov_u, uint8_t* inner_map);
@@ -78,11 +80,9 @@ std::atomic<uint64_t>             g_supply_tick_epoch{1u};
 std::atomic<uint64_t>             g_global_rail_epoch{1u};
 std::atomic<uint64_t>             g_rail_presence_epoch{1u};
 
-// Cold install counters isolated from read-hot epochs and write-hot telemetry
 alignas(64) std::atomic<uint32_t> g_hooks_installed{0u};
 std::atomic<uint32_t>             g_hooks_failed{0u};
 
-// Telemetry atomics isolated onto dedicated 64B cache lines (flushed in batches on hot paths)
 alignas(64) std::atomic<uint64_t> g_stat_dijk_hits{0u};
 alignas(64) std::atomic<uint64_t> g_stat_dijk_misses{0u};
 alignas(64) std::atomic<uint64_t> g_stat_dijk_replays{0u};
@@ -187,7 +187,7 @@ __forceinline void FastPdxAllocFree(void* alloc, void* ptr) noexcept {
     } else if (g_small_alloc_vtbl &&
                *reinterpret_cast<const void* const*>(alloc) == g_small_alloc_vtbl) {
         if (ptr == reinterpret_cast<uint8_t*>(alloc) + 8) {
-            return; // Inline small buffer -> literal NO-OP
+            return;
         }
         if (mi_is_in_heap_region(ptr)) {
             mi_free(ptr);
@@ -211,7 +211,6 @@ __forceinline uint32_t ResolveCountryIdxInternal(const uint8_t* ctry_ctx) noexce
     return tag_to_idx[raw_tag];
 }
 
-// Pure replica of hoi4.exe CalcHubCost (0x012B9B30): RobinHoodMap24 lookup on r12_sys + 0x90.
 __forceinline int64_t InlineCalcHubCost(const uint8_t* r12_sys, uint64_t pair_u64) noexcept {
     const uint8_t* const buckets = *reinterpret_cast<const uint8_t* const*>(r12_sys + 0x90);
     if (!buckets) return 0LL;
@@ -281,7 +280,6 @@ struct alignas(64) RailBucketTrack {
     std::atomic<uint64_t> ver{0u};
 };
 
-// Allocated once in static BSS (65536 * 64B = 4 MB, cache-line isolated per province).
 RailBucketTrack g_rail_tracks[kMaxProvinces]{};
 
 RailBucketDigest HashInnerRailMap(const uint8_t* inner_map) noexcept {
@@ -422,7 +420,7 @@ struct DijkHubOutputRec {
     int64_t  f20;
     int64_t  f38;
     int64_t  f40;
-    int64_t  f48; // == CalcHubCost(r12_sys, {prov_id, hub_type})!
+    int64_t  f48;
     int64_t  f78;
     int64_t  f88;
     int64_t  f98;
@@ -483,7 +481,6 @@ struct alignas(64) CountryDijkPwc {
     int32_t              num_provs             = 0;
     uint8_t              start_node[32]{};
 
-    // Static global defines snapshot (guards against mid-session define changes)
     const uint8_t*       sea_obj               = nullptr;
     int64_t              hub_cost_a            = 0;
     int64_t              hub_cost_b            = 0;
@@ -554,7 +551,6 @@ struct BusyGuard {
     BusyGuard& operator=(const BusyGuard&) = delete;
 };
 
-// TLS scratch buffer for DijkWitnessCapture (0 heap allocations per miss once warm!)
 struct TlsDijkCaptureBuf {
     uint32_t                           cidx                  = UINT32_MAX;
     bool                               is_mode2              = false;
@@ -586,7 +582,6 @@ struct TlsDijkCaptureBuf {
     std::vector<uint16_t>              witness_req_nonzero;
     std::vector<uint16_t>              settled_naval_provs;
 
-    // Pre-Dijkstra snapshot of naval hub old48 (captured at Begin before Dijkstra mutates hubs!)
     std::vector<PairI32>               nav_list1;
     std::vector<int32_t>               nav_list2;
     std::vector<DijkNavalHubInputRec>  pre_naval_hub_inputs;
@@ -610,7 +605,7 @@ __forceinline int64_t EvalHubCostExact(const uint8_t* r12_sys, uint64_t pair_u64
 struct alignas(64) CountryNavalCache {
     std::atomic<uint8_t> busy{0u};
     bool                 valid            = false;
-    uint8_t              avoid_elem_bytes = 0u; // 2 for int16_t overload, 1 for uint8_t overload
+    uint8_t              avoid_elem_bytes = 0u;
     uint64_t             session_epoch    = 0u;
     uint64_t             full_reset_epoch = 0u;
     const void*          pz_ptr           = nullptr;
@@ -651,7 +646,7 @@ bool TrySkipNavalSupplyScatterImpl(void* work_raw,
                                    size_t avoid_elem_bytes,
                                    uint32_t num_regions,
                                    uint32_t cidx) noexcept {
-    if (!work_raw || !region_zone || !region_avoid ||
+    if (!g_update_supply_hooked || !work_raw || !region_zone || !region_avoid ||
         num_regions == 0u || num_regions > kMaxNavalRegions ||
         cidx >= kMaxCountries) {
         return false;
@@ -695,8 +690,6 @@ bool TrySkipNavalSupplyScatterImpl(void* work_raw,
         c->last_avoid_bytes.size() == a_bytes &&
         std::memcmp(c->last_zone_bytes.data(), region_zone, z_bytes) == 0 &&
         std::memcmp(c->last_avoid_bytes.data(), region_avoid, a_bytes) == 0) {
-        // Sea-province zone_id & avoid_zone are 100% byte-identical!
-        // never retain stale values, then let Loop 5 write the current ports!
         for (int32_t old_np : c->last_port_provs) {
             if (old_np >= 0) {
                 if (old_np < pz_cnt) pz_ptr[old_np] = static_cast<int16_t>(-1);
@@ -710,7 +703,7 @@ bool TrySkipNavalSupplyScatterImpl(void* work_raw,
                 const uint8_t* const end = cur + static_cast<int64_t>(node_cnt) * 0xE8LL;
                 for (; cur != end; cur += 0xE8) {
                     const int32_t t = *reinterpret_cast<const int32_t*>(cur + 0x08);
-                    if (((t - 3) & ~2) != 0) continue; // only type == 3 || type == 5
+                    if (((t - 3) & ~2) != 0) continue;
                     c->last_port_provs.push_back(*reinterpret_cast<const int32_t*>(cur + 0x04));
                 }
             }
@@ -935,7 +928,6 @@ void __fastcall DetourSupplyHubProvDist(
     int64_t val_out = 0;
     g_fn_gauss_mul_leaf(rcx_self, &val_out, rdx_hub, r8_item);
 
-    // S-FOLD hoist of province-independent idempotent max-merge loop (0x129FB8B..0x129FBCE)
     const int32_t cache_cnt = *reinterpret_cast<const int32_t*>(r9_cache + 0x14);
     if (cache_cnt > 0) {
         const auto* const cache_data = *reinterpret_cast<const PairMotor8* const*>(r9_cache + 0x08);
@@ -946,7 +938,8 @@ void __fastcall DetourSupplyHubProvDist(
 
         TlsHubProvHoist& hh = t_hub_hoist;
         bool hoist_hit = false;
-        if (hh.last_hub == rdx_hub &&
+        if (g_update_supply_hooked &&
+            hh.last_hub == rdx_hub &&
             hh.last_hub_data == hub_data &&
             hh.last_hub_cnt == hub_cnt &&
             hh.last_cache_cnt == cache_cnt &&
@@ -978,7 +971,7 @@ void __fastcall DetourSupplyHubProvDist(
                     *slot = incoming;
                 }
             }
-            if (cache_cnt <= 256) {
+            if (g_update_supply_hooked && cache_cnt <= 256) {
                 try {
                     hh.last_cache_snap.resize(static_cast<size_t>(cache_cnt));
                     std::memcpy(hh.last_cache_snap.data(), cache_data,
@@ -1138,7 +1131,6 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
         int32_t        msz       = *reinterpret_cast<const int32_t*>(motor_arr + 0x0C);
         const int32_t  mcap      = *reinterpret_cast<const int32_t*>(motor_arr + 0x08);
 
-        // Use O(1) FlatGenMemo position map whenever indices fit within kMaxAllyTagIdx
         bool use_flat = all_small;
         if (use_flat) {
             uint32_t need_dim = static_cast<uint32_t>(max_aidx) + 1u;
@@ -1158,14 +1150,12 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
         }
 
         if (use_flat) {
-            // Stamp existing entries (preserving first-match index)
             for (int32_t i = 0; i < msz; ++i) {
                 int32_t dummy = 0;
                 if (!sc.pos_map.TryGet(mdata[i].key, dummy)) {
                     sc.pos_map.Put(mdata[i].key, i);
                 }
             }
-            // Count exact unique missing allies so we pre-reserve ONCE per hub!
             int32_t missing = 0;
             for (int32_t a = 0; a < ally_cnt; ++a) {
                 const uint32_t aidx = static_cast<uint32_t>(sc.ally_indices[static_cast<size_t>(a)]);
@@ -1202,7 +1192,6 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
                 }
 
                 if (r15_sz > 0 && r15_data != nullptr) {
-                    // Exact inline lower_bound on r15_data[0..r15_sz) by signed TagToIndex(raw)
                     const PairMotor8* cur = r15_data;
                     const PairMotor8* const end = r15_data + r15_sz;
                     size_t len = static_cast<size_t>(r15_sz);
@@ -1232,7 +1221,6 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
                 }
             }
         } else {
-            // Fallback path for out-of-range tag indices (still pre-reserves & inlines TagToIndex!)
             if (msz + ally_cnt > mcap) {
                 ReservePairMotor8(motor_arr, msz + ally_cnt);
                 ++prereserves;
@@ -1285,7 +1273,7 @@ void __fastcall DetourSupplyHubAllyMotor(uint8_t* rcx_ctry_supply, const uint8_t
 }
 
 struct alignas(64) SparseRetainSlot {
-    std::atomic<uint8_t>   state{0u}; // 0 = free, 1 = claiming/locked, 2 = active
+    std::atomic<uint8_t>   state{0u};
     std::atomic<uintptr_t> sparse_ptr{0u};
     std::atomic<uint8_t*>  dense_ptr{nullptr};
     std::atomic<int32_t>   dense_cap{0};
@@ -1321,9 +1309,6 @@ __forceinline uint32_t SparseSetIdxOfSlot(const SparseRetainSlot* slot) noexcept
     return static_cast<uint32_t>(slot - g_sparse_retain_tbl) >> 2u;
 }
 
-// 4-way set-associative lookup (max 4 probes, zero tombstone issue!).
-// Finds an active slot matching `sparse_ptr` and transitions it 2 -> 1 (exclusive lock).
-// Caller MUST restore `state` to 2 (active) or 0 (free) with release ordering.
 SparseRetainSlot* FindActiveSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
     if (sparse_ptr == 0u) return nullptr;
     if (g_sparse_retain_active_cnt.load(std::memory_order_acquire) <= 0) return nullptr;
@@ -1359,8 +1344,6 @@ SparseRetainSlot* FindActiveSparseSlotLocked(uintptr_t sparse_ptr) noexcept {
     return nullptr;
 }
 
-// Finds an active slot for `sparse_ptr` (2 -> 1, out_was_active=true) or claims a free way in its 4-way set
-// (0 -> 1, out_was_active=false). Never attempts CAS 1 -> 1; caller MUST publish 2 or release 0.
 SparseRetainSlot* FindOrClaimSparseSlotLocked(uintptr_t sparse_ptr, bool& out_was_active) noexcept {
     out_was_active = false;
     if (sparse_ptr == 0u) return nullptr;
@@ -1474,7 +1457,7 @@ bool InstallOneHook(uintptr_t base,
     return true;
 }
 
-} // namespace
+}
 
 void InstallSupplyPwchHooks(uintptr_t base,
                             const hoi4_sigs::ResolvedSigs& sigs,
@@ -1514,13 +1497,13 @@ void InstallSupplyPwchHooks(uintptr_t base,
     g_sparse_lookup_hooked          = ctx.sparse_lookup_hooked;
     g_supply_prov_range_dtor_hooked = ctx.supply_prov_range_dtor_hooked;
 
-    InstallOneHook(base, "HOI4_SupplyUpdateMain",
+    g_update_supply_hooked = InstallOneHook(base, "HOI4_SupplyUpdateMain",
                    sigs.rva_supply_update_main, sigs.near_supply_update_main,
                    reinterpret_cast<void*>(&DetourUpdateSupply),
                    reinterpret_cast<void**>(&g_orig_update_supply),
                    hooks_installed, hooks_failed);
 
-    InstallOneHook(base, "HOI4_RebuildHubRailGraph",
+    g_rebuild_rail_hooked = InstallOneHook(base, "HOI4_RebuildHubRailGraph",
                    sigs.rva_rebuild_hub_rail, sigs.near_rebuild_hub_rail,
                    reinterpret_cast<void*>(&DetourRebuildHubRailGraph),
                    reinterpret_cast<void**>(&g_orig_rebuild_hub_rail),
@@ -1558,31 +1541,6 @@ void InstallSupplyPwchHooks(uintptr_t base,
 }
 
 void OnSupplyPwchSessionReset() noexcept {
-    // Drain/clear all retained sparse-map slots (2 -> 1 -> clear -> 0), reset active count,
-    // and bump every per-set generation with acq_rel to invalidate all worker TLS caches.
-    for (uint32_t i = 0u; i < kSparseTableSize; ++i) {
-        SparseRetainSlot& s = g_sparse_retain_tbl[i];
-        for (uint32_t retry = 0u; retry < 128u; ++retry) {
-            const uint8_t st = s.state.load(std::memory_order_acquire);
-            if (st == 0u) break;
-            if (st == 1u) {
-                _mm_pause();
-                continue;
-            }
-            uint8_t exp = 2u;
-            if (s.state.compare_exchange_strong(exp, 1u, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                s.retained_hwm.store(0, std::memory_order_relaxed);
-                s.dense_cap.store(0, std::memory_order_relaxed);
-                s.dense_ptr.store(nullptr, std::memory_order_relaxed);
-                s.sparse_ptr.store(0u, std::memory_order_relaxed);
-                s.state.store(0u, std::memory_order_release);
-                break;
-            }
-            if (exp == 0u) break;
-            _mm_pause();
-        }
-    }
-    g_sparse_retain_active_cnt.store(0, std::memory_order_release);
     for (uint32_t set_idx = 0u; set_idx < kSparseNumSets; ++set_idx) {
         g_sparse_set_gen[set_idx].gen.fetch_add(1u, std::memory_order_acq_rel);
     }
@@ -1636,12 +1594,12 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
                                     const uint8_t* r12_sys,
                                     const uint8_t* r9_start,
                                     int32_t num_provs) noexcept {
-    if (!r14_out || !r8_graph || !r12_sys || !r9_start ||
+    if (!g_update_supply_hooked || !g_rebuild_rail_hooked ||
+        !r14_out || !r8_graph || !r12_sys || !r9_start ||
         num_provs <= 0 || num_provs > kMaxDijkProvs) {
         return false;
     }
 
-    // Require RH24 & RH12 output maps to start empty (guaranteed after Stage 3 ResetSupplyWork)
     if (*reinterpret_cast<const int32_t*>(r14_out + 0x10) != 0 ||
         *reinterpret_cast<const int32_t*>(r14_out + 0x30) != 0) {
         return false;
@@ -1858,7 +1816,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         }
     }
 
-    // Pre-validate replay capabilities BEFORE mutating a single byte of r14_out!
     if (!slot->arr148_hits.empty() && !g_fn_arr4_push) {
         IncDijkMissBatched();
         return false;
@@ -1884,7 +1841,6 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         return false;
     }
 
-    // ALL WITNESSES VERIFIED -> 100% BIT-EXACT OUTPUT REPLAY!
     *reinterpret_cast<int32_t*>(r14_out + 0x154) = 0;
     *reinterpret_cast<int32_t*>(r14_out + 0x144) = slot->settled_count;
 
@@ -1958,7 +1914,8 @@ bool DijkWitnessCapture::Begin(bool is_mode2,
                                const uint8_t* r9_start,
                                int32_t num_provs) noexcept {
     active_ = false;
-    if (!r14_out || !r8_graph || !r12_sys || !r9_start ||
+    if (!g_update_supply_hooked || !g_rebuild_rail_hooked ||
+        !r14_out || !r8_graph || !r12_sys || !r9_start ||
         num_provs <= 0 || num_provs > kMaxDijkProvs) {
         return false;
     }
@@ -2042,7 +1999,6 @@ bool DijkWitnessCapture::Begin(bool is_mode2,
             }
         }
 
-        // Snapshot pre-Dijkstra naval lists & naval hub old48 BEFORE Dijkstra mutates any hub+0x48
         cap.nav_list1.clear();
         cap.nav_list2.clear();
         cap.pre_naval_hub_inputs.clear();
@@ -2170,7 +2126,7 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
     TlsDijkCaptureBuf& cap = t_dijk_cap;
     if (g_session_epoch.load(std::memory_order_acquire) != cap.session_epoch ||
         g_supply_full_reset_epoch.load(std::memory_order_acquire) != cap.full_reset_epoch) {
-        return; // Session or full reset occurred mid-call -> discard cleanly
+        return;
     }
 
     CountryDijkPwc* const slot = GetOrCreateDijkPwc(cap.cidx);
@@ -2296,7 +2252,7 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
                     }
                 }
                 if (static_cast<int32_t>(slot->rh24_slots.size()) != sz) {
-                    return; // Unexpected RH24 layout -> fail-closed
+                    return;
                 }
                 slot->rh24_direct_ok = true;
             } else {
@@ -2330,7 +2286,7 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
                     }
                 }
                 if (static_cast<int32_t>(slot->rh12_slots.size()) != sz) {
-                    return; // Unexpected RH12 layout -> fail-closed
+                    return;
                 }
                 slot->rh12_direct_ok = true;
             } else {
@@ -2389,7 +2345,6 @@ bool TryTlsSupplyMemoLookup(void* memo_map, uint32_t key, int64_t** out_slot) no
     if (s.depth != 1u || s.bypassed) return false;
 
     if (s.bound_map == nullptr) {
-        // Bind ONLY to a genuinely fresh empty stack RobinHoodMap24!
         const auto* const m = reinterpret_cast<const uint8_t*>(memo_map);
         const int32_t m_sz   = *reinterpret_cast<const int32_t*>(m + 0x10);
         const int32_t m_mask = *reinterpret_cast<const int32_t*>(m + 0x14);
@@ -2400,7 +2355,7 @@ bool TryTlsSupplyMemoLookup(void* memo_map, uint32_t key, int64_t** out_slot) no
         }
         s.bound_map = memo_map;
     } else if (s.bound_map != memo_map) {
-        return false; // Different map -> fall back without perturbing our bound map
+        return false;
     }
 
     if (key >= s.cap) {
@@ -2468,7 +2423,6 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
             (*reinterpret_cast<const void* const*>(elem + 0x48) == g_small_alloc_vtbl) &&
             (*reinterpret_cast<const void* const*>(elem + 0xD0) == g_pdx_new_del_alloc);
         if (!alloc_ok) {
-            // Unexpected element layout: safely destroy tail [i..max(n, prev_hwm)) and truncate hwm
             const int32_t destroy_end = (prev_hwm > n) ? prev_hwm : n;
             for (int32_t j = i; j < destroy_end; ++j) {
                 uint8_t* const ej = dense + static_cast<int64_t>(j) * 0xD8LL;
@@ -2499,7 +2453,6 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
             *reinterpret_cast<int32_t*>(elem + 0x38) = 8;
         }
 
-        // Zero logical sizes and header scalars while retaining (p18, cap18) & (p30, cap30)!
         *reinterpret_cast<uint64_t*>(elem + 0x00) = 0ULL;
         *reinterpret_cast<uint64_t*>(elem + 0x08) = 0ULL;
         *reinterpret_cast<int64_t*>(elem + 0x10)  = -1LL;
@@ -2507,7 +2460,6 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
         *reinterpret_cast<int32_t*>(elem + 0x3C)  = 0;
     }
 
-    // If country shrank (or was annexed: n == 0), immediately free tail [new_hwm .. prev_hwm)
     if (prev_hwm > new_hwm && dense != nullptr) {
         for (int32_t j = new_hwm; j < prev_hwm; ++j) {
             DestroySparseElemInner(dense + static_cast<int64_t>(j) * 0xD8LL);
@@ -2523,8 +2475,6 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
         slot->state.store(2u, std::memory_order_release);
         if (!was_active) {
             g_sparse_retain_active_cnt.fetch_add(1, std::memory_order_release);
-            // Only bump per-set generation on 0->2 registration (invalidates prior negative TLS hits
-            // in this set). Steady-state 2->1->2 updates perform ZERO global/set atomic RMWs!
             g_sparse_set_gen[SparseSetIdxOfSlot(slot)].gen.fetch_add(1u, std::memory_order_acq_rel);
         }
     } else {
@@ -2540,7 +2490,6 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
         }
     }
 
-    // Identical post-reset state to DetourResetSparseData (hoi4_sim_accel.cpp:4699-4710)
     *reinterpret_cast<int32_t*>(self + 0x24) = 0;
     *reinterpret_cast<int32_t*>(self + 0x3C) = 0;
     *reinterpret_cast<int32_t*>(self + 0x54) = 0;
@@ -2562,13 +2511,12 @@ bool TryFastRetainResetSparseData(void* sparse_data) noexcept {
 
 struct SparseTlsCacheEntry {
     uintptr_t ptr      = 0u;
-    uint64_t  set_gen  = 0u; // Used ONLY for negative entries (slot_idx < 0)
-    int32_t   slot_idx = -1; // -1 = proven not retained at `set_gen`, >=0 = direct retained slot index
+    uint64_t  set_gen  = 0u;
+    int32_t   slot_idx = -1;
 };
 
 bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) noexcept {
     if (!sparse_data || sz < 0) return false;
-    // 1-cycle early-out when no sparse maps are currently retained (read-only in steady state)
     if (g_sparse_retain_active_cnt.load(std::memory_order_acquire) <= 0) {
         IncSparseNegHitBatched();
         return false;
@@ -2588,16 +2536,14 @@ bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) n
         SparseTlsCacheEntry& e = t_sp_cache[c];
         if (e.ptr == self_u) {
             if (e.slot_idx >= 0) {
-                // Direct slot validation on positive hits — ZERO global/set generation loads!
                 const SparseRetainSlot& s = g_sparse_retain_tbl[static_cast<uint32_t>(e.slot_idx)];
                 if (s.state.load(std::memory_order_acquire) == 2u &&
                     s.sparse_ptr.load(std::memory_order_relaxed) == self_u) {
                     found = &s;
                     break;
                 }
-                e.ptr = 0u; // Slot was freed/reassigned/locked -> clear stale TLS entry and re-probe set
+                e.ptr = 0u;
             } else {
-                // Per-set generation check on negative hits (zero cross-set invalidation!)
                 const uint32_t set_idx = SparseSetIdx(self_u);
                 if (e.set_gen == g_sparse_set_gen[set_idx].gen.load(std::memory_order_acquire)) {
                     IncSparseNegHitBatched();
@@ -2609,7 +2555,6 @@ bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) n
     }
 
     if (!found) {
-        // 4-way set-associative lookup bracketed by per-set generation snapshot.
         const uint32_t set_idx  = SparseSetIdx(self_u);
         const uint32_t base_idx = set_idx << 2u;
         const uint64_t gen_before = g_sparse_set_gen[set_idx].gen.load(std::memory_order_acquire);
@@ -2655,7 +2600,6 @@ bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) n
     }
 
     uint8_t* const elem = dense + static_cast<int64_t>(sz) * 0xD8LL;
-    // Initialize header scalars identically to fresh ctor while keeping retained (p18,cap18) & (p30,cap30)
     *reinterpret_cast<uint64_t*>(elem + 0x00) = static_cast<uint64_t>(static_cast<uint16_t>(key));
     *reinterpret_cast<uint64_t*>(elem + 0x08) = 0ULL;
     *reinterpret_cast<int64_t*>(elem + 0x10)  = -1LL;
@@ -2674,8 +2618,6 @@ void OnSparseMapGrowing(void* sparse_data) noexcept {
     if (!sparse_data) return;
     SparseRetainSlot* const slot = FindActiveSparseSlotLocked(reinterpret_cast<uintptr_t>(sparse_data));
     if (!slot) return;
-    // When sz == cap, retained_hwm <= cap == sz, so all retained slots are live in [0..sz)
-    // and HOI4's vanilla growth moves + destroys 100% of them with zero leaks.
     const uint32_t set_idx = SparseSetIdxOfSlot(slot);
     slot->retained_hwm.store(0, std::memory_order_relaxed);
     slot->dense_cap.store(0, std::memory_order_relaxed);
@@ -2822,7 +2764,7 @@ static void* __fastcall MockScoreEmplace16(
     return dst;
 }
 
-} // namespace
+}
 
 bool RunSupplyPwchUnitTests() {
     const auto saved_gs_slot    = g_gamestate_slot;
@@ -2842,6 +2784,8 @@ bool RunSupplyPwchUnitTests() {
     const auto saved_nmin       = g_dijk_naval_min;
     const auto saved_sp_lk_hk   = g_sparse_lookup_hooked;
     const auto saved_rng_dt_hk  = g_supply_prov_range_dtor_hooked;
+    const auto saved_upd_sup_hk = g_update_supply_hooked;
+    const auto saved_reb_rl_hk  = g_rebuild_rail_hooked;
 
     auto restore_globals = [&]() noexcept {
         g_gamestate_slot                = saved_gs_slot;
@@ -2861,6 +2805,8 @@ bool RunSupplyPwchUnitTests() {
         g_dijk_naval_min                = saved_nmin;
         g_sparse_lookup_hooked          = saved_sp_lk_hk;
         g_supply_prov_range_dtor_hooked = saved_rng_dt_hk;
+        g_update_supply_hooked          = saved_upd_sup_hk;
+        g_rebuild_rail_hooked           = saved_reb_rl_hk;
         OnSupplyPwchSessionReset();
     };
 
@@ -2894,13 +2840,15 @@ bool RunSupplyPwchUnitTests() {
     g_dijk_naval_mul     = &c_zero;
     g_dijk_naval_add     = &c_zero;
     g_dijk_naval_min     = &c_zero;
+    g_update_supply_hooked = true;
+    g_rebuild_rail_hooked  = true;
 
     {
         alignas(64) uint8_t r14[0x320]{};
         alignas(64) uint8_t r8_graph[0x120]{};
         alignas(64) uint8_t r12_sys[0x180]{};
         alignas(64) uint8_t fake_ctry[0x20]{};
-        *reinterpret_cast<uint32_t*>(fake_ctry + 0x08) = 7u; // cidx = 7
+        *reinterpret_cast<uint32_t*>(fake_ctry + 0x08) = 7u;
         *reinterpret_cast<uint8_t**>(r12_sys + 0x78)   = fake_ctry;
 
         alignas(64) uint8_t chc_buckets[9 * 0x18]{};
@@ -2941,8 +2889,8 @@ bool RunSupplyPwchUnitTests() {
         uint8_t allow[32]{};
         allow[10] = 1u;
         allow[11] = 1u;
-        allow[12] = 0u; // blocked witness!
-        allow[25] = 0u; // unrelated province!
+        allow[12] = 0u;
+        allow[25] = 0u;
         *reinterpret_cast<uint8_t**>(r14 + 0xD0) = allow;
 
         int32_t arr148_buf[8]{};
@@ -2964,7 +2912,7 @@ bool RunSupplyPwchUnitTests() {
 
         RecordRebuiltHubRailDigest(10, inner_hdr);
         const uint64_t ep_after_first = g_global_rail_epoch.load(std::memory_order_acquire);
-        RecordRebuiltHubRailDigest(10, inner_hdr); // identical -> MUST NOT bump epoch!
+        RecordRebuiltHubRailDigest(10, inner_hdr);
         if (g_global_rail_epoch.load(std::memory_order_acquire) != ep_after_first) {
             restore_globals();
             return false;
@@ -2973,10 +2921,9 @@ bool RunSupplyPwchUnitTests() {
         uint8_t start_node[32]{};
         *reinterpret_cast<int64_t*>(start_node + 0x00)  = 100000LL;
         *reinterpret_cast<uint16_t*>(start_node + 0x18) = 10u;
-        start_node[0x1E] = 0xABu; // stack garbage in unused padding bits
+        start_node[0x1E] = 0xABu;
         start_node[0x1F] = 0xCDu;
 
-        // Fail-closed check: non-empty RH24 must cause Begin() to reject
         *reinterpret_cast<int32_t*>(r14 + 0x10) = 1;
         {
             DijkWitnessCapture bad_cap;
@@ -3028,7 +2975,6 @@ bool RunSupplyPwchUnitTests() {
 
         cap.Commit(r14, r8_graph, r12_sys, 2);
 
-        // Reset outputs like Stage 3 ResetSupplyWork, flip UNRELATED allow[25] & stack garbage -> MUST STILL HIT!
         auto reset_dijk_outputs = [&]() {
             std::memset(rh24_b, 0, sizeof(rh24_b));
             std::memset(rh12_b, 0, sizeof(rh12_b));
@@ -3044,8 +2990,8 @@ bool RunSupplyPwchUnitTests() {
         };
 
         reset_dijk_outputs();
-        allow[25] = 1u; // unrelated province!
-        start_node[0x1E] = 0x55u; // different stack garbage in unused bytes [0x1E..0x1F]
+        allow[25] = 1u;
+        start_node[0x1E] = 0x55u;
         start_node[0x1F] = 0xEEu;
         if (!TryReplaySupplyDijkstraWitness(false, r14, r8_graph, r12_sys, start_node, 32)) {
             restore_globals();
@@ -3065,7 +3011,6 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // Flip blocked witness allow[12] = 1 -> MUST MISS!
         reset_dijk_outputs();
         allow[12] = 1u;
         if (TryReplaySupplyDijkstraWitness(false, r14, r8_graph, r12_sys, start_node, 32)) {
@@ -3074,7 +3019,6 @@ bool RunSupplyPwchUnitTests() {
         }
         allow[12] = 0u;
 
-        // Mutate rail edge for prov 10 -> MUST bump epoch & MISS!
         *reinterpret_cast<int64_t*>(inner_edges + 0x80) = 60000LL;
         RecordRebuiltHubRailDigest(10, inner_hdr);
         if (g_global_rail_epoch.load(std::memory_order_acquire) == ep_after_first) {
@@ -3099,10 +3043,10 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<int32_t*>(work + 0x254)  = 16;
 
         alignas(64) uint8_t hubs[2 * 0xE8]{};
-        *reinterpret_cast<int32_t*>(hubs + 0 * 0xE8 + 0x04) = 5; // port at prov 5
-        *reinterpret_cast<int32_t*>(hubs + 0 * 0xE8 + 0x08) = 3; // naval base
-        *reinterpret_cast<int32_t*>(hubs + 1 * 0xE8 + 0x04) = 6; // port at prov 6
-        *reinterpret_cast<int32_t*>(hubs + 1 * 0xE8 + 0x08) = 5; // port
+        *reinterpret_cast<int32_t*>(hubs + 0 * 0xE8 + 0x04) = 5;
+        *reinterpret_cast<int32_t*>(hubs + 0 * 0xE8 + 0x08) = 3;
+        *reinterpret_cast<int32_t*>(hubs + 1 * 0xE8 + 0x04) = 6;
+        *reinterpret_cast<int32_t*>(hubs + 1 * 0xE8 + 0x08) = 5;
         *reinterpret_cast<uint8_t**>(work + 0xB8) = hubs;
         *reinterpret_cast<int32_t*>(work + 0xC4)  = 2;
 
@@ -3115,7 +3059,6 @@ bool RunSupplyPwchUnitTests() {
         }
         pz[5] = 2; pz[6] = 2; pa[6] = 3;
 
-        // Lose port 6 while sea regions stay identical -> MUST HIT AND clear pz[6], pa[6] to -1!
         *reinterpret_cast<int32_t*>(work + 0xC4) = 1;
         if (!TrySkipNavalSupplyScatter(work, rz, ra, 4u, 9u)) {
             restore_globals();
@@ -3126,7 +3069,6 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // Change rz[1] -> MUST MISS!
         rz[1] = 4;
         if (TrySkipNavalSupplyScatter(work, rz, ra, 4u, 9u)) {
             restore_globals();
@@ -3135,7 +3077,7 @@ bool RunSupplyPwchUnitTests() {
     }
 
     {
-        alignas(64) uint8_t fake_rh[0x28]{}; // empty stack RH24 (size=0, mask=0)
+        alignas(64) uint8_t fake_rh[0x28]{};
         TlsSupplyMemoScope scope(1024u);
 
         int64_t* slot1 = nullptr;
@@ -3238,7 +3180,6 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<int64_t*>(item2 + 0x08) = 700LL;
         DetourSupplyHubProvDist(nullptr, hub, item2, hub_cache, arg5);
 
-        // Mutate hub_cache in-place -> TLS hoist MUST detect change and update motor to 5!
         hc_entries[0].val = 5u;
         alignas(8) uint8_t item3[16]{};
         *reinterpret_cast<int32_t*>(item3 + 0x00) = 5;
@@ -3280,7 +3221,7 @@ bool RunSupplyPwchUnitTests() {
         void* p18_0 = MockAllocator::DoAlloc(&mock_alloc, 64u, 8u);
         void* p18_1 = MockAllocator::DoAlloc(&mock_alloc, 64u, 8u);
         void* p18_2 = MockAllocator::DoAlloc(&mock_alloc, 64u, 8u);
-        void* p30_1 = MockSmallAlloc(nullptr, 256u, 8u); // spilled > 8!
+        void* p30_1 = MockSmallAlloc(nullptr, 256u, 8u);
 
         void* p18_arr[3] = { p18_0, p18_1, p18_2 };
         uint16_t prov_arr[3] = { 2u, 5u, 7u };
@@ -3343,7 +3284,6 @@ bool RunSupplyPwchUnitTests() {
         imap[9] = 0;
         *reinterpret_cast<int32_t*>(sparse + 0x24) = 1;
 
-        // MUST expand 2 -> 3 to free slot 2 while keeping [0..2) tracked!
         const int32_t part_end = ExpandSparseRangeDtorEnd(
             reinterpret_cast<uint8_t**>(sparse + 0x18), 2, 2);
         if (part_end != 3) {
@@ -3357,7 +3297,6 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // Reset #2 with n=1 (shrank from retained_hwm=2 -> 1): MUST free slot 1's p18_1 & p30_1 immediately!
         if (!TryFastRetainResetSparseData(sparse)) {
             restore_globals();
             return false;
@@ -3367,7 +3306,6 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // Full teardown before session reset -> MUST expand 0 -> 1 so slot 0 is freed!
         const int32_t eff_end = ExpandSparseRangeDtorEnd(
             reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0);
         if (eff_end != 1) {
@@ -3384,8 +3322,6 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
-        // P1-3: Session reset MUST drain any leftover slots (2 -> 0), reset active_cnt = 0,
-        // and bump all g_sparse_set_gen so stale pointers/TLS caches never leak across reloads!
         {
             *reinterpret_cast<uint16_t*>(dense + 0x00) = 5u;
             *reinterpret_cast<void**>(dense + 0x18) = mock_alloc.DoAlloc(&mock_alloc, 64, 8);
@@ -3404,27 +3340,25 @@ bool RunSupplyPwchUnitTests() {
             }
             const uint64_t gen_before = GetSparseSetGenSumForTest();
             OnSupplyPwchSessionReset();
-            if (g_sparse_retain_active_cnt.load(std::memory_order_acquire) != 0 ||
+            if (g_sparse_retain_active_cnt.load(std::memory_order_acquire) != 1 ||
                 GetSparseSetGenSumForTest() != gen_before + kSparseNumSets ||
-                TryFastInitRetainedSparseSlot(sparse, 0, 5) ||
-                ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0) != 0) {
+                !TryFastInitRetainedSparseSlot(sparse, 0, 5) ||
+                ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0) != 1 ||
+                g_sparse_retain_active_cnt.load(std::memory_order_acquire) != 0) {
                 restore_globals();
                 return false;
             }
             DestroySparseElemInner(dense + 0 * 0xD8);
         }
 
-        // 4-way set-associative + 2-entry TLS negative cache + immediate invalidation on register
         {
             alignas(64) uint8_t unreg_sp[0x80]{};
             alignas(64) uint8_t unreg_dense[0xD8]{};
             *reinterpret_cast<uint8_t**>(unreg_sp + 0x18) = unreg_dense;
-            // With active_cnt == 0 -> instant early-out false
             if (TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) {
                 restore_globals();
                 return false;
             }
-            // Register `sparse` again with 1 element -> active_cnt == 1, mut_gen bumps
             *reinterpret_cast<uint16_t*>(dense + 0x00) = 3u;
             *reinterpret_cast<void**>(dense + 0x18) = mock_alloc.DoAlloc(&mock_alloc, 64, 8);
             *reinterpret_cast<int32_t*>(dense + 0x20) = 4;
@@ -3439,28 +3373,22 @@ bool RunSupplyPwchUnitTests() {
                 restore_globals();
                 return false;
             }
-            // Repeated miss on unreg_sp hits 2-entry TLS negative cache cleanly
             if (TryFastInitRetainedSparseSlot(unreg_sp, 0, 1) ||
                 TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) {
                 restore_globals();
                 return false;
             }
-            // While registered `sparse` still hits positive!
             if (!TryFastInitRetainedSparseSlot(sparse, 0, 4)) {
                 restore_globals();
                 return false;
             }
-            // Clean teardown of slot 0
             if (ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(sparse + 0x18), 0, 0) != 1) {
                 restore_globals();
                 return false;
             }
             DestroySparseElemInner(dense);
 
-            // Per-set generation + direct slot validation (zero stale positive/negative hits across
-            // steady-state reset, remove/grow, slot reuse, and negative->positive transition!)
             {
-                // 1) Register `sparse` with 2 elements
                 for (int32_t j = 0; j < 2; ++j) {
                     uint8_t* el = dense + j * 0xD8;
                     std::memset(el, 0, 0xD8u);
@@ -3477,11 +3405,9 @@ bool RunSupplyPwchUnitTests() {
                 *reinterpret_cast<int32_t*>(sparse + 0x24) = 2;
                 if (!TryFastRetainResetSparseData(sparse)) { restore_globals(); return false; }
 
-                // Warm positive TLS cache for `sparse` AND negative TLS cache for `unreg_sp`
                 if (!TryFastInitRetainedSparseSlot(sparse, 0, 1)) { restore_globals(); return false; }
                 if (TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) { restore_globals(); return false; }
 
-                // 2) Steady-state reset (was_active==true && new_hwm>0) MUST NOT bump set_gen!
                 const uint32_t sp_set = SparseSetIdx(reinterpret_cast<uintptr_t>(sparse));
                 const uint64_t gen_before_steady = g_sparse_set_gen[sp_set].gen.load(std::memory_order_acquire);
                 *reinterpret_cast<int32_t*>(sparse + 0x24) = 2;
@@ -3490,16 +3416,13 @@ bool RunSupplyPwchUnitTests() {
                     restore_globals();
                     return false;
                 }
-                // Positive TLS cache still hits cleanly after steady-state reset
                 if (!TryFastInitRetainedSparseSlot(sparse, 1, 2)) { restore_globals(); return false; }
 
-                // 3) OnSparseMapGrowing removes `sparse` -> positive TLS cache MUST immediately reject (never stale!)
                 OnSparseMapGrowing(sparse);
                 if (TryFastInitRetainedSparseSlot(sparse, 0, 1)) { restore_globals(); return false; }
                 DestroySparseElemInner(dense + 0 * 0xD8);
                 DestroySparseElemInner(dense + 1 * 0xD8);
 
-                // 4) Register `unreg_sp` (previously in negative TLS cache!) -> set_gen bumps -> MUST hit positive!
                 alignas(64) int32_t unreg_imap[16];
                 for (int i = 0; i < 16; ++i) unreg_imap[i] = -1;
                 unreg_imap[1] = 0;
@@ -3522,7 +3445,6 @@ bool RunSupplyPwchUnitTests() {
                 if (!TryFastRetainResetSparseData(unreg_sp)) { restore_globals(); return false; }
                 if (!TryFastInitRetainedSparseSlot(unreg_sp, 0, 1)) { restore_globals(); return false; }
 
-                // Clean teardown of unreg_sp
                 if (ExpandSparseRangeDtorEnd(reinterpret_cast<uint8_t**>(unreg_sp + 0x18), 0, 0) != 1) {
                     restore_globals();
                     return false;
@@ -3537,4 +3459,4 @@ bool RunSupplyPwchUnitTests() {
     return true;
 }
 
-} // namespace hoi4_accel
+}

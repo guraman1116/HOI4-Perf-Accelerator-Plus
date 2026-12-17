@@ -7,7 +7,6 @@ struct ResolvedSigs;
 
 namespace hoi4_accel {
 
-// Live telemetry counters for Module B (Supply P-WCH / S-FOLD / Zero-Churn Heap Killers).
 struct SupplyPwchStats {
     uint32_t hooks_installed       = 0u;
     uint32_t hooks_failed          = 0u;
@@ -63,7 +62,6 @@ struct SupplyPwchContext {
     bool              supply_prov_range_dtor_hooked = false;
 };
 
-// SupplyHubProvDist, SupplyHubAllyMotor) using eng::patch::InstallInlineAuto.
 void InstallSupplyPwchHooks(uintptr_t base,
                             const hoi4_sigs::ResolvedSigs& sigs,
                             const SupplyPwchContext& ctx,
@@ -118,7 +116,6 @@ private:
     bool active_ = false;
 };
 
-// Resolves country index `cidx` from `CCountryCtx* arg_rdx` (`arg_rdx+0x78 -> +0x08`).
 uint32_t ResolveSupplyCountryIndex(const void* ctry_ctx) noexcept;
 
 bool TrySkipNavalSupplyScatter(void* work,
@@ -137,20 +134,12 @@ bool TryTlsSupplyMemoProbe(const void* memo_map, uint32_t key, int64_t& out_val)
 
 bool TryTlsSupplyMemoLookup(void* memo_map, uint32_t key, int64_t** out_slot) noexcept;
 
-// Retains inner `+0x18` and `+0x30` capacities in-place for slots [0..n), clears `idx_map`
-// and scalar fields, resets `dense.size = 0`, and resizes `state_heads`/`region_heads`.
-// Trims excess retained tail `[n..old_hwm)` cleanly via HOI4's allocator when a country shrinks.
 bool TryFastRetainResetSparseData(void* sparse_data) noexcept;
 
-// Initializes header scalars while preserving retained (p18, cap18, alloc18) and (p30, cap30, alloc30).
 bool TryFastInitRetainedSparseSlot(void* sparse_data, int32_t sz, int32_t key) noexcept;
 
-// Clears our retained tracking for `sparse_data` (all [0..hwm) are already live in [0..sz), so
-// vanilla growth moves and destroys 100% of them with zero leaks).
 void OnSparseMapGrowing(void* sparse_data) noexcept;
 
-// If `arr_slot` belongs to a tracked `CSupplySparseMap` with `retained_hwm > end_idx`, returns
-// `retained_hwm` and clears tracking so the destructor frees 100% of retained tail buffers!
 int32_t ExpandSparseRangeDtorEnd(uint8_t** arr_slot, int32_t begin_idx, int32_t end_idx) noexcept;
 
 int32_t GetSparseRetainActiveCountForTest() noexcept;
@@ -158,4 +147,4 @@ uint64_t GetSparseSetGenSumForTest() noexcept;
 
 bool RunSupplyPwchUnitTests();
 
-} // namespace hoi4_accel
+}

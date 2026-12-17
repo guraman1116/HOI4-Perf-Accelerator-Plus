@@ -158,7 +158,6 @@ bool ValidateAndBindRender2dTree(uintptr_t base, const hoi4_sigs::ResolvedSigs& 
 
     uintptr_t gui_slot = sigs.rva_gui_global_ptr ? (base + sigs.rva_gui_global_ptr) : 0u;
 
-    // Cross-verify prologue offsets (+0x178, +0x1D8, +0x40) and extract g_pGui if needed.
     const uint8_t* const fn = reinterpret_cast<const uint8_t*>(base + sigs.rva_render_2d_tree);
     bool seen_178 = false;
     bool seen_1d8 = false;
@@ -626,7 +625,6 @@ bool ExtractDecisionAlertHelpers(uintptr_t base, const hoi4_sigs::ResolvedSigs& 
     while (coff < 0x30u) {
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(chk_fn + coff, 0x30u - coff);
         if (ins.len == 0u) break;
-        // cmp qword ptr [rcx + disp32], rdx  (opcode 0x39, base_reg == 1 (RCX))
         if (!ins.has_rip_rel && ins.disp_size == 4u &&
             chk_fn[coff + ins.opcode_off] == 0x39u && ins.base_reg == 1u && ins.disp32 > 0) {
             extracted_cat_off = static_cast<uint32_t>(ins.disp32);
@@ -803,7 +801,6 @@ int32_t GatherOverlayGuiObjsFast(const uint8_t* self, void** out_buf) noexcept {
     int32_t out_count = 0;
     intptr_t i = static_cast<intptr_t>(count) - 1;
 
-    // 2-stage software prefetch: i-6 fetches node+0x148, i-2 fetches gui_obj+0x74.
     for (; i >= 6; --i) {
         const uint8_t* const p6 = arr[i - 6];
         if (p6 != nullptr) {
@@ -825,7 +822,6 @@ int32_t GatherOverlayGuiObjsFast(const uint8_t* self, void** out_buf) noexcept {
         if (gui_obj != nullptr) {
             uint16_t flags = 0u;
             std::memcpy(&flags, gui_obj + 0x74, sizeof(flags));
-            // Exact match for (f75 & 0x08) != 0 && (f74 & 0x04) != 0 && (f75 & 0x04) == 0.
             if ((flags & 0x0C04u) == 0x0804u) {
                 out_buf[out_count++] = gui_obj;
             }
@@ -1300,11 +1296,9 @@ bool TestRender2dTree() noexcept {
             InitMock2dNode(nodes[1], 15.0f, 20.0f, 1u, 1u, 2.0f, 1u, 0, nullptr, 0u, 0u, &dummy_owner_a, 1.0f, 30.0f, 40.0f, 100, 60);
             InitMock2dNode(nodes[2], 99.0f, 99.0f, 0u, 1u, 0.5f, 0u, 0, nullptr, 0u, 0u, &dummy_owner_a, 1.0f);
             InitMock2dNode(nodes[3], 50.0f, 50.0f, 0u, 0u, 0.5f, 0u, 0, nullptr, 0u, 0u, nullptr, 0.0f);
-            // 4: visible child with clip_mode=1 (intersects parent), hit returns NaN -> MUST HIT!
             InitMock2dNode(nodes[4], -10.0f, 5.0f, 1u, 1u, 0.0f, 0u, 1, rect_tight, 0u, 0u, &dummy_owner_b, nan_f, 10.0f, 20.0f, 80, 40);
             InitMock2dNode(nodes[5], 3.0f, 4.0f, 1u, 0u, 0.0f, 1u, 2, nullptr, 0u, 1u, nullptr, 0.0f);
             InitMock2dNode(nodes[6], 1.0f, 2.0f, 1u, 0u, 0.0f, 0u, 1, rect_miss, 1u, 0u, &dummy_owner_a, 1.0f);
-            // 7: invisible container with tiny node_scale=0.0005f (<=0.001f, must NOT alter scale)
             InitMock2dNode(nodes[7], 7.0f, -3.0f, 0u, 1u, 0.0005f, 0u, 0, nullptr, 0u, 0u, nullptr, 0.0f);
             InitMock2dNode(nodes[8], 4.0f, 6.0f, 1u, 0u, 0.0f, 0u, 0, nullptr, 0u, 0u, &dummy_owner_b, 0.0f, 5.0f, 5.0f, 20, 20);
             InitMock2dNode(nodes[9], 8.0f, 9.0f, 1u, 0u, 0.0f, 1u, 2, nullptr, 0u, 0u, &dummy_owner_a, -0.25f, 12.0f, 14.0f, 50, 30);
@@ -1351,7 +1345,7 @@ bool TestRender2dTree() noexcept {
         const int32_t* const iclip = sc.has_init_clip ? rect_init : nullptr;
 
         TestPtrArray f_render, f_hit, f_overlay;
-        f_render.Init(2); // Force slow_push growth path too.
+        f_render.Init(2);
         f_hit.Init(1);
         f_overlay.Init(1);
 
@@ -1489,7 +1483,6 @@ bool TestDecisionCatBucketIndex() noexcept {
     const uint32_t sess2 = g_session_epoch.load(std::memory_order_acquire);
     if (!idx_tbl.EnsureBuilt(&fake_mgr, dec_ptrs.data(), kNumDecs, kTestCatOff, dec_ep2, sess2)) return false;
 
-    // Verify DecMgrMutateGuard bumps epoch and sets mutating flag during active mutation.
     const uint32_t ep_before = g_dec_mgr_epoch.load(std::memory_order_acquire);
     if (g_dec_mgr_mutating.load(std::memory_order_acquire) != 0u) return false;
     {
@@ -1503,7 +1496,6 @@ bool TestDecisionCatBucketIndex() noexcept {
 }
 
 bool TestLocFindByHash() noexcept {
-    // Duplicate hash64 keys must return the first entry's offset.
     std::vector<char> str_pool(65536u, 'x');
     for (size_t i = 0u; i < str_pool.size(); ++i) {
         str_pool[i] = static_cast<char>('A' + (i % 26u));
@@ -1530,7 +1522,6 @@ bool TestLocFindByHash() noexcept {
         entries.push_back({ h, off, 0 });
     }
 
-    // Multiplicative inverse of 0x9E3779B97F4A7C15 mod 2^64 is 0xF1DE83E19937733D.
     constexpr uint64_t kFibInv = 0xF1DE83E19937733DULL;
     const uint64_t target_bucket = 0x555ULL << 52u;
     std::vector<uint64_t> colliding_keys;
@@ -1574,7 +1565,6 @@ bool TestLocFindByHash() noexcept {
     std::atomic<uint32_t> epoch{1u};
     const uint32_t sess = 1u;
 
-    // Verify every present key (including duplicates -> must match FIRST entry).
     for (const LocHashEntry& e : entries) {
         bool handled = false;
         const char* const fast = LocFindByHashFast(
@@ -1667,8 +1657,6 @@ bool TestLocFindByHash() noexcept {
         if (!built_hit) return false;
     }
 
-    // Regression test: alternating lookups across 2 CLocalisation objects (e.g. primary mod/Chinese + English fallback)
-    // must NOT ping-pong reset each other's build stability counter!
     {
         LocHashTableCache dual_cache;
         std::atomic<uint32_t> d_mut{0u};
@@ -1747,13 +1735,6 @@ bool TestGatherOverlayGuiObjs() noexcept {
     return true;
 }
 
-// ============================================================================
-// 3D Attachment Node Name Lookup Cache (0x02392D40, 0x0243ACD0)
-//            + CEntityQuadTree::Update Empty-Node Bypass (0x022FBAD0)
-// Pure rendering/entity lookup — 0% simulation/checksum risk.
-// Every positive hit performs a live spot-check against the mesh/skeleton
-// array so returning a stale index across mesh reload/destruction is impossible.
-// ============================================================================
 using FnFindBoneByName      = int32_t(__fastcall*)(const uint8_t* skel, const char* name);
 using FnFindLocatorOrBone   = uint8_t(__fastcall*)(const uint8_t* mesh_type, const char* name,
                                                    int32_t* out_bone, int32_t* out_loc);
@@ -2127,20 +2108,15 @@ bool TestAttachmentNodeLookupCache() noexcept {
     *reinterpret_cast<int32_t*>(mesh + 0xFC)  = 3;
 
     int32_t bone = 99, loc = 99;
-    // 1. Locator hit (cold + warm cache)
     if (DetourFindLocatorOrBone(mesh, kLongLoc, &bone, &loc) != 1u || bone != -1 || loc != 1) return false;
     if (DetourFindLocatorOrBone(mesh, kLongLoc, &bone, &loc) != 1u || bone != -1 || loc != 1) return false;
-    // 2. Bone fallback hit (cold + warm cache)
     if (DetourFindLocatorOrBone(mesh, "Turret_Joint", &bone, &loc) != 1u || bone != 1 || loc != -1) return false;
     if (DetourFindLocatorOrBone(mesh, "Turret_Joint", &bone, &loc) != 1u || bone != 1 || loc != -1) return false;
-    // 3. Miss (cold + warm negative cache)
     if (DetourFindLocatorOrBone(mesh, "nonexistent_node", &bone, &loc) != 0u || bone != -1 || loc != -1) return false;
     if (DetourFindLocatorOrBone(mesh, "nonexistent_node", &bone, &loc) != 0u || bone != -1 || loc != -1) return false;
-    // 4. In-place mesh mutation must NEVER return stale index!
     make_loc(locs + 1 * 0x70, "renamed_loc");
     make_loc(locs + 2 * 0x70, kLongLoc);
     if (DetourFindLocatorOrBone(mesh, kLongLoc, &bone, &loc) != 1u || bone != -1 || loc != 2) return false;
-    // 5. Direct skeleton bone lookup + in-place mutation invalidation
     if (DetourFindBoneByName(skel, "Barrel_End") != 2) return false;
     if (DetourFindBoneByName(skel, "Barrel_End") != 2) return false;
     std::memcpy(bones + 2 * 0x20, "Other_Bone", 11u);
@@ -2159,11 +2135,10 @@ bool TestEntityQuadTreeEmptyBypass() noexcept {
         s_seen_node = idx;
     };
 
-    // Depth-2 quadtree: root(0), children(1..4); only child 3 is non-empty!
     alignas(16) uint8_t nodes[5 * 0x30]{};
-    *reinterpret_cast<int32_t*>(nodes + 3 * 0x30 + 0x24) = 2; // 2 entities in node 3
+    *reinterpret_cast<int32_t*>(nodes + 3 * 0x30 + 0x24) = 2;
     alignas(8) uint8_t tree[0x20]{};
-    *reinterpret_cast<uint32_t*>(tree + 0x00) = 2u; // max_depth = 2 (depths 0, 1)
+    *reinterpret_cast<uint32_t*>(tree + 0x00) = 2u;
     *reinterpret_cast<uint8_t**>(tree + 0x10) = nodes;
 
     DetourEntityQuadTreeUpdate(0, 0, tree, 1u, nullptr, 0.016, nullptr, 0);
@@ -2171,14 +2146,6 @@ bool TestEntityQuadTreeEmptyBypass() noexcept {
     return (s_orig_calls == 1u && s_seen_node == 3);
 }
 
-// ============================================================================
-// CGraphicalMap::UpdateBordersThreaded (0x01315FA0, Visual-Only)
-// Downstream of 0x01316430 (zero conflict with Worker3 frustum SIMD stub!):
-//  1) Skips empty std::unordered_set<pair<int,int>> entries in arg3 BEFORE
-//     8-byte FNV-1a + SplitMix64 hashing (0x01316C77 & 0x01316CC1).
-//  2) Replaces O(E*K*M) linear highlight scan (0x01316F82) with O(1) BSF
-//     on a dirty-list-cleared TLS uint32_t prov_mask[65536] built at 0x01316B0A.
-// ============================================================================
 struct BdrPdxArrU16 {
     const uint16_t* data;
     int32_t         cap;
@@ -2247,7 +2214,6 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
         return true;
     };
 
-    // Stub 3a + 3b: Empty arg3 unordered_set FNV-1a skip
     if (sigs.rva_bdr_arg3_entry && sigs.rva_bdr_arg3_skip) {
         const uintptr_t site = base + sigs.rva_bdr_arg3_entry;
         const uintptr_t skip = base + sigs.rva_bdr_arg3_skip;
@@ -2260,43 +2226,40 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
             if (stub && is_near) {
                 const uintptr_t sb = reinterpret_cast<uintptr_t>(stub);
                 size_t pos = 0u;
-                // cmp rdi, rax; je .skip_all; mov rcx, rdi
                 static constexpr uint8_t kA[] = {
-                    0x48, 0x3B, 0xF8,       // cmp rdi, rax
-                    0x74, 0x00,             // je .skip_all (patch pos=4)
-                    0x48, 0x89, 0xF9        // mov rcx, rdi
+                    0x48, 0x3B, 0xF8,
+                    0x74, 0x00,
+                    0x48, 0x89, 0xF9
                 };
                 std::memcpy(stub + pos, kA, sizeof(kA)); pos += sizeof(kA);
                 const size_t fix_je_skip = 4u;
                 const size_t lbl_scan    = pos;
                 static constexpr uint8_t kScan[] = {
-                    0x48, 0x83, 0x79, 0x18, 0x00, // cmp qword ptr [rcx + 0x18], 0
-                    0x75, 0x00,                   // jne .found
-                    0x48, 0x83, 0xC1, 0x48,       // add rcx, 0x48
-                    0x48, 0x39, 0xC1,             // cmp rcx, rax
-                    0x75, 0x00                    // jne .scan
+                    0x48, 0x83, 0x79, 0x18, 0x00,
+                    0x75, 0x00,
+                    0x48, 0x83, 0xC1, 0x48,
+                    0x48, 0x39, 0xC1,
+                    0x75, 0x00
                 };
                 std::memcpy(stub + pos, kScan, sizeof(kScan)); pos += sizeof(kScan);
                 const size_t fix_jne_found = lbl_scan + 6u;
                 stub[pos - 1u] = static_cast<uint8_t>(static_cast<int8_t>(
                     static_cast<int64_t>(lbl_scan) - static_cast<int64_t>(pos)));
 
-                // .skip_all:
                 const size_t lbl_skip = pos;
                 stub[fix_je_skip] = static_cast<uint8_t>(static_cast<int8_t>(
                     static_cast<int64_t>(lbl_skip) - static_cast<int64_t>(fix_je_skip + 1u)));
                 const uintptr_t ctr_addr = reinterpret_cast<uintptr_t>(&g_bdr_arg3_skip_cnt);
-                stub[pos++] = 0x48u; stub[pos++] = 0xB9u; // movabs rcx, &g_bdr_arg3_skip_cnt
+                stub[pos++] = 0x48u; stub[pos++] = 0xB9u;
                 std::memcpy(stub + pos, &ctr_addr, 8u); pos += 8u;
-                stub[pos++] = 0x48u; stub[pos++] = 0xFFu; stub[pos++] = 0x01u; // inc qword ptr [rcx]
+                stub[pos++] = 0x48u; stub[pos++] = 0xFFu; stub[pos++] = 0x01u;
                 bool ok_emit = emit_jmp32(stub, pos, sb, skip);
                 pos += 5u;
 
-                // .found: mov rdi, rcx; jmp site + 9
                 const size_t lbl_found = pos;
                 stub[fix_jne_found] = static_cast<uint8_t>(static_cast<int8_t>(
                     static_cast<int64_t>(lbl_found) - static_cast<int64_t>(fix_jne_found + 1u)));
-                stub[pos++] = 0x48u; stub[pos++] = 0x89u; stub[pos++] = 0xCFu; // mov rdi, rcx
+                stub[pos++] = 0x48u; stub[pos++] = 0x89u; stub[pos++] = 0xCFu;
                 ok_emit = ok_emit && emit_jmp32(stub, pos, sb, site + 9u);
 
                 if (ok_emit && eng::patch::InstallRawNear5Jump("HOI4_BorderArg3Skip", site, exp9, 9u, stub)) {
@@ -2322,10 +2285,10 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
             const uintptr_t sb = reinterpret_cast<uintptr_t>(stub);
             size_t pos = 0u;
             static constexpr uint8_t kBody[] = {
-                0x48, 0x83, 0x7F, 0x18, 0x00, // cmp qword ptr [rdi + 0x18], 0
-                0x74, 0x0C,                   // je +12 (.skip_one)
-                0x45, 0x8B, 0xC3,             // mov r8d, r11d
-                0x44, 0x0F, 0xB6, 0xF6        // movzx r14d, sil
+                0x48, 0x83, 0x7F, 0x18, 0x00,
+                0x74, 0x0C,
+                0x45, 0x8B, 0xC3,
+                0x44, 0x0F, 0xB6, 0xF6
             };
             std::memcpy(stub + pos, kBody, sizeof(kBody)); pos += sizeof(kBody);
             bool ok_emit = emit_jmp32(stub, pos, sb, site + 7u);
@@ -2343,7 +2306,6 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
         }
     }
 
-    // Stub 3c + 3d: O(1) TLS Highlight Bitmask (install 3d ONLY if 3c succeeds!)
     if (sigs.rva_bdr_p3_entry && sigs.rva_bdr_hl_scan && sigs.rva_bdr_hl_miss && sigs.rva_bdr_hl_hit) {
         const uintptr_t p3_site = base + sigs.rva_bdr_p3_entry;
         const uintptr_t hl_site = base + sigs.rva_bdr_hl_scan;
@@ -2359,23 +2321,23 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
             const uintptr_t sb = reinterpret_cast<uintptr_t>(stub_p3);
             size_t pos = 0u;
             static constexpr uint8_t kPre[] = {
-                0x80, 0x7C, 0x24, 0x30, 0x00, // cmp byte ptr [rsp + 0x30], 0
-                0x74, 0x00,                   // je .done (fix1 = 6)
-                0x8B, 0x55, 0xA0,             // mov edx, dword ptr [rbp - 0x60]
-                0x85, 0xD2,                   // test edx, edx
-                0x7E, 0x00,                   // jle .done (fix2 = 13)
-                0x83, 0x7C, 0x24, 0x38, 0x00, // cmp dword ptr [rsp + 0x38], 0
-                0x7E, 0x00,                   // jle .done (fix3 = 20)
-                0x4C, 0x89, 0xE9,             // mov rcx, r13
-                0x48, 0x83, 0xEC, 0x20,       // sub rsp, 0x20
-                0x48, 0xB8                    // movabs rax, &BuildBorderHighlightMask
+                0x80, 0x7C, 0x24, 0x30, 0x00,
+                0x74, 0x00,
+                0x8B, 0x55, 0xA0,
+                0x85, 0xD2,
+                0x7E, 0x00,
+                0x83, 0x7C, 0x24, 0x38, 0x00,
+                0x7E, 0x00,
+                0x4C, 0x89, 0xE9,
+                0x48, 0x83, 0xEC, 0x20,
+                0x48, 0xB8
             };
             std::memcpy(stub_p3 + pos, kPre, sizeof(kPre)); pos += sizeof(kPre);
             const uintptr_t fn_build = reinterpret_cast<uintptr_t>(&BuildBorderHighlightMask);
             std::memcpy(stub_p3 + pos, &fn_build, 8u); pos += 8u;
             static constexpr uint8_t kCallPost[] = {
-                0xFF, 0xD0,                   // call rax
-                0x48, 0x83, 0xC4, 0x20        // add rsp, 0x20
+                0xFF, 0xD0,
+                0x48, 0x83, 0xC4, 0x20
             };
             std::memcpy(stub_p3 + pos, kCallPost, sizeof(kCallPost)); pos += sizeof(kCallPost);
             const size_t lbl_done = pos;
@@ -2403,30 +2365,28 @@ bool InstallUpdateBordersE2Stubs(uintptr_t base,
                 const uintptr_t sb = reinterpret_cast<uintptr_t>(stub_hl);
                 size_t pos = 0u;
                 static constexpr uint8_t kHlPre[] = {
-                    0x41, 0x83, 0xFC, 0x20,       // cmp r12d, 32
-                    0x77, 0x00,                   // ja .vanilla (fix_va = 5)
-                    0x44, 0x89, 0xD9,             // mov ecx, r11d
-                    0x89, 0xFA,                   // mov edx, edi
-                    0x48, 0x83, 0xEC, 0x20,       // sub rsp, 0x20
-                    0x48, 0xB8                    // movabs rax, &LookupBorderHighlightDiff
+                    0x41, 0x83, 0xFC, 0x20,
+                    0x77, 0x00,
+                    0x44, 0x89, 0xD9,
+                    0x89, 0xFA,
+                    0x48, 0x83, 0xEC, 0x20,
+                    0x48, 0xB8
                 };
                 std::memcpy(stub_hl + pos, kHlPre, sizeof(kHlPre)); pos += sizeof(kHlPre);
                 const uintptr_t fn_lk = reinterpret_cast<uintptr_t>(&LookupBorderHighlightDiff);
                 std::memcpy(stub_hl + pos, &fn_lk, 8u); pos += 8u;
                 static constexpr uint8_t kHlPost[] = {
-                    0xFF, 0xD0,                   // call rax
-                    0x48, 0x83, 0xC4, 0x20,       // add rsp, 0x20
-                    0x85, 0xC0,                   // test eax, eax
-                    0x78, 0x08,                   // js +8 (.miss: skips 3B lea + 5B jmp)
-                    0x8D, 0x50, 0x0A              // lea edx, [rax + 0x0a]
+                    0xFF, 0xD0,
+                    0x48, 0x83, 0xC4, 0x20,
+                    0x85, 0xC0,
+                    0x78, 0x08,
+                    0x8D, 0x50, 0x0A
                 };
                 std::memcpy(stub_hl + pos, kHlPost, sizeof(kHlPost)); pos += sizeof(kHlPost);
                 bool ok_emit = emit_jmp32(stub_hl, pos, sb, hl_hit);
                 pos += 5u;
-                // .miss:
                 ok_emit = ok_emit && emit_jmp32(stub_hl, pos, sb, hl_miss);
                 pos += 5u;
-                // .vanilla:
                 const size_t lbl_van = pos;
                 stub_hl[5] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int64_t>(lbl_van) - 6));
                 std::memcpy(stub_hl + pos, kExpHl, sizeof(kExpHl)); pos += sizeof(kExpHl);
@@ -2459,13 +2419,12 @@ bool TestBorderHighlightMaskO1() noexcept {
     };
     BuildBorderHighlightMask(arrs, 3);
     if (LookupBorderHighlightDiff(10u, 10u) != -1) return false;
-    if (LookupBorderHighlightDiff(10u, 99u) != 0)  return false; // differs at layer 0
-    if (LookupBorderHighlightDiff(10u, 20u) != 1)  return false; // both in layer 0, differs at layer 1
-    if (LookupBorderHighlightDiff(10u, 30u) != 2)  return false; // both in layer 0, differs at layer 2
-    if (LookupBorderHighlightDiff(40u, 50u) != 1)  return false; // layer 1 < layer 2 -> returns 1!
+    if (LookupBorderHighlightDiff(10u, 99u) != 0)  return false;
+    if (LookupBorderHighlightDiff(10u, 20u) != 1)  return false;
+    if (LookupBorderHighlightDiff(10u, 30u) != 2)  return false;
+    if (LookupBorderHighlightDiff(40u, 50u) != 1)  return false;
     if (LookupBorderHighlightDiff(99u, 100u) != -1) return false;
 
-    // Dirty-list clear on next frame: old highlights must be completely gone!
     const uint16_t next0[] = { 500u };
     const BdrPdxArrU16 arrs2[1] = { { next0, 1, 1, nullptr } };
     BuildBorderHighlightMask(arrs2, 1);
@@ -2474,7 +2433,7 @@ bool TestBorderHighlightMaskO1() noexcept {
     return true;
 }
 
-} // namespace
+}
 
 void InstallRenderAccelHooks(uintptr_t base,
                              const hoi4_sigs::ResolvedSigs& sigs,
@@ -2600,7 +2559,6 @@ void InstallRenderAccelHooks(uintptr_t base,
             hooks_failed);
     }
 
-    // 3D Attachment Node Lookup Cache + QuadTree Empty-Node Bypass
     if (sigs.rva_find_bone_by_name && sigs.near_find_bone_by_name >= 5u) {
         InstallOneInlineHook(
             base,
@@ -2635,7 +2593,6 @@ void InstallRenderAccelHooks(uintptr_t base,
             hooks_failed);
     }
 
-    // UpdateBordersThreaded empty arg3 skip + O(1) TLS highlight bitmask
     InstallUpdateBordersE2Stubs(base, sigs, hooks_installed);
 }
 
@@ -2673,4 +2630,4 @@ bool RunRenderAccelUnitTests() noexcept {
     return true;
 }
 
-} // namespace hoi4_accel
+}

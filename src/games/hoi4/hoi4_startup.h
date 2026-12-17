@@ -8,12 +8,12 @@ class PhysfsVfsCache;
 namespace hoi4_startup {
 
 struct StartupAccelConfig {
-    bool        shader_disk_cache      = true;  // IAT hook on D3DCOMPILER_47.dll!D3DCompile -> disk DXBC cache
-    bool        shader_lookup_cache    = true;  // Phase-0 RW-lock O(1) cache over CGraphics::GetOrLoadShader
-    bool        texture_neg_cache      = true;  // Phase-0 64-shard missing-texture negative cache over OpenTextureFile
-    bool        physfs_adaptive_buffer = true;  // Clamp 1MB PHYSFS_setBuffer read buffers to actual file size
-    bool        buffered_file_logger   = true;  // 64KB PHYSFS_setBuffer + 300ms flush coalesce on CFileLogger
-    bool        startup_prefetch       = true;  // Parallel OS page-cache prewarm from playset manifest
+    bool        shader_disk_cache      = true;
+    bool        shader_lookup_cache    = true;
+    bool        texture_neg_cache      = true;
+    bool        physfs_adaptive_buffer = true;
+    bool        buffered_file_logger   = true;
+    bool        startup_prefetch       = true;
     const char* dll_dir_a              = nullptr;
     const wchar_t* dll_dir_w           = nullptr;
     const char* host_exe_dir_a         = nullptr;
@@ -51,7 +51,6 @@ struct StartupAccelStats {
 
 uint64_t ComputeAdaptivePhysfsReadBufferSize(uint64_t requested, int64_t file_length) noexcept;
 
-// Call inside BeginHookBatch()..EndHookBatch() (safe under DllMain Loader Lock; spawns zero threads).
 bool InitStartupAccel(uintptr_t host_base, const StartupAccelConfig& cfg);
 
 void OnFirstGameplayTick() noexcept;
@@ -60,4 +59,4 @@ void ShutdownStartupAccel(bool process_terminating) noexcept;
 
 StartupAccelStats GetStartupAccelStats() noexcept;
 
-} // namespace hoi4_startup
+}

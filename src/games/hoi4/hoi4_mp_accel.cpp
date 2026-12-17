@@ -11,8 +11,6 @@
 
 namespace hoi4_mp {
 
-// Pure Adaptive Window Controller (AIMD + Backpressure + Stall Retransmit)
-
 void TransferWindowController::Configure(const MpAccelConfig& cfg) noexcept {
     max_window_      = std::clamp(cfg.max_in_flight_chunks, kVanillaMinWindow, kHardMaxWindow);
     init_window_     = std::clamp(cfg.init_in_flight_chunks, kVanillaMinWindow, max_window_);
@@ -132,7 +130,6 @@ uint32_t TransferWindowController::OnAckProgress(uintptr_t key,
         }
         s.last_acked_total = acked_total;
     }
-    // Pipelined per-chunk RTT measurement via 64-slot ring avoids false min_rtt aliasing.
     double rtt = 0.0;
     if (acked_chunk_idx >= 0) {
         const size_t ring_pos = static_cast<size_t>(acked_chunk_idx) & kRttRingMask;
@@ -181,7 +178,6 @@ uint32_t TransferWindowController::OnBackpressure(uintptr_t key, double now_sec)
     if (s.btl_bw_cps > 0.0) {
         s.btl_bw_cps *= 0.75;
     }
-    // Enter BBR ProbeBW Drain phase (0.75x) immediately on backpressure.
     s.gain_cycle_idx       = 1u;
     s.gain_cycle_stamp_sec = now_sec;
     ++s.backpressure_streak;
@@ -272,27 +268,24 @@ uint32_t TransferWindowController::ActiveCount() const noexcept {
     return cnt;
 }
 
-// Live HOI4 CSendFileTransfer & CSteamNetwork Hooks (100% 0-RVA)
-
 namespace {
 
-// Verified field offsets of HOI4 CSendFileTransfer (audited fail-closed in hoi4_sigs.cpp)
-constexpr size_t kOffAckedPtr       = 0x18u; // uint8_t* acked_flags
-constexpr size_t kOffAckedCount     = 0x24u; // int32_t  acked_flags.size
-constexpr size_t kOffPendingPtr     = 0x30u; // int32_t* pending_stack
-constexpr size_t kOffPendingCap     = 0x38u; // int32_t  pending_stack.capacity
-constexpr size_t kOffPendingCount   = 0x3Cu; // int32_t  pending_stack.size
-constexpr size_t kOffChunksPtr      = 0x48u; // CPdxArray<uint8_t>* chunks (stride 0x18)
-constexpr size_t kOffChunksCount    = 0x54u; // int32_t  chunks.size
-constexpr size_t kOffInFlight       = 0x80u; // int32_t  in_flight_chunks
-constexpr size_t kOffTotalChunks    = 0x84u; // int32_t  total_chunks
-constexpr size_t kOffAckedTotal     = 0x88u; // int32_t  acked_total
-constexpr size_t kOffSessionPtr     = 0x90u; // CSession*
-constexpr size_t kOffTargetPlayerId = 0x98u; // int32_t  target_player_id
-constexpr size_t kOffSessionReady   = 0x3Cu; // uint8_t  CSession::is_connected
-constexpr size_t kChunkElemStride   = 0x18u; // sizeof(CPdxArray<uint8_t>)
-constexpr size_t kSendChunkSize     = 0x50u; // sizeof(CSendChunk)
-constexpr size_t kOffCmdFlag1A      = 0x1Au; // CSendChunk::bImmediate = 1
+constexpr size_t kOffAckedPtr       = 0x18u;
+constexpr size_t kOffAckedCount     = 0x24u;
+constexpr size_t kOffPendingPtr     = 0x30u;
+constexpr size_t kOffPendingCap     = 0x38u;
+constexpr size_t kOffPendingCount   = 0x3Cu;
+constexpr size_t kOffChunksPtr      = 0x48u;
+constexpr size_t kOffChunksCount    = 0x54u;
+constexpr size_t kOffInFlight       = 0x80u;
+constexpr size_t kOffTotalChunks    = 0x84u;
+constexpr size_t kOffAckedTotal     = 0x88u;
+constexpr size_t kOffSessionPtr     = 0x90u;
+constexpr size_t kOffTargetPlayerId = 0x98u;
+constexpr size_t kOffSessionReady   = 0x3Cu;
+constexpr size_t kChunkElemStride   = 0x18u;
+constexpr size_t kSendChunkSize     = 0x50u;
+constexpr size_t kOffCmdFlag1A      = 0x1Au;
 
 using FnSendPendingChunks = void(__fastcall*)(void* self);
 using FnOnChunkReceived   = void(__fastcall*)(void* self, int32_t chunk_idx);
@@ -569,7 +562,7 @@ uint8_t __fastcall DetourSteamSendPacket(void* self,
     return ok;
 }
 
-} // namespace
+}
 
 bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg) {
     g_cfg = cfg;
@@ -667,4 +660,4 @@ MpAccelStats GetMpAccelStats() {
     return st;
 }
 
-} // namespace hoi4_mp
+}

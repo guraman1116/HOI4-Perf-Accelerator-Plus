@@ -5,14 +5,14 @@ namespace hoi4_tp {
 
 struct ThreadPoolConfig {
     bool     task_wait_backoff   = true;
-    bool     worker_scout_yield  = true; // P-WCH zero-contention scout peek on TryPopOrSleep
-    uint32_t worker_spin_hold_us = 0u;   // Disabled by default: spinning workers starve Main & downclock P-Cores!
-    int32_t  normal_worker_cap   = 0;    // 0 = auto P-Core count, -1 = disable
-    int32_t  low_worker_cap      = 0;    // 0 = auto E-Core/bg count, -1 = disable
+    bool     worker_scout_yield  = true;
+    uint32_t worker_spin_hold_us = 0u;
+    int32_t  normal_worker_cap   = 0;
+    int32_t  low_worker_cap      = 0;
     bool     pin_hybrid_cores      = true;
-    bool     worker_wake_n_fix     = true; // Bounded O(W) P-core-first WorkerWakeN (eliminates O(n*W) SRWLock storm)
+    bool     worker_wake_n_fix     = true;
     bool     worker_wake_storm_fix = true; // Fix WorkerWake(mode=0) fallthrough-to-wake-all storm
-    bool     worker_wake_cascade   = true; // P-core immediate wake (Main wakes up to max(perf_slots, 4)) + demand-bounded worker cascade wake (<=2 peers)
+    bool     worker_wake_cascade   = true;
 };
 
 struct ThreadPoolStats {
@@ -53,4 +53,4 @@ int32_t WakeWorkerSlotsBoundedForTest(uint8_t* slots,
                                       void(__fastcall* wake_fn)(void*)) noexcept;
 bool RunThreadPoolUnitTests();
 
-} // namespace hoi4_tp
+}

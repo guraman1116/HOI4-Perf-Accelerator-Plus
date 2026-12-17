@@ -127,7 +127,7 @@ double Percentile(std::vector<double> vals, double p) {
     return vals[std::min(idx, vals.size() - 1)];
 }
 
-} // namespace
+}
 
 bool InitHourlyBench(uintptr_t host_base, const BenchConfig& cfg, double plugin_init_ms) {
     g_log_bench       = cfg.log_bench;
@@ -469,4 +469,4 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
     fclose(fp);
 }
 
-} // namespace hoi4_bench
+}

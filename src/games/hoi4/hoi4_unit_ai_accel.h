@@ -1,11 +1,10 @@
 #pragma once
-// Reinforcement, Attrition, Naval Spotting & Task-Force Composition Accelerators
 
 #include <cstdint>
 
 namespace hoi4_sigs {
 struct ResolvedSigs;
-} // namespace hoi4_sigs
+}
 
 namespace hoi4_accel {
 
@@ -33,4 +32,4 @@ bool VerifyAiRoleScorerOffsetsOffline(uintptr_t base,
                                       uint32_t& out_tmpl_flag_off) noexcept;
 bool RunUnitAiAccelUnitTests() noexcept;
 
-} // namespace hoi4_accel
+}

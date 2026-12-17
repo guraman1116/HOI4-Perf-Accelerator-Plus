@@ -93,7 +93,6 @@ void InitPlugin(HMODULE hMod) {
     uintptr_t hoi4_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     if (!hoi4_base) return;
 
-    // Only activate inside hoi4.exe (safety guard if placed in wrong directory)
     char host_path[MAX_PATH]{};
     GetModuleFileNameA(nullptr, host_path, MAX_PATH);
     const char* exe_name = strrchr(host_path, '\\');
@@ -217,7 +216,6 @@ void InitPlugin(HMODULE hMod) {
         slab_ok = eng::slab::InitSlabAllocator(bind, log_path);
     }
 
-    // Auto-reclaimed to 0 MB RAM on the very first CHourlyTick!
     bool vfs_ok = false;
     bool seq_ok = false;
     bool ff_ok  = false;
@@ -243,7 +241,6 @@ void InitPlugin(HMODULE hMod) {
         }
     }
 
-    // Install all inline hooks atomically inside a batch + W^X near pool
     eng::patch::InitNearPool(hoi4_base);
     eng::patch::BeginHookBatch();
 
@@ -268,16 +265,14 @@ void InitPlugin(HMODULE hMod) {
         ? false
         : hoi4_startup::InitStartupAccel(hoi4_base, st_cfg);
 
-    // Zero-stutter asynchronous background save-commit pipeline (atomic temp + FlushFileBuffers + MoveFileExW)
     hoi4_save::SaveAccelConfig save_cfg{};
     save_cfg.async_save_spool     = GetPrivateProfileIntA("saving", "async_save_spool", 1, ini) != 0;
-    save_cfg.skip_set_buffer_hook = startup_ok && st_cfg.physfs_adaptive_buffer;
+    save_cfg.skip_set_buffer_hook = startup_ok && hoi4_startup::GetStartupAccelStats().physfs_buf_hooked;
     save_cfg.is_mp_active_fn      = &hoi4_frame::IsMpTransferRecentlyActive;
     const bool save_ok = sub_disabled("save")
         ? false
         : hoi4_save::InitSaveAccel(hoi4_base, save_cfg);
 
-    // Multiplayer save-transfer adaptive sliding window + immediate ACK refill + stall retransmit (100% vanilla-peer safe)
     hoi4_mp::MpAccelConfig mp_cfg{};
     mp_cfg.enabled                = GetPrivateProfileIntA("mp_transfer", "mp_transfer_accel", 1, ini) != 0;
     mp_cfg.max_in_flight_chunks   = static_cast<uint32_t>(GetPrivateProfileIntA("mp_transfer", "mp_max_in_flight_chunks", 48, ini));
@@ -290,7 +285,6 @@ void InitPlugin(HMODULE hMod) {
         ? false
         : hoi4_mp::InitMpAccel(hoi4_base, mp_cfg);
 
-    // ThreadPool Tamer (CTask::Wait + Init cap + WorkerEntry P/E pinning + P-WCH TryPop scout backoff)
     hoi4_tp::ThreadPoolConfig tp_cfg{};
     tp_cfg.task_wait_backoff   = GetPrivateProfileIntA("threadpool", "task_wait_backoff", 1, ini) != 0;
     tp_cfg.worker_scout_yield  = GetPrivateProfileIntA("threadpool", "worker_scout_yield", 1, ini) != 0;
@@ -305,7 +299,6 @@ void InitPlugin(HMODULE hMod) {
         ? false
         : hoi4_tp::InitThreadPoolAccel(hoi4_base, tp_cfg, g_log_ch);
 
-    // FrameGovernor (Steady 60 FPS foreground Speed-5 cap + background 3 FPS + VSync unthrottle)
     hoi4_frame::FrameGovConfig fg_cfg{};
     fg_cfg.fg_speed5_decouple    = GetPrivateProfileIntA("frame_governor", "fg_speed5_decouple", 1, ini) != 0;
     fg_cfg.fg_speed5_render_ms   = static_cast<double>(GetPrivateProfileIntA("frame_governor", "fg_speed5_render_ms", 16, ini));
@@ -316,7 +309,6 @@ void InitPlugin(HMODULE hMod) {
         ? false
         : hoi4_frame::InitFrameGovernor(hoi4_base, fg_cfg);
 
-    // Simulation & Render-Cull Hotspots (39 total hooks, 100% 0-RVA, 0-atomic hot paths)
     hoi4_sim::SimAccelConfig sim_cfg{};
     sim_cfg.modifier_getvalue_accel = GetPrivateProfileIntA("sim_accel", "modifier_getvalue_accel", 1, ini) != 0;
     sim_cfg.array_insert_memmove    = GetPrivateProfileIntA("sim_accel", "array_insert_memmove", 1, ini) != 0;
@@ -419,7 +411,6 @@ void InitPlugin(HMODULE hMod) {
         ? false
         : hoi4_sim::InitSimAccel(hoi4_base, sim_cfg);
 
-    // SIMD zlib-ng v2.2.4 drop-in bridge over HOI4 legacy scalar zlib 1.2.8 (3-6x save/load/MP!)
     uint32_t zng_hooks = 0u;
     if (!sub_disabled("zlib", "compression") &&
         GetPrivateProfileIntA("compression", "zlib_ng_bridge", 1, ini) != 0) {
@@ -484,6 +475,7 @@ void ShutdownPlugin(bool process_terminating) {
     eng::log::FlushAll();
     hoi4_startup::ShutdownStartupAccel(process_terminating);
     if (!process_terminating) {
+        eng::patch::UninstallAllHooks();
         ckit::vfs::DetachStartupFileAttrCacheIat();
         ckit::vfs::DetachStartupSeqReadHintIat();
         ckit::vfs::DetachStartupFindFirstAccelIat();
@@ -491,14 +483,13 @@ void ShutdownPlugin(bool process_terminating) {
         g_startup_vfs_cache = nullptr;
         ckit::jit::ShutdownJit(false);
         hoi4_accel::ShutdownKswiJit(false);
-        eng::patch::UninstallAllHooks();
         eng::slab::ShutdownSlabAllocator();
     }
     eng::compat::ShutdownCompatShield(process_terminating);
     eng::log::ShutdownAsyncLogger(process_terminating);
 }
 
-} // namespace
+}
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     if (fdwReason == DLL_PROCESS_ATTACH) {

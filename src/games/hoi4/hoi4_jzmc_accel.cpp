@@ -104,15 +104,15 @@ struct ModEntry {
 static_assert(sizeof(ModEntry) == 16u);
 
 struct CModifierView {
-    const ModEntry* data; // +0x00
-    int32_t         cap;  // +0x08
-    int32_t         size; // +0x0C
+    const ModEntry* data;
+    int32_t         cap;
+    int32_t         size;
 };
 
 struct CModifierMutable {
-    ModEntry* data;       // +0x00
-    int32_t   cap;        // +0x08
-    int32_t   size;       // +0x0C
+    ModEntry* data;
+    int32_t   cap;
+    int32_t   size;
     void*     allocator;  // +0x10 (IAllocator*: vtable[1]=Alloc(alloc, bytes, align), vtable[2]=Free(alloc, ptr))
 };
 
@@ -137,7 +137,6 @@ struct TradePairItem24 {
 };
 static_assert(sizeof(TradePairItem24) == 24u);
 
-// Baseline x86-64 SWAR 64-bit popcount (no hardware POPCNT ISA required).
 __forceinline uint32_t Popcnt64Swar(uint64_t x) noexcept {
     x -= (x >> 1u) & 0x5555555555555555ULL;
     x = (x & 0x3333333333333333ULL) + ((x >> 2u) & 0x3333333333333333ULL);
@@ -230,7 +229,6 @@ FnModAddSingle        g_fn_mod_add_single  = nullptr;
 FnScriptValEval       g_fn_eval_sv         = nullptr;
 bool                  g_dyn_mod_fast_ready = false;
 
-// L1-resident modifier flag shadow (bit 7 = valid, bit 0 = DLC allowed, bit 1 = clamp [0, 100000]).
 alignas(64) uint8_t           g_mod_flags[kMaxCachedModIds]{};
 alignas(64) std::atomic_flag  g_mod_flags_reset_lock = ATOMIC_FLAG_INIT;
 std::atomic<const uint8_t*>   g_cached_db_ptr{nullptr};
@@ -250,7 +248,7 @@ alignas(64) ShadowStripeLock       g_shadow_write_locks[kShadowLockStripes]{};
 alignas(64) std::atomic<uint32_t>  g_shadow_active_hint{0u};
 
 struct alignas(64) JzmcShadowSlot {
-    std::atomic<uint32_t>  seq{0u};        // odd = mutating, even = stable
+    std::atomic<uint32_t>  seq{0u};
     std::atomic<uintptr_t> slot_key{0u};
     uint32_t               valid         = 0u;
     int32_t                snap_size     = 0;
@@ -260,15 +258,13 @@ struct alignas(64) JzmcShadowSlot {
     uint8_t                has_high_id   = 0u;
     uint8_t                unique_sorted = 0u;
     uint16_t               pad_hdr       = 0u;
-    alignas(64) uint64_t   presence[kPresenceWords]{};    // 1024 bytes: bitmask for mod_id in [0, 8192)
-    alignas(64) uint16_t   word_prefix[kPresenceWords]{}; // 256 bytes: cumulative popcount before presence[w]
+    alignas(64) uint64_t   presence[kPresenceWords]{};
+    alignas(64) uint16_t   word_prefix[kPresenceWords]{};
 };
 
 alignas(64) JzmcShadowSlot g_shadow_slots[kShadowSlots]{};
 
 __forceinline uint32_t ShadowBucketBase(uintptr_t key) noexcept {
-    // 4-way set-associative bucket [s0 .. s0+3] never crosses a stripe boundary, guaranteeing
-    // strict mutual exclusion across striped locks with zero slot overlap.
     return HashPtrU32(key, kShadowMask) & ~(kShadowProbe - 1u);
 }
 
@@ -667,10 +663,6 @@ __forceinline void RunModifierBreakdownEpilogue(
     g_fn_mod_push_child(dst_mod + 0x18, &child);
 }
 
-// CModifier::AddModifier (0x0059FD70) sorted two-pointer batch merge.
-// - Zero __chkstk (512B stack_buf[32] + noinline TLS spill for src_cnt > 32)
-// - Runs batch merge REGARDLESS of breakdown_depth (fixes 100% bailout since ctor initializes depth=1!)
-// - Executes exact 3-call vanilla breakdown epilogue when breakdown_depth > 0.
 void __fastcall DetourModifierAddModifier(
     uint8_t* dst_mod, const uint8_t* src_wrapper, int64_t scale, int32_t scope_mask, const void* name_opt) noexcept {
     if (!g_e5_mod_add_batch_enabled || !dst_mod || !src_wrapper) {
@@ -678,7 +670,6 @@ void __fastcall DetourModifierAddModifier(
         return;
     }
 
-    // Exact vanilla empty guard (0x059FD7E..0x059FD9D)
     const uint32_t src_x88 = *reinterpret_cast<const uint32_t*>(src_wrapper + 0x88);
     const uint32_t src_x34 = *reinterpret_cast<const uint32_t*>(src_wrapper + 0x34);
     const int32_t  src_cnt = *reinterpret_cast<const int32_t*>(src_wrapper + 0x1C);
@@ -780,7 +771,6 @@ void __fastcall DetourModifierAddModifier(
                     return;
                 }
             } else {
-                // Pass 1: Update existing keys in-place and compact missing keys into filtered[0..new_cnt).
                 ModEntry* const data = dst->data;
                 int32_t new_cnt = 0;
                 if (n <= m * 4) {
@@ -815,7 +805,6 @@ void __fastcall DetourModifierAddModifier(
                 if (new_cnt > 0) {
                     const int32_t new_size = n + new_cnt;
                     if (new_size <= dst->cap) {
-                        // Single-pass in-place backward two-pointer merge: every element moves at most once!
                         int32_t i = n - 1;
                         int32_t j = new_cnt - 1;
                         int32_t w = new_size - 1;
@@ -828,11 +817,9 @@ void __fastcall DetourModifierAddModifier(
                         }
                         dst->size = new_size;
                     } else {
-                        // Single allocation + single-pass forward two-pointer merge + single free.
                         const int32_t new_cap = ModGrowCapacity(dst->cap, new_size);
                         ModEntry* const new_buf = PdxAllocModEntries(dst->allocator, new_cap);
                         if (!new_buf) {
-                            // Fallback: insert remaining missing keys one by one via original AddSingle.
                             for (int32_t j = 0; j < new_cnt; ++j) {
                                 ModEntry tmp_pair{ filtered[j].id, 0u, filtered[j].val };
                                 g_orig_mod_add_single(dst_mod, &tmp_pair, 100000LL);
@@ -873,13 +860,9 @@ void __fastcall DetourModifierAddModifier(
     }
 }
 
-// Companion O(M) linear fastpath for CModifier::CopyScaled (0x00655150).
-// Eliminates M binary searches + M CPdxArray::InsertAt calls when copying scaled entries
-// into an empty fresh/recycled breakdown child (dst->size == 0) from strictly sorted src.
 void __fastcall DetourModifierCopyScaled(
     uint8_t* dst_mod, const uint8_t* src_mod, int32_t depth,
     uint8_t keep_child_depth, int64_t scale_pos, int64_t scale_neg) noexcept {
-    // When both scales == 100000, vanilla already executes a single memcpy fastpath.
     if (!g_e5_mod_add_batch_enabled || !dst_mod || !src_mod || dst_mod == src_mod ||
         (scale_pos == 100000LL && scale_neg == 100000LL)) {
         if (dst_mod) {
@@ -951,7 +934,6 @@ void __fastcall DetourModifierCopyScaled(
         dst->size = src_cnt;
     }
 
-    // Exact vanilla tail (0x06553AE..0x06554AD): name copy, depth/mask copy, optional child cloning
     {
         const uint8_t* const src_str = src_mod + 0x48;
         const uint64_t slen = *reinterpret_cast<const uint64_t*>(src_str + 0x10);
@@ -1055,8 +1037,6 @@ void __fastcall DetourDynModAddToModifier(uint8_t* container, uint8_t* dst_wrapp
         const uint8_t* const def = *reinterpret_cast<const uint8_t* const*>(entry + 0x18);
         const int32_t n_vals = *reinterpret_cast<const int32_t*>(def + 0x1C4);
         if (need_breakdown && n_vals > 0) {
-            // Breakdown mode (dst_wrapper+0xBC > 0) with dynamic scripted values:
-            // delegate only this single entry to vanilla before evaluating trig->v[3]
             alignas(16) uint8_t single_c[0x48]{};
             std::memcpy(single_c, container, 0x28u);
             *reinterpret_cast<uint8_t**>(single_c + 0x28) = entry;
@@ -1139,7 +1119,6 @@ bool ExtractDynModAddToHelpers(uintptr_t base, const hoi4_sigs::ResolvedSigs& si
     const uintptr_t want_eval_sv  = base + sigs.rva_script_val_eval;
     const uintptr_t want_add_sgl  = base + sigs.rva_mod_add_single;
 
-    // Single continuous instruction-boundary decode pass over [0..0x520] so `off` never lands mid-instruction.
     uintptr_t pro_calls[8]{};
     uint32_t pro_cnt = 0u;
     uintptr_t prev_call = 0u;
@@ -1220,7 +1199,6 @@ FnSvConvertToken   g_fn_sv_convert_token    = nullptr;
 FnSvGetOrCreateVar g_orig_sv_get_or_create  = nullptr;
 FnSvClearVar       g_orig_sv_clear_var      = nullptr;
 
-// InlineResolveVarMapFast / TradeBitmatrix / ScriptVal micro-opt feature toggles
 bool               g_e3_rvm_fast_enabled    = true;
 bool               g_e4_trade_bitmatrix     = true;
 bool               g_e4_scriptval_opt       = true;
@@ -1239,10 +1217,6 @@ __declspec(noinline) uint8_t* CallVanillaResolveVarMap(const uint8_t* sv, void* 
     return g_fn_resolve_varmap(sv, scope_ctx, &out_a, &out_b, &p1, &p2, &p3, &p4, &p5, &p6);
 }
 
-// Fast inline variable-map resolver for OUR detours (discards all 8 out-params).
-// Mirrors 0x0058B040 + 0x0058CCE0 bit-for-bit on Global / Explicit State / Scope-Chain Country & State;
-// falls back to g_fn_resolve_varmap for explicit country tags (civil-war remapping), dynamic scopes,
-// event targets, character/operative/army scopes, or any invalid/null edge case.
 __forceinline uint8_t* InlineResolveVarMapFast(const uint8_t* sv, void* scope_ctx) noexcept {
     if (!g_e3_rvm_fast_enabled || !g_rvm_fast_ready || !g_gamestate_slot) {
         return CallVanillaResolveVarMap(sv, scope_ctx);
@@ -1252,19 +1226,16 @@ __forceinline uint8_t* InlineResolveVarMapFast(const uint8_t* sv, void* scope_ct
         return CallVanillaResolveVarMap(sv, scope_ctx);
     }
 
-    // 1. Global variable flag (sv[0x0C] != 0 -> gs+0x980)
     if (sv[0x0C] != 0u) {
         IncStat(LocalStats().rvm_fast_hits);
         return *reinterpret_cast<uint8_t* const*>(gs + 0x980);
     }
 
-    // 2. Explicit country tag (sv+0x18: int32 > 0 || ptr at +0x20 != 0) -> fallback (civil-war dynamic remap)
     if (*reinterpret_cast<const int32_t*>(sv + 0x18) > 0 ||
         *reinterpret_cast<const uint64_t*>(sv + 0x20) != 0ULL) {
         return CallVanillaResolveVarMap(sv, scope_ctx);
     }
 
-    // 3. Explicit state ID (sv+0x28 > 0 -> gs+0x2C8/0x2D4 -> state+0x7F8)
     const int32_t exp_sid = *reinterpret_cast<const int32_t*>(sv + 0x28);
     if (exp_sid > 0) {
         const int32_t scnt = *reinterpret_cast<const int32_t*>(gs + 0x2D4);
@@ -1278,7 +1249,6 @@ __forceinline uint8_t* InlineResolveVarMapFast(const uint8_t* sv, void* scope_ct
         return CallVanillaResolveVarMap(sv, scope_ctx);
     }
 
-    // 4. Object ref (sv+0x2C..0x34), dynamic scope (sv+0x50), or event target (sv+0x10) -> fallback
     if (*reinterpret_cast<const int32_t*>(sv + 0x2C) != 0 ||
         *reinterpret_cast<const int32_t*>(sv + 0x30) != 0 ||
         *reinterpret_cast<const uint64_t*>(sv + 0x50) != 0ULL ||
@@ -1287,7 +1257,6 @@ __forceinline uint8_t* InlineResolveVarMapFast(const uint8_t* sv, void* scope_ct
         return CallVanillaResolveVarMap(sv, scope_ctx);
     }
 
-    // 5. Scope-chain walk (0x0058CCE0): PREV/FROM/ROOT tokens at sv+0x58 (data), sv+0x64 (count)
     const uint8_t* target = static_cast<const uint8_t*>(scope_ctx);
     const int32_t chain_cnt = *reinterpret_cast<const int32_t*>(sv + 0x64);
     if (chain_cnt > 0) {
@@ -1305,7 +1274,6 @@ __forceinline uint8_t* InlineResolveVarMapFast(const uint8_t* sv, void* scope_ct
         }
     }
 
-    // 6. Target country scope (target+0x08 > 0 -> country+0x218)
     const int32_t ctag = *reinterpret_cast<const int32_t*>(target + 0x08);
     if (ctag > 0) {
         if (g_off_gs_tag_to_idx != 0u && g_off_gs_countries != 0u) {
@@ -1322,7 +1290,6 @@ __forceinline uint8_t* InlineResolveVarMapFast(const uint8_t* sv, void* scope_ct
         return CallVanillaResolveVarMap(sv, scope_ctx);
     }
 
-    // 7. Target state scope (target+0xA8 > 0 -> state+0x7F8)
     const int32_t sid = *reinterpret_cast<const int32_t*>(target + 0xA8);
     if (sid > 0) {
         const int32_t scnt = *reinterpret_cast<const int32_t*>(gs + 0x2D4);
@@ -1387,7 +1354,6 @@ __forceinline const uint8_t* ProbeVarMapWithHash(
     return nullptr;
 }
 
-// Registry of up to 8 static per-scope dyn_map pointers (vm + 0x30) for O(1) negative bitmask.
 constexpr uint32_t kMaxDynMaps = 8u;
 
 struct DynMapRegEntry {
@@ -1399,14 +1365,12 @@ struct DynMapRegEntry {
 alignas(64) DynMapRegEntry   g_dyn_maps[kMaxDynMaps]{};
 alignas(64) std::atomic_flag g_dyn_map_lock = ATOMIC_FLAG_INIT;
 
-// 1-entry TLS fast-hit for ResolveDynMapBit (validates live buckets, size & session epoch)
 thread_local uintptr_t t_last_dyn_map = 0u;
 thread_local uintptr_t t_last_dyn_b   = 0u;
 thread_local uint64_t  t_last_dyn_s   = 0u;
 thread_local uint32_t  t_last_dyn_ep  = 0u;
 thread_local int32_t   t_last_dyn_bit = -1;
 
-// Returns bit index [0..7] if dyn_map matches its registered (ptr, buckets, size), or -1 if unindexed/mutated.
 __forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
     const uintptr_t p = reinterpret_cast<uintptr_t>(dyn_map);
     const uintptr_t b = *reinterpret_cast<const uintptr_t*>(dyn_map + 0x18);
@@ -1428,7 +1392,7 @@ __forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
                 t_last_dyn_bit = static_cast<int32_t>(i);
                 return static_cast<int32_t>(i);
             }
-            return -1; // dyn_map mutated/rehashed -> bypass bitmask safely
+            return -1;
         }
         if (cur == 0u) break;
     }
@@ -1467,11 +1431,11 @@ __forceinline int32_t ResolveDynMapBit(const uint8_t* dyn_map) noexcept {
 
 constexpr uint32_t kSvPrehashSlots  = 16384u;
 constexpr uint32_t kSvPrehashMask   = kSvPrehashSlots - 1u;
-constexpr uint64_t kSvPrehashMaxKey = 96ULL; // Widened from 32B -> 96B for long mod var names
+constexpr uint64_t kSvPrehashMaxKey = 96ULL;
 
 struct alignas(64) SvPrehashSlot {
-    std::atomic<uint32_t> state{0u};        // 0 = empty, 1 = busy, >=2 = published_epoch_tag
-    std::atomic<uint32_t> dyn_neg_mask{0u}; // bit d = 1 => base_name proven absent in g_dyn_maps[d]
+    std::atomic<uint32_t> state{0u};
+    std::atomic<uint32_t> dyn_neg_mask{0u};
     uint32_t              fnv32    = 0u;
     uint32_t              base_len = 0u;
     const uint8_t*        sv_ptr   = nullptr;
@@ -1506,7 +1470,6 @@ __forceinline SvPrehashSlot* LookupOrPublishSvPrehash(
             out_dyn_neg_mask = s.dyn_neg_mask.load(std::memory_order_relaxed);
             return &s;
         }
-        // Hash collision or SSO/LIFO key-content change -> compute inline without overwriting.
         out_fnv32 = algo::Fnv1a32(base_ptr, static_cast<size_t>(base_len));
         return nullptr;
     }
@@ -1514,7 +1477,6 @@ __forceinline SvPrehashSlot* LookupOrPublishSvPrehash(
     const uint32_t h = algo::Fnv1a32(base_ptr, static_cast<size_t>(base_len));
     out_fnv32 = h;
 
-    // Claim slot if empty or from an older session epoch (never steal an active slot or busy slot).
     if (st != 1u) {
         uint32_t expected = st;
         if (s.state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
@@ -1651,7 +1613,6 @@ int64_t* __fastcall DetourSvGetOrCreateVar(
         return DetourSvGetOrCreateVarDynamic(sv, pVars, scope, idx_sv);
     }
 
-    // Zero-frame static-name hot path (no 256B stack buffer, no __security_cookie)
     const uint64_t base_len = *reinterpret_cast<const uint64_t*>(sv + 0x80);
     if (base_len == 0ULL || base_len >= 192ULL) {
         return g_orig_sv_get_or_create(sv, pVars, scope, idx_sv);
@@ -1718,7 +1679,6 @@ void __fastcall DetourSvClearVar(const uint8_t* sv, void* scope, const uint8_t* 
         return;
     }
 
-    // Zero-frame static-name hot path
     const uint64_t base_len = *reinterpret_cast<const uint64_t*>(sv + 0x80);
     if (base_len == 0ULL || base_len >= 192ULL) {
         g_orig_sv_clear_var(sv, scope, idx_sv);
@@ -1772,7 +1732,7 @@ constexpr uint32_t kStrHashCacheMask   = kStrHashCacheSlots - 1u;
 constexpr size_t   kStrHashCacheMaxKey = 48u;
 
 struct alignas(64) StrHashCacheEntry {
-    uint32_t key_len_plus1; // 0 = empty, else key_len + 1
+    uint32_t key_len_plus1;
     uint32_t hash61;
     uint32_t sample0;
     uint32_t sample1;
@@ -1787,7 +1747,6 @@ struct StrHashTlsCache {
 thread_local StrHashTlsCache t_strhash_cache{};
 
 __forceinline uint32_t Hash61Exact(const char* s) noexcept {
-    // Exact replica of HOI4 0x02552350: h = 0; while (*p) h = (h + (int8_t)*p++) * 0x3D;
     uint32_t h = 0u;
     const char* p = s;
     for (;;) {
@@ -1805,22 +1764,20 @@ FnArr24Resize         g_fn_arr24_resize   = nullptr;
 constexpr uint32_t kTradeCanonSlots = 2048u;
 
 struct TradeCanonSlot {
-    std::atomic<uint64_t>    epoch_and_cnt{0ULL}; // (uint64_t(session_epoch) << 32) | uint32_t(rel_cnt)
+    std::atomic<uint64_t>    epoch_and_cnt{0ULL};
     std::atomic<const void*> rels_ptr{nullptr};
     std::atomic<const void*> dip_ptr{nullptr};
     std::atomic<uint32_t>    c_raw{0u};
-    std::atomic<uint32_t>    canon_meta{0u};      // bits 0..15=canon_hi, bit 16=canon_lo, bit 17=skip_self, bit 18=full_canon
+    std::atomic<uint32_t>    canon_meta{0u};
 };
 
 alignas(64) TradeCanonSlot g_trade_canon[kTradeCanonSlots]{};
 
-// Dynamic L1/L2-resident transposed trade-influence bitmatrix (supports up to 2048 countries;
-// e.g. N=600 -> 48 KB, N=1024 -> 128 KB). Built once per TradeP1 dispatch; strictly read-only during TradeP1.
 constexpr uint32_t kTradeBmMaxCountries = 2048u;
 constexpr uint32_t kTradeBmMaxWords     = kTradeBmMaxCountries / 64u;
 
 struct alignas(64) TradeTiBitmatrixState {
-    std::atomic<uint32_t>   state{0u}; // 0 = idle, 1 = building, 2 = ready
+    std::atomic<uint32_t>   state{0u};
     uint32_t                num_countries = 0u;
     uint32_t                row_words     = 0u;
     const uint8_t* const*   all_countries = nullptr;
@@ -1928,15 +1885,12 @@ __forceinline TradeCanonInfo QueryTradeCountryCanon(int32_t c_idx,
         return info;
     }
 
-    // One-time per-(country, rels_ptr, rel_cnt, session_epoch) canonical structural verification:
     const uint8_t* const dip_ctry = *reinterpret_cast<const uint8_t* const*>(dip + 0x2D0);
     if (!dip_ctry) return info;
     const uint32_t dip_raw = *reinterpret_cast<const uint32_t*>(dip_ctry + 8);
     const int32_t  dip_idx = (dip_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[dip_raw]);
     if (dip_idx != c_idx) return info;
 
-    // EvalCanTradeRelation(nullptr, ...) always returns 0, so nullptr slots (REB at k=0,
-    // self at k=c_idx, or defunct tags) preserve full canonical semantics and unlock O(1) bm_any==0 skip!
     auto is_k_canon_or_null = [&](int32_t k) noexcept -> bool {
         const uint8_t* const rel = rels[k];
         if (!rel) return true;
@@ -2045,7 +1999,7 @@ __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
     return (ti_arr[tgt_idx] > 0LL) ? 1u : 0u;
 }
 
-} // namespace
+}
 
 void PublishJzmcModifierShadow(const void* mod) noexcept {
     PublishShadowInternal(reinterpret_cast<const CModifierView*>(mod));
@@ -2295,13 +2249,11 @@ __forceinline bool TryFastScriptValEvalCore(const uint8_t* sv,
         const uint8_t* const dyn_map = *reinterpret_cast<const uint8_t* const*>(vm + 0x30);
         if (dyn_map != nullptr) {
             const int32_t dbit = ResolveDynMapBit(dyn_map);
-            // Single-pass verified dyn_neg_mask returned directly from LookupOrPublishSvPrehash
-            // (eliminates redundant 2nd SwarStrEq + 2nd state.load(acquire) on every hot hit!)
             const bool proven_absent =
                 (dbit >= 0 && pre_slot != nullptr && ((dyn_neg_mask & (1u << static_cast<uint32_t>(dbit))) != 0u));
             if (!proven_absent) {
                 if (algo::MsvcUnorderedMapFindFnv1a(dyn_map, base_ptr, base_len) != nullptr) {
-                    return false; // Dynamic built-in variable -> vanilla evaluator
+                    return false;
                 }
                 if (dbit >= 0 && pre_slot != nullptr &&
                     pre_slot->state.load(std::memory_order_acquire) == pre_ep_tag &&
@@ -2384,7 +2336,6 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
     if (!sv || !out) return false;
     if (g_trig_log_flag_slot && *g_trig_log_flag_slot != 0u) return false;
 
-    // Only handle variable-lookup AST nodes (constants/random/formulas handled by caller).
     if (sv[9] != 0u || sv[11] != 0u ||
         *reinterpret_cast<const uint64_t*>(sv + 0xA8) != 0ULL ||
         sv[0x0A] != 0u ||
@@ -2396,16 +2347,26 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
     const bool is_temp_only = (sv[0x0E] != 0u);
     const uint8_t* const def_sv = *reinterpret_cast<const uint8_t* const*>(sv + 0x48);
     if (def_sv != nullptr && def_sv[9] == 0u) {
-        return false; // Bail to vanilla so non-constant / RNG ?default expressions preserve exact parity
+        return false;
     }
     if (is_temp_only && def_sv != nullptr) {
-        return false; // Conservative bail on rare temp-only + ?default combination
+        return false;
     }
     if (a5 != 0u && g_fn_sv_special_token == nullptr) {
         return false;
     }
 
-    const bool check_temp = is_temp_only || (*reinterpret_cast<const int32_t*>(sv + 0x64) == 0);
+    const bool has_explicit_scope =
+        sv[0x0C] != 0u ||
+        *reinterpret_cast<const int32_t*>(sv + 0x10) != 0 ||
+        *reinterpret_cast<const int32_t*>(sv + 0x18) > 0 ||
+        *reinterpret_cast<const uint64_t*>(sv + 0x20) != 0ULL ||
+        *reinterpret_cast<const int32_t*>(sv + 0x28) > 0 ||
+        *reinterpret_cast<const int32_t*>(sv + 0x2C) != 0 ||
+        *reinterpret_cast<const int32_t*>(sv + 0x30) != 0 ||
+        *reinterpret_cast<const uint64_t*>(sv + 0x50) != 0ULL ||
+        *reinterpret_cast<const int32_t*>(sv + 0x64) != 0;
+    const bool check_temp = is_temp_only || !has_explicit_scope;
     const bool can_scope  = (!is_temp_only && g_fn_resolve_varmap != nullptr);
     if (!check_temp && !can_scope) {
         return false;
@@ -2428,7 +2389,6 @@ bool TryFastScriptValEvalExt(const uint8_t* sv,
         ? reinterpret_cast<const uint8_t*>(a4)
         : *reinterpret_cast<const uint8_t* const*>(sv + 0xA0);
 
-    // Zero-frame static-name hot path (no 256B stack buffer, no __security_cookie!)
     if (prefix_sv == nullptr && idx_sv == nullptr) {
         return TryFastScriptValEvalCore(sv, out, a3, a5, is_temp_only, check_temp, can_scope,
                                         def_sv, base_ptr, base_len, base_ptr, base_len, true);
@@ -2478,7 +2438,6 @@ bool TryFastStrHashMapFind(const void* map_raw, const void* key_str_raw, void** 
         return false;
     }
 
-    // 64-entry direct-mapped TLS cache of pure immutable (string -> Hash61) only; NEVER caches raw void*!
     uint32_t h = 0u;
     if (key_len <= kStrHashCacheMaxKey) {
         uint32_t sample0 = 0u;
@@ -2521,7 +2480,6 @@ bool TryFastStrHashMapFind(const void* map_raw, const void* key_str_raw, void** 
         h = Hash61Exact(kptr);
     }
 
-    // Always walk the live bucket chain (0 UAF risk on mutable maps)
     const uint32_t bidx = ((cap & (cap - 1u)) == 0u) ? (h & (cap - 1u)) : (h % cap);
     const uint8_t* node = buckets[bidx];
     void* found = nullptr;
@@ -2627,11 +2585,9 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                 if (bm_row_ready && canon.full_canon &&
                     bm_any[static_cast<uint32_t>(c_idx)] == 0u &&
                     rel_cnt <= static_cast<int32_t>(bm_n)) {
-                    // Zero positive trade-influence partners across all countries -> entire country has 0 eligible routes!
                     continue;
                 }
 
-                // Single-line +0x00 lookahead (distance 8) only — drops wasted +0x40 prefetch on rejected routes!
                 const int32_t p8_lim = (rcnt < 8) ? rcnt : 8;
                 for (int32_t p = 0; p < p8_lim; ++p) {
                     if (uint8_t* const rp = routes[p]) {
@@ -2653,8 +2609,6 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
                     std::memset(rel_ok,   0, static_cast<size_t>(rel_words) * sizeof(uint64_t));
                 }
 
-                // Flat linear loop (exact 0..rcnt-1 deterministic order) + single-line prefetch(routes[k+8])
-                // + 1-cycle L1/L2 ti_pos bit test + stack-local rel_seen/rel_ok memo per unique partner o_idx.
                 for (int32_t k = 0; k < rcnt; ++k) {
                     if (k + 8 < rcnt) {
                         if (uint8_t* const r8 = routes[k + 8]) {
@@ -2825,7 +2779,6 @@ void EndTradeScanWorkerBatch(void* ctx_raw) noexcept {
     FlushTradeScanItems(ctx_raw, matched, tls.local_items);
 }
 
-// Baseline-SSE2 sequential 4-wide int64_t > 0 row packer (zero aligned loads, zero branches).
 __forceinline uint32_t Pack4Int64PosSse2(const int64_t* p, const __m128i zero) noexcept {
     const __m128i a   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
     const __m128i b   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2));
@@ -2839,7 +2792,6 @@ __forceinline uint32_t Pack4Int64PosSse2(const int64_t* p, const __m128i zero) n
     return static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(pos)));
 }
 
-// Hacker's Delight SWAR 8x8 bitmatrix transpose: bit (8*i + j) -> bit (8*j + i).
 __forceinline uint64_t Transpose8x8Bits(uint64_t x) noexcept {
     uint64_t t = (x ^ (x >> 7u)) & 0x00AA00AA00AA00AAULL;
     x = x ^ t ^ (t << 7u);
@@ -2864,7 +2816,6 @@ void BuildTradeTiBitmatrixFast(const uint8_t* const* all_countries,
 
     const __m128i zero = _mm_setzero_si128();
 
-    // Pass 1: Sequential SSE2 row-major bit-packing with 2-ahead country & 1-ahead ti_arr prefetch.
     for (uint32_t o = 0u; o < n; ++o) {
         if (o + 2u < n) {
             if (const uint8_t* const c2 = all_countries[o + 2u]) {
@@ -2927,7 +2878,6 @@ void BuildTradeTiBitmatrixFast(const uint8_t* const* all_countries,
         }
     }
 
-    // Pass 2: L1/L2-resident SWAR 8x8 bitmatrix transpose + simultaneous ti_any[c] OR-reduction.
     const size_t row_bytes = static_cast<size_t>(words) * 8u;
     const uint32_t num_bytes = (n + 7u) >> 3u;
     const auto* const rm_bytes  = reinterpret_cast<const uint8_t*>(row_major);
@@ -3073,7 +3023,6 @@ void InstallJzmcAccelHooks(uintptr_t base,
         sigs.rva_mod_add_single && sigs.near_mod_add_single >= 5u &&
         sigs.rva_mod_clear && sigs.near_mod_clear >= 5u &&
         sigs.rva_mod_dtor && sigs.near_mod_dtor >= 5u) {
-        // Install invalidators FIRST so no published shadow can ever miss a mutation!
         const bool ok_add = InstallOneInlineHook(
             base, "HOI4_JZMC_ModAddSingle", sigs.rva_mod_add_single, sigs.near_mod_add_single,
             reinterpret_cast<void*>(&DetourModifierAddSingle),
@@ -3107,7 +3056,6 @@ void InstallJzmcAccelHooks(uintptr_t base,
             hooks_installed, hooks_failed);
     }
 
-    // Bind 0-RVA breakdown helpers (gated by Body Contracts) + CModifier::AddModifier & CopyScaled
     g_fn_mod_create_breakdown = (sigs.rva_mod_create_breakdown && sigs.near_mod_create_breakdown >= 5u)
         ? reinterpret_cast<FnModCreateBreakdown>(base + sigs.rva_mod_create_breakdown) : nullptr;
     g_fn_std_str_assign = (sigs.rva_std_str_assign && sigs.near_std_str_assign >= 5u)
@@ -3250,15 +3198,15 @@ bool RunJzmcAccelUnitTests() noexcept {
 
         ModEntry large_entries[12]{
             { 10u, 0u, -50000LL },
-            { 20u, 0u, 250000LL },  // clamps to 100000
-            { 30u, 0u, 77777LL },   // DLC blocked -> 0
+            { 20u, 0u, 250000LL },
+            { 30u, 0u, 77777LL },
             { 65u, 0u, 12345LL },
             { 128u, 0u, -1LL },
-            { 200u, 0u, 5000000000LL }, // > INT32_MAX (64-bit check!)
+            { 200u, 0u, 5000000000LL },
             { 255u, 0u, 1LL },
             { 300u, 0u, 2LL },
             { 350u, 0u, 3LL },
-            { 400u, 0u, -999LL },   // clamps to 0
+            { 400u, 0u, -999LL },
             { 500u, 0u, 42LL },
             { 900u, 0u, 999LL }
         };
@@ -3277,8 +3225,8 @@ bool RunJzmcAccelUnitTests() noexcept {
         if (!TryJzmcModifierGetValue(&mv_large, 129u, &v) || v != 0LL) return false;
 
         InvalidateJzmcModifierShadow(&mv_large);
-        if (TryJzmcModifierGetValue(&mv_large, 200u, &v)) return false; // sz=12 > 8, no shadow -> must fall back!
-        if (!TryJzmcModifierGetValue(&mv_large, 5u, &v) || v != 0LL) return false; // universal range reject still hits!
+        if (TryJzmcModifierGetValue(&mv_large, 200u, &v)) return false;
+        if (!TryJzmcModifierGetValue(&mv_large, 5u, &v) || v != 0LL) return false;
 
         for (int32_t sz = 1; sz <= 8; ++sz) {
             CModifierView mv_small{ large_entries, 16, sz };
@@ -3294,9 +3242,8 @@ bool RunJzmcAccelUnitTests() noexcept {
             if (!TryJzmcModifierGetValue(&mv_small, 15u, &miss_v) || miss_v != 0LL) return false;
         }
 
-        // Mixed modifier: id < 8192 uses shadow; id >= 8192 falls back cleanly.
         std::vector<uint8_t> big_db(10000u * 0x78u, 0u);
-        *reinterpret_cast<uint32_t*>(big_db.data() + 5000u * 0x78u + 0x60u) = (1u << 4u); // clamped [0, 100000]
+        *reinterpret_cast<uint32_t*>(big_db.data() + 5000u * 0x78u + 0x60u) = (1u << 4u);
         const uint8_t* big_db_ptr = big_db.data();
         g_mod_def_db_slot = &big_db_ptr;
         OnJzmcSessionReset();
@@ -3307,7 +3254,7 @@ bool RunJzmcAccelUnitTests() noexcept {
             { 1000u, 0u, 333LL },
             { 4095u, 0u, 444LL },
             { 4096u, 0u, 555LL },
-            { 5000u, 0u, 150000LL }, // clamps to 100000
+            { 5000u, 0u, 150000LL },
             { 7000u, 0u, 777LL },
             { 8191u, 0u, 888LL },
             { 8192u, 0u, 999LL },
@@ -3385,15 +3332,12 @@ bool RunJzmcAccelUnitTests() noexcept {
         if (!TryFastStrHashMapFind(fake_map, k_miss, &res) || res != nullptr) return false;
         if (!TryFastStrHashMapFind(fake_map, k_miss, &res) || res != nullptr) return false;
 
-        // Replace node1's value in-place WITHOUT changing map size or bucket head -> MUST see val3!
         *reinterpret_cast<uint8_t**>(node1) = val3;
         if (!TryFastStrHashMapFind(fake_map, k_ok, &res) || res != val3) return false;
 
-        // Delete node1 from live bucket WITHOUT changing map size -> MUST immediately return nullptr!
         buckets[b1] = (b2 == b1) ? node2 : nullptr;
         if (!TryFastStrHashMapFind(fake_map, k_ok, &res) || res != nullptr) return false;
 
-        // Delete chained tail node (head & map size unchanged) -> MUST immediately return nullptr!
         *reinterpret_cast<uint8_t**>(node1) = val1;
         *reinterpret_cast<uint8_t**>(node1 + 8) = node2;
         buckets[b2] = node1;
@@ -3416,7 +3360,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         SvPrehashSlot* const s1_again = LookupOrPublishSvPrehash(fake_sv, sso_buf, 9ULL, h1_again, ep1_again, neg1_again);
         if (s1_again != s1 || h1_again != h1 || ep1_again != ep1 || neg1_again != 0x5u) return false;
 
-        // Mutate SSO bytes IN-PLACE at exact same (sv, base_ptr, base_len) -> MUST NOT return stale hash!
         std::memcpy(sso_buf, "omega_var", 10u);
         uint32_t h2 = 0u, ep2 = 0u, neg2 = 0u;
         SvPrehashSlot* const s2 = LookupOrPublishSvPrehash(fake_sv, sso_buf, 9ULL, h2, ep2, neg2);
@@ -3429,9 +3372,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             fake_sv, long_key, std::strlen(long_key), h_long, ep_long, neg_long);
         if (s_long != nullptr || h_long != algo::Fnv1a32(long_key, std::strlen(long_key))) return false;
 
-        // Widened SvPrehashSlot (>32B key up to 96B) caches on a fresh SV,
-        // Fnv1a32Continue matches full Fnv1a32 bit-for-bit, ProbeVarMapWithHash checks hash at +0,
-        // and ResolveDynMapBit TLS fast-hit detects mutation cleanly.
         alignas(16) uint8_t fake_sv_long[0xB0]{};
         uint32_t h_l2 = 0u, ep_l2 = 0u, neg_l2 = 0u;
         SvPrehashSlot* const s_l2 = LookupOrPublishSvPrehash(
@@ -3462,7 +3402,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             *reinterpret_cast<int64_t*>(vb + 0x28)  = 4242LL;
             RobinHoodVarMap vmap{ 0u, vm_b, 1u, kVmMask, 1u };
             if (ProbeVarMapWithHash(&vmap, vk, 10ULL, vh) != vb) return false;
-            // Wrong stored hash at +0 -> hash-first filter rejects without false match
             *reinterpret_cast<uint32_t*>(vb + 0x00) = vh ^ 1u;
             if (ProbeVarMapWithHash(&vmap, vk, 10ULL, vh) != nullptr) return false;
         }
@@ -3471,19 +3410,18 @@ bool RunJzmcAccelUnitTests() noexcept {
             *reinterpret_cast<uint64_t*>(fake_dyn_map + 0x10)  = 7ULL;
             *reinterpret_cast<uintptr_t*>(fake_dyn_map + 0x18) = 0x12340000ULL;
             const int32_t db0 = ResolveDynMapBit(fake_dyn_map);
-            const int32_t db1 = ResolveDynMapBit(fake_dyn_map); // TLS fast-hit
+            const int32_t db1 = ResolveDynMapBit(fake_dyn_map);
             if (db0 < 0 || db1 != db0) return false;
-            *reinterpret_cast<uint64_t*>(fake_dyn_map + 0x10) = 8ULL; // mutated size -> must return -1
+            *reinterpret_cast<uint64_t*>(fake_dyn_map + 0x10) = 8ULL;
             if (ResolveDynMapBit(fake_dyn_map) != -1) return false;
         }
 
-        // Non-constant ?default (`def_sv[9] == 0`) -> TryFastScriptValEvalExt MUST bail to vanilla!
         alignas(16) uint8_t eval_sv[0xB0]{};
         alignas(16) uint8_t dyn_def_sv[0x50]{};
         *reinterpret_cast<uint32_t*>(eval_sv + 0x34) = 0x4C17u;
         *reinterpret_cast<uint32_t*>(eval_sv + 0x38) = 0x4C17u;
         *reinterpret_cast<const uint8_t**>(eval_sv + 0x48) = dyn_def_sv;
-        dyn_def_sv[9] = 0u; // non-constant / RNG expression
+        dyn_def_sv[9] = 0u;
         int64_t eval_out = 0LL;
         if (TryFastScriptValEvalExt(eval_sv, &eval_out, nullptr, nullptr, 0u)) return false;
     }
@@ -3518,7 +3456,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         *reinterpret_cast<uint32_t*>(ctry2 + 8) = 2u;
         *reinterpret_cast<uint32_t*>(ctry3 + 8) = 3u;
 
-        // ctry1 has c_ti_cnt == 0 (proving we must check partner's ti_arr[c_idx], NOT self's!)
         int64_t ti2[4]{ 0LL, 500LL, 0LL, 0LL };
         int64_t ti3[4]{ 0LL, 0LL,   0LL, 0LL };
         *reinterpret_cast<int32_t*>(ctry1 + 0xFC) = 0;
@@ -3603,7 +3540,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
         if (total_atom.load() != 3 || out_arr.size != 3 || s_out_vec[2].route != route_to_2) return false;
 
-        // Transposed ti_pos bitmatrix parity + empty-country skip + duplicate-partner rel memo
         rels1[3] = rel3;
         OnJzmcSessionReset();
         {
@@ -3627,7 +3563,6 @@ bool RunJzmcAccelUnitTests() noexcept {
                 return false;
             }
 
-            // Zero out ti2[1] -> bitmatrix ti_any[1] == 0 -> instant 0-route skip!
             ti2[1] = 0LL;
             total_atom.store(0);
             s_out_vec.clear();
@@ -3640,7 +3575,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             if (total_atom.load() != 0 || out_arr.size != 0) return false;
             ti2[1] = 500LL;
 
-            // Non-canonical country (rels[0] == nullptr AND dip_ctry mismatch) STILL uses bitmatrix!
             rels1[0] = nullptr;
             OnJzmcSessionReset();
             total_atom.store(0);
@@ -3658,7 +3592,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             if (total_atom.load() != 2 || out_arr.size != 2) return false;
             rels1[0] = rel0;
 
-            // Dynamic bitmatrix N = 600 (> 512!) with c_idx = 550, o_idx = 590!
             {
                 constexpr int32_t kBigN = 600;
                 std::vector<uint32_t> big_t2i(static_cast<size_t>(kBigN));
@@ -3739,8 +3672,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         g_fn_arr24_resize   = saved_arr24_rsz;
     }
 
-    // InlineResolveVarMapFast (global, explicit state, scope-walk country/state, explicit country fallback)
-    //          + single-pass dyn_neg_mask LookupOrPublishSvPrehash
     {
         const auto saved_gs_slot    = g_gamestate_slot;
         const auto saved_off_tag    = g_off_gs_tag_to_idx;
@@ -3799,7 +3730,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         *reinterpret_cast<int32_t*>(sv_st + 0x28) = 1;
         uint8_t* r_st = InlineResolveVarMapFast(sv_st, nullptr);
 
-        // Scope chain: scope_root --(0x2C94 -> +0x18)--> scope_ctry (country tag 1 at +0x08)
         alignas(16) uint8_t scope_ctry[0xC0]{};
         *reinterpret_cast<uint32_t*>(scope_ctry + 0x08) = 1u;
         alignas(16) uint8_t scope_root[0xC0]{};
@@ -3810,13 +3740,11 @@ bool RunJzmcAccelUnitTests() noexcept {
         *reinterpret_cast<int32_t*>(sv_chain + 0x64)   = 1;
         uint8_t* r_chain = InlineResolveVarMapFast(sv_chain, scope_root);
 
-        // Scope with state at +0xA8 (no country at +0x08)
         alignas(16) uint8_t scope_st[0xC0]{};
         *reinterpret_cast<int32_t*>(scope_st + 0xA8) = 1;
         alignas(16) uint8_t sv_sc_st[0xB0]{};
         uint8_t* r_sc_st = InlineResolveVarMapFast(sv_sc_st, scope_st);
 
-        // Explicit country tag at sv+0x18 -> MUST fall back to g_fn_resolve_varmap (civil-war remapping safety!)
         alignas(16) uint8_t sv_ctry_exp[0xB0]{};
         *reinterpret_cast<int32_t*>(sv_ctry_exp + 0x18) = 1;
         uint8_t* r_exp_fb = InlineResolveVarMapFast(sv_ctry_exp, scope_root);
@@ -3840,7 +3768,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         }
     }
 
-    // Unit Tests: CModifier::AddModifier batch merge + aliasing + mask/scale/dup/AddSingle parity
     {
         struct FakeAlloc {
             void* const* vt;
@@ -3860,7 +3787,6 @@ bool RunJzmcAccelUnitTests() noexcept {
 
         std::vector<uint8_t> fake_db(256u * 0x78u, 0u);
         for (uint32_t id = 0u; id < 256u; ++id) {
-            // Alternate scope flags: bit0=1, bit1=2, both=3
             uint32_t fl = (id % 3u == 0u) ? 0x03u : ((id % 3u == 1u) ? 0x01u : 0x02u);
             *reinterpret_cast<uint32_t*>(fake_db.data() + id * 0x78u + 0x64u) = fl;
         }
@@ -3891,21 +3817,20 @@ bool RunJzmcAccelUnitTests() noexcept {
             m->size = 0;
         };
 
-        // Test 1: Non-overlapping scope_mask (0x01) & dst_mask (0x02) must still accept flags=0x03!
         alignas(16) uint8_t dst_buf[0xB8]{};
         alignas(16) uint8_t src_wrap[0x90]{};
         make_mod(dst_buf, 0x02u, 0);
         ModEntry src_items[5] = {
-            { 1u, 0u, 100000LL },  // fl=0x01 -> rejected by dmask=0x02
-            { 2u, 0u, 200000LL },  // fl=0x02 -> rejected by smask=0x01
-            { 3u, 0u, 300000LL },  // fl=0x03 -> ACCEPTED!
-            { 6u, 0u, 0LL },       // fl=0x03, delta=0 -> MUST still be inserted!
-            { 9u, 0u, -500000LL }  // fl=0x03 -> ACCEPTED!
+            { 1u, 0u, 100000LL },
+            { 2u, 0u, 200000LL },
+            { 3u, 0u, 300000LL },
+            { 6u, 0u, 0LL },
+            { 9u, 0u, -500000LL }
         };
         *reinterpret_cast<const ModEntry**>(src_wrap + 0x10) = src_items;
         *reinterpret_cast<int32_t*>(src_wrap + 0x1C) = 5;
 
-        DetourModifierAddModifier(dst_buf, src_wrap, 50000LL, 0x01, nullptr); // scale = 0.5
+        DetourModifierAddModifier(dst_buf, src_wrap, 50000LL, 0x01, nullptr);
         auto* dm = reinterpret_cast<CModifierMutable*>(dst_buf);
         if (dm->size != 3 ||
             dm->data[0].id != 3u || dm->data[0].val != 150000LL ||
@@ -3915,14 +3840,13 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Test 2: Interleaved merge (existing + new + growth + backward in-place merge)
         ModEntry src_items2[6] = {
-            { 0u, 0u, 10000LL },   // new at head
-            { 3u, 0u, 50000LL },   // existing -> 200000
-            { 12u, 0u, 40000LL },  // new at tail
-            { 6u, 0u, -10000LL },  // unsorted existing!
-            { 12u, 0u, 60000LL },  // duplicate key in src -> 100000
-            { 15u, 0u, 70000LL }   // new at tail
+            { 0u, 0u, 10000LL },
+            { 3u, 0u, 50000LL },
+            { 12u, 0u, 40000LL },
+            { 6u, 0u, -10000LL },
+            { 12u, 0u, 60000LL },
+            { 15u, 0u, 70000LL }
         };
         *reinterpret_cast<const ModEntry**>(src_wrap + 0x10) = src_items2;
         *reinterpret_cast<int32_t*>(src_wrap + 0x1C) = 6;
@@ -3938,7 +3862,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Test 3: Self-aliasing (dst_mod == src_wrapper + 0x10)!
         alignas(16) uint8_t alias_wrap[0xC8]{};
         make_mod(alias_wrap + 0x10, 0x03u, 0);
         auto* am = reinterpret_cast<CModifierMutable*>(alias_wrap + 0x10);
@@ -3946,7 +3869,6 @@ bool RunJzmcAccelUnitTests() noexcept {
         *reinterpret_cast<const ModEntry**>(src_wrap + 0x10) = seed;
         *reinterpret_cast<int32_t*>(src_wrap + 0x1C) = 3;
         DetourModifierAddModifier(alias_wrap + 0x10, src_wrap, 100000LL, 0x03, nullptr);
-        // Now add alias_wrap to itself!
         DetourModifierAddModifier(alias_wrap + 0x10, alias_wrap, 100000LL, 0x03, nullptr);
         if (am->size != 3 ||
             am->data[0].val != 200000LL ||
@@ -3957,7 +3879,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Test 4: Breakdown mode (dst+0xAC > 0) when helpers unavailable -> delegates to g_orig_mod_add_mod!
         const auto saved_bd_fn   = g_fn_mod_create_breakdown;
         const auto saved_str_fn  = g_fn_std_str_assign;
         const auto saved_push_fn = g_fn_mod_push_child;
@@ -3975,8 +3896,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Test 4b: Breakdown mode (dst+0xAC == 1) WITH helpers ready -> runs batch merge
-        // WITHOUT falling back to g_orig_mod_add_mod, then invokes exact 3-call vanilla epilogue!
         static int s_bd_calls = 0;
         static int32_t s_bd_last_depth = -99;
         static int64_t s_bd_last_spos = 0, s_bd_last_sneg = 0;
@@ -4022,7 +3941,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         GetJzmcAccelStats(st_e6_0);
         DetourModifierAddModifier(alias_wrap + 0x10, src_wrap, 50000LL, 0x03, fake_name_sso);
         GetJzmcAccelStats(st_e6_1);
-        if (s_orig_add_calls != 1 || // MUST NOT bail out to orig!
+        if (s_orig_add_calls != 1 ||
             st_e6_1.e5_mod_add_batch_hits != st_e6_0.e5_mod_add_batch_hits + 1u ||
             am->size != 3 ||
             am->data[0].val != 250000LL ||
@@ -4042,8 +3961,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Test 4c: Empty guard parity (src_cnt==0 with x88!=0 STILL runs breakdown epilogue;
-        // src_cnt==0 && x88==0 && x34==0 returns early WITHOUT calling breakdown epilogue!)
         alignas(16) uint8_t empty_wrap[0x90]{};
         DetourModifierAddModifier(alias_wrap + 0x10, empty_wrap, 100000LL, 0x03, nullptr);
         if (s_bd_calls != 1) {
@@ -4063,7 +3980,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Test 4d: src_cnt = 48 (> kStackCap=32 TLS spill path!)
         ModEntry big_src[48]{};
         for (int32_t k = 0; k < 48; ++k) {
             big_src[k] = ModEntry{ static_cast<uint32_t>(k * 3), 0u, static_cast<int64_t>(k + 1) * 100000LL };
@@ -4091,7 +4007,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             return false;
         }
 
-        // Test 4e: DetourModifierCopyScaled bit-exact bit1/bit2/sign scaling + tail + fallbacks!
         {
             static int s_cs_orig_calls = 0;
             static int s_cs_rsz_calls  = 0;
@@ -4110,7 +4025,6 @@ bool RunJzmcAccelUnitTests() noexcept {
                 }
             };
 
-            // Set db+0x60 flags: id=10 -> 0 (normal), id=11 -> 0 (normal neg), id=12 -> bit1(2), id=13 -> bit2(4) neg, id=14 -> bit1|bit2(6)
             *reinterpret_cast<uint32_t*>(fake_db.data() + 10u * 0x78u + 0x60u) = 0u;
             *reinterpret_cast<uint32_t*>(fake_db.data() + 11u * 0x78u + 0x60u) = 0u;
             *reinterpret_cast<uint32_t*>(fake_db.data() + 12u * 0x78u + 0x60u) = 2u;
@@ -4118,11 +4032,11 @@ bool RunJzmcAccelUnitTests() noexcept {
             *reinterpret_cast<uint32_t*>(fake_db.data() + 14u * 0x78u + 0x60u) = 6u;
 
             ModEntry cs_src_entries[5] = {
-                { 10u, 0u,  200000LL }, // fl=0, val>=0 -> scale_pos(120000) -> 240000
-                { 11u, 0u, -200000LL }, // fl=0, val<0  -> combined(60000)   -> -120000
-                { 12u, 0u,  200000LL }, // fl=2(bit1)   -> combined(60000)   -> 120000
-                { 13u, 0u, -200000LL }, // fl=4(bit2)   -> scale_pos(120000) -> -240000
-                { 14u, 0u,  200000LL }  // fl=6(b1|b2)  -> combined(60000)   -> 120000
+                { 10u, 0u,  200000LL },
+                { 11u, 0u, -200000LL },
+                { 12u, 0u,  200000LL },
+                { 13u, 0u, -200000LL },
+                { 14u, 0u,  200000LL }
             };
             alignas(16) uint8_t cs_src[0xB8]{};
             alignas(16) uint8_t cs_dst[0xB8]{};
@@ -4136,7 +4050,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             *reinterpret_cast<uint64_t*>(cs_src + 0x48 + 0x10) = 7ULL;
             *reinterpret_cast<uint64_t*>(cs_src + 0x48 + 0x18) = 15ULL;
 
-            // 1 child in src to verify child recursion when depth=2, keep_child_depth=0
             alignas(16) uint8_t fake_csrc[0xC8]{};
             *reinterpret_cast<int32_t*>(fake_csrc + 0xBC) = 5;
             uint8_t* src_children[1]{ fake_csrc };
@@ -4160,12 +4073,9 @@ bool RunJzmcAccelUnitTests() noexcept {
                 (s_str_calls == 1 && std::strcmp(s_str_last, "cs_name") == 0) &&
                 (s_cs_rsz_calls == 1 && s_bd_calls == 1 && s_bd_last_depth == 1 && s_cs_child_arr[0] == s_mock_child);
 
-            // Fallback cases: dst->size != 0 must delegate to orig!
             DetourModifierCopyScaled(cs_dst, cs_src, 0, 0u, 120000LL, 50000LL);
-            // scale_pos==100000 && scale_neg==100000 must delegate to orig!
             cdm->size = 0;
             DetourModifierCopyScaled(cs_dst, cs_src, 0, 0u, 100000LL, 100000LL);
-            // Unsorted src must delegate to orig!
             ModEntry unsort_src[2] = { { 20u, 0u, 100LL }, { 10u, 0u, 200LL } };
             csm->data = unsort_src;
             csm->size = 2;
@@ -4188,11 +4098,10 @@ bool RunJzmcAccelUnitTests() noexcept {
         g_orig_mod_copy_scaled    = saved_cs_orig;
         g_e6_mod_breakdown_ready  = saved_bd_rdy;
 
-        // Test 5: DetourModifierAddSingle fastpath + in-place insert & update
-        ModEntry sgl_new{ 4u, 0u, 123456LL }; // fl=0x01 (id=4 -> 4%3==1 -> fl=0x01)
+        ModEntry sgl_new{ 4u, 0u, 123456LL };
         *reinterpret_cast<uint32_t*>(dst_buf + 0xA8) = 0x03u;
         DetourModifierAddSingle(dst_buf, &sgl_new, 100000LL);
-        DetourModifierAddSingle(dst_buf, &sgl_new, 50000LL); // +61728 = 185184
+        DetourModifierAddSingle(dst_buf, &sgl_new, 50000LL);
         if (dm->size != 7 || dm->data[2].id != 4u || dm->data[2].val != 185184LL) {
             free_mod(dst_buf);
             free_mod(alias_wrap + 0x10);
@@ -4206,12 +4115,7 @@ bool RunJzmcAccelUnitTests() noexcept {
         g_e5_mod_add_batch_enabled = prev_e5_en;
     }
 
-    // SSE2 row packer & trade bitmatrix unit tests:
-    //  - Exhaustive SSE2 Pack4Int64PosSse2 edge cases
-    //  - SWAR 8x8 Transpose + BuildTradeTiBitmatrixFast parity vs scalar reference (including n=513)
-    //  - QueryTradeCountryCanon full_canon == true when rels[0]==nullptr (REB) && rels[c_idx]==nullptr (self)
     {
-        // E6-2a: Exhaustive int64_t > 0 edge values
         const int64_t edge_vals[16] = {
             0LL, 1LL, -1LL, INT64_MAX,
             INT64_MIN, INT64_MIN + 1LL, 0x100000000LL, -0x100000000LL,
@@ -4228,7 +4132,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             if (got != exp) return false;
         }
 
-        // E6-2b: Full BuildTradeTiBitmatrixFast vs scalar reference across non-multiple-of-64 sizes including n=513
         const uint32_t test_ns[] = { 1u, 7u, 8u, 9u, 63u, 64u, 65u, 513u };
         uint64_t rng = 0xD1B54A32D192ED03ULL;
         auto next_u64 = [&]() noexcept -> uint64_t {
@@ -4246,16 +4149,16 @@ bool RunJzmcAccelUnitTests() noexcept {
 
             for (uint32_t o = 0u; o < n; ++o) {
                 if ((o % 37u) == 13u) {
-                    all_ptrs[o] = nullptr; // test null country pointer
+                    all_ptrs[o] = nullptr;
                     continue;
                 }
                 ctry_objs[o].assign(0x110u, 0u);
-                const uint32_t cnt = ((o % 29u) == 5u) ? (n / 2u) : n; // test partial o_ti_cnt < n
+                const uint32_t cnt = ((o % 29u) == 5u) ? (n / 2u) : n;
                 ti_vecs[o].resize(cnt, 0LL);
                 for (uint32_t c = 0u; c < cnt; ++c) {
                     const uint64_t r = next_u64();
                     if ((c % 19u) == 0u) {
-                        ti_vecs[o][c] = 0LL; // guarantee some all-zero destination columns!
+                        ti_vecs[o][c] = 0LL;
                     } else if ((r & 7u) == 0u) {
                         ti_vecs[o][c] = edge_vals[(r >> 3u) & 15u];
                     } else if ((r & 3u) == 1u) {
@@ -4297,7 +4200,6 @@ bool RunJzmcAccelUnitTests() noexcept {
             }
         }
 
-        // E6-3: QueryTradeCountryCanon full_canon == true when rels[0]==nullptr (REB) && rels[c_idx]==nullptr (self)!
         {
             uint32_t t2i[4]{ 0u, 1u, 2u, 3u };
             alignas(16) uint8_t c1[0x20]{};
@@ -4307,15 +4209,14 @@ bool RunJzmcAccelUnitTests() noexcept {
             alignas(16) uint8_t r2[0x200]{}, r3[0x200]{};
             *reinterpret_cast<uint32_t*>(r2 + 0x50) = 2u; *reinterpret_cast<uint8_t**>(r2 + 0x1F0) = dip;
             *reinterpret_cast<uint32_t*>(r3 + 0x50) = 3u; *reinterpret_cast<uint8_t**>(r3 + 0x1F0) = dip;
-            const uint8_t* rels[4]{ nullptr, nullptr, r2, r3 }; // REB=null, self(1)=null, 2&3=canon
+            const uint8_t* rels[4]{ nullptr, nullptr, r2, r3 };
             OnJzmcSessionReset();
             const TradeCanonInfo ci = QueryTradeCountryCanon(
                 1, 1u, dip, rels, 4, t2i, g_session_epoch.load(std::memory_order_acquire));
             if (!ci.dip_ok || !ci.full_canon || ci.canon_lo != 0 || ci.canon_hi != 4 || ci.skip_self) {
                 return false;
             }
-            // Also verify non-null non-canonical entry STILL sets full_canon = false!
-            *reinterpret_cast<uint32_t*>(r3 + 0x50) = 2u; // mismatch: r_idx=2 != k=3
+            *reinterpret_cast<uint32_t*>(r3 + 0x50) = 2u;
             OnJzmcSessionReset();
             const TradeCanonInfo ci_bad = QueryTradeCountryCanon(
                 1, 1u, dip, rels, 4, t2i, g_session_epoch.load(std::memory_order_acquire));
@@ -4331,4 +4232,4 @@ bool RunJzmcAccelUnitTests() noexcept {
     return true;
 }
 
-} // namespace hoi4_accel
+}

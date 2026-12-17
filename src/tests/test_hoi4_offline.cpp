@@ -133,7 +133,6 @@ bool RunFrameGovernorPureTest() {
         return false;
     }
 
-    // Verify 60 FPS (16ms) foreground Speed-5 cap is honored (not erroneously clamped to 33ms/30 FPS)
     ckit::frame::GovernorCore gov60;
     ckit::frame::GovernorPolicy pol60{};
     pol60.fg_speed5_decouple  = true;
@@ -166,14 +165,12 @@ bool RunStartupAccelUnitTest() {
 }
 
 bool RunBatch1LockContentionUnitTest() {
-    // 1. ThreadPoolConfig default spin-hold is disabled (0)
     hoi4_tp::ThreadPoolConfig tp_def{};
     if (tp_def.worker_spin_hold_us != 0u) {
         printf("[FAIL] ThreadPoolConfig::worker_spin_hold_us default must be 0\n");
         return false;
     }
 
-    // 2. LptSchedContext & SimAccelConfig default StaticShadowSteal enabled
     hoi4_sim::LptSchedContext lpt_def{};
     hoi4_sim::SimAccelConfig sim_def{};
     if (!lpt_def.static_shadow_steal || !sim_def.lpt_static_shadow_steal) {
@@ -181,14 +178,13 @@ bool RunBatch1LockContentionUnitTest() {
         return false;
     }
 
-    // 3. OnlineTierSpeedModel 64B cache-line isolation & EWMA convergence
     algo_core::OnlineTierSpeedModel model;
     if (model.SpeedQ8(algo_core::CoreTier::PPhysPrimary) != 256u) {
         printf("[FAIL] OnlineTierSpeedModel PPhysPrimary baseline must be 256\n");
         return false;
     }
     for (int i = 0; i < 64; ++i) {
-        model.Observe(algo_core::CoreTier::ECoreL3, 10000ULL, 20000ULL); // 0.5x => Q8 = 128
+        model.Observe(algo_core::CoreTier::ECoreL3, 10000ULL, 20000ULL);
     }
     const uint32_t e_q8 = model.SpeedQ8(algo_core::CoreTier::ECoreL3);
     if (e_q8 < 120u || e_q8 > 140u || model.ObservationCount(algo_core::CoreTier::ECoreL3) != 64u) {
@@ -197,7 +193,6 @@ bool RunBatch1LockContentionUnitTest() {
         return false;
     }
 
-    // 4. WaitByteRangeV2 bounded escalation (Sleep(0)->Sleep(1)) + batched yield counter
     volatile uint8_t state = 0u;
     std::atomic<uint64_t> fast_hits{0u};
     std::atomic<uint64_t> spin_hits{0u};
@@ -213,7 +208,6 @@ bool RunBatch1LockContentionUnitTest() {
         return false;
     }
 
-    // 5. VfsDirectoryIndex cache-line separated state/stats sanity
     ckit::vfs::VfsDirectoryIndex vfs_idx;
     vfs_idx.freeze();
     if (!vfs_idx.is_frozen()) {
@@ -599,20 +593,19 @@ bool RunCombinatorialAlgoCoreUnitTests() {
         }
     }
 
-    // Synthetic 2-theater rail CSR: cycle {0,1,2,3} joined via articulation hub 3 -> bridge (3,4) -> cycle {4,5,6,7} + pendant 8
     {
         constexpr int32_t kN = 9;
         const int32_t row_ptr[kN + 1] = { 0, 2, 4, 6, 9, 12, 14, 16, 19, 20 };
         const int32_t col_idx[20] = {
-            1, 3,       // 0
-            0, 2,       // 1
-            1, 3,       // 2
-            0, 2, 4,    // 3 (articulation hub)
-            3, 5, 7,    // 4 (articulation hub)
-            4, 6,       // 5
-            5, 7,       // 6
-            4, 6, 8,    // 7 (articulation to pendant 8)
-            7           // 8 (pendant spur)
+            1, 3,
+            0, 2,
+            1, 3,
+            0, 2, 4,
+            3, 5, 7,
+            4, 6,
+            5, 7,
+            4, 6, 8,
+            7
         };
 
         algo_core::BlockCutTree<> bct;
@@ -709,7 +702,7 @@ bool RunPhysfsSpoolHandleApiUnitTest() {
     return true;
 }
 
-} // namespace
+}
 
 int main(int argc, char** argv) {
     printf("=== %s v%s Offline Verification Suite ===\n",
@@ -757,19 +750,13 @@ int main(int argc, char** argv) {
     }
     printf("[PASS] Module F Render2dTree / EntityQuadTree / Decision Bucket / Overlay unit tests\n");
 
-    // Red-Team Regression Suite (P0-1, P1-1, P1-2, P1-3)
     {
-        // P0-1: WakeWorkerSlotsBounded Pass 2 MUST wake a slot whose state flipped 0 -> 1
-        // between Pass 1 and Pass 2 (prevents missed-wakeup deadlock), while still skipping state == 2.
         constexpr int32_t kSlots = 4;
         alignas(64) static uint8_t s_rt_slots[kSlots * 0xA0]{};
         static int32_t s_rt_woke[8]{};
         static int32_t s_rt_woke_cnt = 0;
         std::memset(s_rt_slots, 0, sizeof(s_rt_slots));
         s_rt_woke_cnt = 0;
-        // Initial states: slot0=0 (ACTIVE), slot1=1 (SLEEPING), slot2=2 (NOTIFIED), slot3=2 (NOTIFIED).
-        // Pass 1 skips slot0 (state==0), then wakes slot1 (state==1). Inside wake(slot1), slot0 races 0 -> 1.
-        // Pass 2 must catch slot0 (state==1 != 2) and wake it!
         s_rt_slots[0 * 0xA0 + 0x98] = 0u;
         s_rt_slots[1 * 0xA0 + 0x98] = 1u;
         s_rt_slots[2 * 0xA0 + 0x98] = 2u;
@@ -777,7 +764,7 @@ int main(int argc, char** argv) {
         auto toctou_wake = +[](void* slot_raw) {
             auto* slot = reinterpret_cast<uint8_t*>(slot_raw);
             const int32_t idx = static_cast<int32_t>((slot - s_rt_slots) / 0xA0);
-            slot[0x98] = 2u; // Vanilla WorkerSlot::Wake sets NOTIFIED (2)
+            slot[0x98] = 2u;
             if (s_rt_woke_cnt < 8) s_rt_woke[s_rt_woke_cnt++] = idx;
             if (idx == 1) {
                 // Simulate TOCTOU race: slot 0 transitioned ACTIVE(0) -> SLEEPING(1) after Pass 1 inspected it!
@@ -791,13 +778,11 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // P1-1: Intra-hour / Day-0 paused naval port build & destroy parity in DetourFindNavalPath
         if (!hoi4_sim::RunIntraHourNavalPortParityTest()) {
             printf("[FAIL] P1-1 intra-hour naval port reachability parity test failed!\n");
             return 1;
         }
 
-        // P1-2: CalcAirScore wing term overflow guard — stat=100000000, cnt=1000000 MUST take exact wrapped path
         {
             const int64_t stat = 100000000LL;
             const int64_t cnt  = 1000000LL;
@@ -816,7 +801,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // P1-3: Same-address CGameState save-reload lifecycle reset + sparse-retain drain & set_gen invalidation
         if (!hoi4_sim::RunSameAddressReloadLifecycleTest()) {
             printf("[FAIL] P1-3 same-address reload / sparse-retain session reset test failed!\n");
             return 1;
@@ -825,7 +809,6 @@ int main(int argc, char** argv) {
         printf("[PASS] Red-Team regression tests (P0-1 TOCTOU Pass-2 wake, P1-1 intra-hour naval port, P1-2 CalcAirScore overflow guard, P1-3 same-address reload & sparse-retain drain)\n");
     }
 
-    // Bug #2 & Bug #3 Regression Unit Tests
     {
         if (!hoi4_save::RunSaveSpoolBarrierUnitTest()) {
             printf("[FAIL] Bug #2 FlushSaveSpoolBarrier async drain unit test failed!\n");
@@ -842,9 +825,7 @@ int main(int argc, char** argv) {
         printf("[PASS] Bug #3 Bool-Trigger L2 JIT child_fp ABA shield (changed child ptr/vtable/payload/bad-ptr bypass)\n");
     }
 
-    // Verify sig_engine Normalized Body & Struct-Displacement Contract auto-sleep invariants
     {
-        // Function A: mov rbx,[r8+0xB0]; movsxd rax,[r8+0xBC]; call +0x1234; cmp ebx,0x4E; ret
         static constexpr uint8_t kFnBase[] = {
             0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
             0x49, 0x63, 0x80, 0xBC, 0x00, 0x00, 0x00,
@@ -852,7 +833,6 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4E,
             0xC3
         };
-        // Function B: relocated CALL target (+0x5678) -> MUST match BOTH disp_hash & body_hash!
         static constexpr uint8_t kFnReloc[] = {
             0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
             0x49, 0x63, 0x80, 0xBC, 0x00, 0x00, 0x00,
@@ -860,7 +840,6 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4E,
             0xC3
         };
-        // Function C: struct field shifted +8 (0xB0->0xB8, 0xBC->0xC4) -> MUST fail contract!
         static constexpr uint8_t kFnShift[] = {
             0x49, 0x8B, 0x98, 0xB8, 0x00, 0x00, 0x00,
             0x49, 0x63, 0x80, 0xC4, 0x00, 0x00, 0x00,
@@ -868,7 +847,6 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4E,
             0xC3
         };
-        // Function D: loop stat count shifted (0x4E->0x4F) -> MUST fail contract!
         static constexpr uint8_t kFnStat[] = {
             0x49, 0x8B, 0x98, 0xB0, 0x00, 0x00, 0x00,
             0x49, 0x63, 0x80, 0xBC, 0x00, 0x00, 0x00,
@@ -876,8 +854,6 @@ int main(int argc, char** argv) {
             0x83, 0xFB, 0x4F,
             0xC3
         };
-        // Function E/F: mid-function single-byte 0xCC (__debugbreak assert!) BEFORE shifted struct offset
-        // Regression test from HOI4 1.20.3 Delete2DObject: must NOT stop hashing at single 0xCC!
         static constexpr uint8_t kFnAssertBase[] = {
             0x48, 0x83, 0xEC, 0x20, 0xCC,
             0x48, 0x8B, 0x87, 0x10, 0x01, 0x00, 0x00,
@@ -2731,7 +2707,6 @@ int main(int argc, char** argv) {
                    err, dirs_before, vfs.CachedDirCount());
             return 7;
         }
-        // 4. Dynamic flagfiles .dds must ALWAYS be bypassed even when allow_readonly_dds=true
         std::wstring flag_dds = dlc_dir + L"flagfiles_0.dds";
         if (vfs.TryNegativeOpenW(flag_dds.c_str(), err)) {
             printf("[FAIL] TryNegativeOpenW failed to bypass flagfiles_0.dds\n");
@@ -2813,7 +2788,6 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer stall retransmit expected budget 8\n");
             return 9;
         }
-        // Second stall round -> 8 (floor), third round -> 0 (max_retransmit_rounds=2 cap!)
         if (ctrl.CheckStallRetransmit(k1, 0, 10, 4, 200, 23.0) != 8u ||
             ctrl.CheckStallRetransmit(k1, 0, 10, 4, 200, 35.0) != 0u) {
             printf("[FAIL] MpTransfer max_retransmit_rounds cap failed\n");
@@ -2835,17 +2809,16 @@ int main(int argc, char** argv) {
                    burst0, burst1, burst2, floor_g);
             return 9;
         }
-        // Verify 64-slot pipelined RTT ring resists last_dispatch aliasing & 8-phase ProbeBW Drain rotates.
         ctrl.OnChunkDispatched(k2, 0, 100.000);
-        ctrl.OnChunkDispatched(k2, 1, 100.090); // newer chunk dispatched right before chunk 0 ACK arrives
+        ctrl.OnChunkDispatched(k2, 1, 100.090);
         bool done_k2 = false;
-        ctrl.OnAckProgress(k2, 1, 300, 100.100, done_k2, 0); // true RTT of chunk 0 = 100 ms (NOT 10 ms!)
+        ctrl.OnAckProgress(k2, 1, 300, 100.100, done_k2, 0);
         const double rtt_k2 = ctrl.GetSlotMinRtt(k2);
         if (rtt_k2 < 0.080 || rtt_k2 > 0.120) {
             printf("[FAIL] MpTransfer pipelined RTT ring aliased (got %.4fs, expected ~0.100s)\n", rtt_k2);
             return 9;
         }
-        (void)ctrl.AcquirePacingBudget(k2, 10, 8u, 100.110); // 1 min_rtt after 100.000 -> advances ProbeBW cycle to Drain (1)
+        (void)ctrl.AcquirePacingBudget(k2, 10, 8u, 100.110);
         const uint8_t ph = ctrl.GetSlotGainPhase(k2);
         if (ph != 1u) {
             printf("[FAIL] MpTransfer ProbeBW Drain rotation expected phase 1, got %u\n", ph);

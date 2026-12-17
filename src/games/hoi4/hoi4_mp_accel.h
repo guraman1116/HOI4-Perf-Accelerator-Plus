@@ -8,12 +8,12 @@ using MpActivityCallback = void(*)() noexcept;
 
 struct MpAccelConfig {
     bool               enabled                = true;
-    uint32_t           max_in_flight_chunks   = 48u;  // 48 * 16 KB = 768 KB raw (~1.0 MB wire, 6x vanilla cap 8)
-    uint32_t           init_in_flight_chunks  = 32u;  // 32 * 16 KB = 512 KB raw initial burst
+    uint32_t           max_in_flight_chunks   = 48u;
+    uint32_t           init_in_flight_chunks  = 32u;
     bool               immediate_ack_refill   = true;
     bool               bbr_pacing             = true;
     double             retransmit_timeout_sec = 10.0;
-    uint32_t           max_retransmit_rounds  = 8u;   // Cap retransmit rounds so dead peers disconnect cleanly
+    uint32_t           max_retransmit_rounds  = 8u;
     MpActivityCallback mp_activity_cb         = nullptr;
 };
 
@@ -116,4 +116,4 @@ bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg);
 void ShutdownMpAccel();
 MpAccelStats GetMpAccelStats();
 
-} // namespace hoi4_mp
+}

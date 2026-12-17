@@ -36,7 +36,6 @@ std::atomic<bool>     g_speed5_active{false};
 std::atomic<uint64_t> g_last_render_bits{0};
 std::atomic<uint64_t> g_last_mp_xfer_tick_ms{0};
 
-// Tick cadence tracking & per-frame ScriptedGUI/GMap/Anim/Render lockstep sync (main thread only)
 double g_prev_tick_start_ms     = 0.0;
 double g_prev_tick_end_ms       = 0.0;
 double g_ema_period_ms          = 300.0;
@@ -102,10 +101,6 @@ inline bool ShouldSkipVisualFrame(double now_ms, bool& out_is_bg) noexcept {
     return false;
 }
 
-// CScriptedWindowManager::v[7] ("scripted_gui.window") — pure UI visibility/dirty evaluation.
-// Executes inside CInGameIdler::v[4] BEFORE CGraphicalMap::Update, so this hook evaluates and
-// latches the frame's skip decision for lockstep downstream stages. Skipping leaves [this+0x68]
-// stale so the next unskipped frame automatically sets bDirty=1 with zero lost updates.
 void __fastcall DetourScriptedWindowMgrUpdate(void* mgr) {
     g_scripted_gui_calls.fetch_add(1, std::memory_order_relaxed);
     const double now_ms = g_gov.NowMs();
@@ -131,10 +126,6 @@ void __fastcall DetourScriptedWindowMgrUpdate(void* mgr) {
     g_last_sgui_update_ms = now_ms;
 }
 
-// CGraphicalMap::Update — runs map visual update + frustum cull worker dispatch.
-// Synchronizing this with FrameGovernor ensures skipped Speed-5 frames skip scripted GUI,
-// map visual update, entity anim, and Render() in 1:1 lockstep while accumulating dt cleanly
-// onto the next rendered frame (0ms wake on any mouse/key input).
 void __fastcall DetourGraphicalMapUpdate(void* gmap, void* camera, float dt, void* idler, uint8_t flag) {
     g_gmap_calls.fetch_add(1, std::memory_order_relaxed);
     const double now_ms = g_gov.NowMs();
@@ -167,7 +158,6 @@ void __fastcall DetourGraphicalMapUpdate(void* gmap, void* camera, float dt, voi
     g_orig_gmap_update(gmap, camera, use_dt, idler, flag);
 }
 
-// CEntityAnim::Update (0x002B6AC0) — drives 0x22F5370 (Main#2 1.81s, 3D attachment animation).
 void __fastcall DetourEntityAnimUpdate(void* gmap, float dt) {
     if (g_gmap_hooked && g_skip_render_this_frame) {
         g_accum_anim_dt += dt;
@@ -212,7 +202,6 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
     bool skip_vsync = false;
     if (d3d_dev && g_off_present_vsync != 0) {
         if (IsMpTransferRecentlyActive()) {
-            // Uncap 60 Hz VSync during MP save transfer/hotjoin so CTransfer pumps chunks at full wire rate!
             skip_vsync = true;
         } else if (g_cfg.startup_skip_vsync && !g_seen_first_tick.load(std::memory_order_relaxed)) {
             skip_vsync = true;
@@ -239,7 +228,7 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
     return g_orig_present(d3d_dev);
 }
 
-} // namespace
+}
 
 bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     g_cfg = cfg;
@@ -359,8 +348,6 @@ void NotifyHourlyTick(double start_ms, double end_ms) noexcept {
             g_ema_period_ms = g_ema_period_ms * 0.75 + period_ms * 0.25;
         }
 
-        // Speed 4 is capped at ~200ms/hour (5 ticks/sec). Speed 5 is uncapped
-        // either rolling period < 170ms/hr, OR late-game CPU-bound ticks with high duty cycle.
         const bool fast_now = (g_ema_period_ms < 170.0) || (work_ms >= 45.0 && gap_ms <= 35.0);
         if (fast_now) {
             if (g_fast_streak < 8) ++g_fast_streak;
@@ -408,4 +395,4 @@ FrameGovStats GetFrameGovStats() {
     return st;
 }
 
-} // namespace hoi4_frame
+}
