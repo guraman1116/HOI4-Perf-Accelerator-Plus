@@ -198,6 +198,7 @@ bool RunSaveSpoolBarrierUnitTest() {
     static constexpr char kExpected[] = "HOI4txt\n# async_save_spool quit barrier integrity payload\n";
     constexpr size_t kExpectedLen = sizeof(kExpected) - 1u;
 
+    const auto st0 = g_spool.Stats();
     const auto stats_before = GetSaveAccelStats();
     void* h = g_spool.OpenSpoolHandle(tmp_dir_utf8.c_str(), rel_name.c_str());
     if (!h || !IsSpoolHandle(h)) return false;
@@ -214,9 +215,15 @@ bool RunSaveSpoolBarrierUnitTest() {
         return false;
     }
 
+    const auto st_mid = g_spool.Stats();
+    const bool accounting_ok =
+        (st_mid.pending_commits >= 1u && st_mid.pending_commits < 0x80000000u) ||
+        (st_mid.commits_completed >= st0.commits_completed + 1u);
+
     FlushSaveSpoolBarrier();
 
-    const bool pending_zero = !g_spool.HasPendingCommits();
+    const auto st_end = g_spool.Stats();
+    const bool pending_zero = !g_spool.HasPendingCommits() && (st_end.pending_commits == 0u);
     const auto stats_after  = GetSaveAccelStats();
 
     bool file_ok = false;
@@ -234,7 +241,9 @@ bool RunSaveSpoolBarrierUnitTest() {
     }
     DeleteFileW(target_path.c_str());
 
-    return pending_zero &&
+    return accounting_ok &&
+           pending_zero &&
+           st_end.sync_fallbacks == st0.sync_fallbacks &&
            stats_after.commits_submitted >= stats_before.commits_submitted + 1u &&
            stats_after.commits_completed >= stats_before.commits_completed + 1u &&
            stats_after.commits_failed == stats_before.commits_failed &&
