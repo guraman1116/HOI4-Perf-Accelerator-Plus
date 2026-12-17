@@ -7,13 +7,13 @@
 //   test_hoi4_offline.exe --dump-contracts <path/to/hoi4.exe> <out_header.h>
 // Format: X(name, rva_field, near_field, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)
 #define HOI4_BODY_CONTRACT_SLOTS(X) \
-    X("ingame_idler_rndr", rva_ingame_idler_rndr, near_ingame_idler_rndr, 0x61A24C69C3A13F68ULL, 0x0000000000000000ULL, 0x4536C1BADE989D34ULL, 0x418C7B1A70CEC028ULL) \
+    X("ingame_idler_rndr", rva_ingame_idler_rndr, near_ingame_idler_rndr, 0xB9637E2C06A19DB5ULL, 0x61A24C69C3A13F68ULL, 0x4536C1BADE989D34ULL, 0x418C7B1A70CEC028ULL) \
     X("var_map_find", rva_var_map_find, near_var_map_find, 0xF40E1A6973EB2C16ULL, 0x0000000000000000ULL, 0x8153D72F9967B624ULL, 0x0000000000000000ULL) \
     X("supply_heap_sift", rva_supply_heap_sift, near_supply_heap_sift, 0x8B9BB71FE60B0AD1ULL, 0x0000000000000000ULL, 0x12029FE5AE1F1DD8ULL, 0x0000000000000000ULL) \
     X("strategic_air_upd", rva_strategic_air_upd, near_strategic_air_upd, 0x02ECA1550C2ACA50ULL, 0x0000000000000000ULL, 0xD47A23EC828B6105ULL, 0x0000000000000000ULL) \
     X("supply_heap_sift2", rva_supply_heap_sift2, near_supply_heap_sift2, 0x8B9BB71FE60B0AD1ULL, 0x0000000000000000ULL, 0x12029FE5AE1F1DD8ULL, 0x0000000000000000ULL) \
     X("sparse_remove_all", rva_sparse_remove_all, near_sparse_remove_all, 0x3C6BA83CA0E04B18ULL, 0x0000000000000000ULL, 0x93BBC03884308BBFULL, 0x0000000000000000ULL) \
-    X("varmap_get_or_ins", rva_varmap_get_or_ins, near_varmap_get_or_ins, 0x62194BB21E0BA6B7ULL, 0xDAEA8CED286981C7ULL, 0x70E1A4B69E806F53ULL, 0xB364698188558E39ULL) \
+    X("varmap_get_or_ins", rva_varmap_get_or_ins, near_varmap_get_or_ins, 0x740B3E93A108C332ULL, 0x62194BB21E0BA6B7ULL, 0xB364698188558E39ULL, 0x70E1A4B69E806F53ULL) \
     X("tag_get_index", rva_tag_get_index, near_tag_get_index, 0xB7AE5D9341FC605FULL, 0x65EB4CBCC6C4A7D6ULL, 0xB99129B276B0FB4BULL, 0xCD329545FF305F6FULL) \
     X("tag_get_country", rva_tag_get_country, near_tag_get_country, 0x74C3A065030A0C0FULL, 0x0E9E25524E1BEA2CULL, 0xF4AE51076203E4A2ULL, 0xCD76E2145B800962ULL) \
     X("tag_get_country2", rva_tag_get_country2, near_tag_get_country2, 0x5A4DC935CDED7954ULL, 0x0E9E25524E1BEA2CULL, 0x55B9F00C26FAA4F2ULL, 0x3F0C8BEB60FFE0E6ULL) \
@@ -41,7 +41,7 @@
     X("has_active_res", rva_has_active_res, near_has_active_res, 0x27BD5548CFF4FA2DULL, 0x0000000000000000ULL, 0x158BFA9B2CB981BCULL, 0x0000000000000000ULL) \
     X("find_state_path", rva_find_state_path, near_find_state_path, 0x83F4E446923539A5ULL, 0x279BBB68FD2FCF00ULL, 0xB43F368603DA5693ULL, 0x5E1A7D14D4EA518BULL) \
     X("find_war_overlord", rva_find_war_overlord, near_find_war_overlord, 0x3527A57E9D5A24CDULL, 0x0000000000000000ULL, 0x57E56B0B30C5A18FULL, 0x0000000000000000ULL) \
-    X("find_ally_overlord", rva_find_ally_overlord, near_find_ally_overlord, 0x37A8F7199097FEDDULL, 0xBAC8382C9996A348ULL, 0x450C2285D7078AF8ULL, 0x4317904B20047991ULL) \
+    X("find_ally_overlord", rva_find_ally_overlord, near_find_ally_overlord, 0x3527A57E9D5A24CDULL, 0x37A8F7199097FEDDULL, 0x4317904B20047991ULL, 0x450C2285D7078AF8ULL) \
     X("supply_motor_req", rva_supply_motor_req, near_supply_motor_req, 0xC4AD5C692AD9458EULL, 0x7567851C510A20ADULL, 0xD8F3124D1BE8511FULL, 0x6ACCA7400AB14986ULL) \
     X("airbase_update", rva_airbase_update, near_airbase_update, 0x9304F05E623971A7ULL, 0x2DFC75B3DC295490ULL, 0xCABE1B468B3A8D07ULL, 0x7CFE0C06B5A6159DULL) \
     X("state_trade_sync", rva_state_trade_sync, near_state_trade_sync, 0xAEB3D8BE8F82F50CULL, 0x62A7DADB3FBB6916ULL, 0xB27800696C9E6F42ULL, 0xCDDAE54DBC0C251AULL) \
@@ -56,9 +56,9 @@
     X("and_trig_eval", rva_and_trig_eval, near_and_trig_eval, 0xB4D8CD435241C4B8ULL, 0x0000000000000000ULL, 0x32D6F5C6881DF7E7ULL, 0x0000000000000000ULL) \
     X("nor_trig_eval", rva_nor_trig_eval, near_nor_trig_eval, 0xB4D8CD435241C4B8ULL, 0x0000000000000000ULL, 0xBD447E618932318BULL, 0x0000000000000000ULL) \
     X("or_trig_eval", rva_or_trig_eval, near_or_trig_eval, 0xB4D8CD435241C4B8ULL, 0x0000000000000000ULL, 0x1E666827ECB2F25BULL, 0x0000000000000000ULL) \
-    X("get_token_str", rva_get_token_str, near_get_token_str, 0x007A7A884D377C71ULL, 0x8EA2B84C3A10518DULL, 0x48601E786F68FB32ULL, 0x226FEF385AB98410ULL) \
+    X("get_token_str", rva_get_token_str, near_get_token_str, 0xAF9F00596874E1DDULL, 0x007A7A884D377C71ULL, 0xE113DDF4D4AFE578ULL, 0x48601E786F68FB32ULL) \
     X("grow_str_table", rva_grow_str_table, near_grow_str_table, 0x32E6B15929AC1791ULL, 0xF278A7CB447F49D1ULL, 0x4E3BB1FAFCB115E6ULL, 0xD87DED8345513D99ULL) \
-    X("sup_par_reset", rva_sup_par_reset, near_sup_par_reset, 0xBDFCBB0729690C86ULL, 0x2609A649E1F2CEB8ULL, 0xD729FFB1E772A236ULL, 0x2006AE231AAFC2ACULL) \
+    X("sup_par_reset", rva_sup_par_reset, near_sup_par_reset, 0x2609A649E1F2CEB8ULL, 0xBDFCBB0729690C86ULL, 0x2006AE231AAFC2ACULL, 0xD729FFB1E772A236ULL) \
     X("sup_par_merge", rva_sup_par_merge, near_sup_par_merge, 0x0B00E89F8C44DDF2ULL, 0x0000000000000000ULL, 0x74D4618AD9715578ULL, 0x0000000000000000ULL) \
     X("has_block_order", rva_has_block_order, near_has_block_order, 0xB28DC54D910802EBULL, 0x0000000000000000ULL, 0x93241D1446FAFE9CULL, 0x0000000000000000ULL) \
     X("peace_apply_treaty", rva_peace_apply_treaty, near_peace_apply_treaty, 0xC610906BC2A35291ULL, 0x7508A4349E0B44A8ULL, 0xE4AC1461DE81E595ULL, 0xD69903F20B59C8A2ULL) \
@@ -80,14 +80,14 @@
     X("sup_unit_weight", rva_sup_unit_weight, near_sup_unit_weight, 0x3D5FF0FF7E045B82ULL, 0x0000000000000000ULL, 0x7A583995147E752EULL, 0x0000000000000000ULL) \
     X("sup_prov_collect", rva_sup_prov_collect, near_sup_prov_collect, 0x11D4D61A110A7245ULL, 0x0000000000000000ULL, 0xE1B15DBB7B74898EULL, 0x0000000000000000ULL) \
     X("air_wing_flag_sum", rva_air_wing_flag_sum, near_air_wing_flag_sum, 0x6F529003342D36F7ULL, 0x7D68FAF1C1EC560EULL, 0xB1AA310B848982E2ULL, 0x661718FBC26EEAA0ULL) \
-    X("entity_dirty_check", rva_entity_dirty_check, near_entity_dirty_check, 0x2A4387C010909D80ULL, 0x22270992D6BC475BULL, 0x3EB605F84F8AF003ULL, 0x6BC57CD260828F68ULL) \
+    X("entity_dirty_check", rva_entity_dirty_check, near_entity_dirty_check, 0x18BCDB88BE5338C6ULL, 0x2A4387C010909D80ULL, 0x1B0B09F8E1F7BB08ULL, 0x3EB605F84F8AF003ULL) \
     X("burning_toggle", rva_burning_toggle, near_burning_toggle, 0x4AE4FA2C1C4A911EULL, 0x0000000000000000ULL, 0xDA96BC748FA15D94ULL, 0x0000000000000000ULL) \
     X("varmap_get_var", rva_varmap_get_var, near_varmap_get_var, 0x3F3AB67BF82B1172ULL, 0x0000000000000000ULL, 0x0F81488A7F2AAD3DULL, 0x0000000000000000ULL) \
     X("varmap_has_var", rva_varmap_has_var, near_varmap_has_var, 0x48D84C2159D9ABF0ULL, 0x0000000000000000ULL, 0x8644B0FF2CF150CDULL, 0x0000000000000000ULL) \
     X("rh160_try_emplace", rva_rh160_try_emplace, near_rh160_try_emplace, 0x67FED10A31D395D1ULL, 0x0000000000000000ULL, 0x1E7088E44E663D02ULL, 0x0000000000000000ULL) \
     X("gmap_update", rva_gmap_update, near_gmap_update, 0x58D547745684D62FULL, 0x8322C6E67DB9044CULL, 0x0C6FD8E5F1C5D4E5ULL, 0x8F7E3B5DCA0393A2ULL) \
     X("trade_eligible_scan", rva_trade_eligible_scan, near_trade_eligible_scan, 0x18DC1225BD752CF4ULL, 0x1A5ABD33831DE558ULL, 0xDEFE11A317F17987ULL, 0x0000000000000000ULL) \
-    X("bldg_health_ratio", rva_bldg_health_ratio, near_bldg_health_ratio, 0xF41F156D86574071ULL, 0xE7BBF7307B9D4082ULL, 0xE86599B7DA4F049EULL, 0xD86484B5E82E132CULL) \
+    X("bldg_health_ratio", rva_bldg_health_ratio, near_bldg_health_ratio, 0x0D2366FAEFA6A810ULL, 0xF41F156D86574071ULL, 0xD86484B5E82E132CULL, 0xE86599B7DA4F049EULL) \
     X("entity_anim_update", rva_entity_anim_update, near_entity_anim_update, 0x07E6A8E5B14A554FULL, 0x0000000000000000ULL, 0xE9E9E12B9A518C58ULL, 0x0000000000000000ULL) \
     X("str_hashmap_find", rva_str_hashmap_find, near_str_hashmap_find, 0x672690FAAEB46135ULL, 0x0000000000000000ULL, 0xBC57A4F43C35200DULL, 0x0000000000000000ULL) \
     X("update_naval_zones", rva_update_naval_zones, near_update_naval_zones, 0x8D8009C950AEAC10ULL, 0x3993C46E8F02EB45ULL, 0xDFCD37CB910ECE40ULL, 0x821D28ECF8E1534EULL) \
@@ -109,7 +109,7 @@
     X("sv_guard_dtor", rva_sv_guard_dtor, near_sv_guard_dtor, 0x549D479DCCE72E92ULL, 0x6651CC1F4BF2F5F2ULL, 0x41601D7D28D9415EULL, 0x66A08B6D69B6EDDEULL) \
     X("decision_available", rva_decision_available, near_decision_available, 0xCA069C485D0665E2ULL, 0x4C65D47DA562D988ULL, 0x75824DB880F975F6ULL, 0xF535A65C98D25115ULL) \
     X("supply_max_prov_val", rva_supply_max_prov_val, near_supply_max_prov_val, 0xD292160D661B607FULL, 0x0000000000000000ULL, 0x529C78012B0A19A1ULL, 0x0000000000000000ULL) \
-    X("update_front_flags", rva_update_front_flags, near_update_front_flags, 0xB9AF4137CAE83577ULL, 0x49ADC7A84F90199BULL, 0x712C699B540CD7E4ULL, 0x6AC95EC52A2367E5ULL) \
+    X("update_front_flags", rva_update_front_flags, near_update_front_flags, 0x99D26652DD42EAF1ULL, 0xB9AF4137CAE83577ULL, 0x6AC95EC52A2367E5ULL, 0x712C699B540CD7E4ULL) \
     X("delete_2d_object", rva_delete_2d_object, near_delete_2d_object, 0xBD4B66BD9CCEDC70ULL, 0x0D6C5EFFA8CCFBC2ULL, 0xB668314DADB79CDFULL, 0x1AE516CF8AF04459ULL) \
     X("any_ctry_rel_state2", rva_any_ctry_rel_state2, near_any_ctry_rel_state2, 0xB2EA3C9DF14AA51BULL, 0x5328C2D3AA507839ULL, 0x96D9E8ED7B3835FBULL, 0x0B72193547A00FDAULL) \
     X("get_prov_edge_target", rva_get_prov_edge_target, near_get_prov_edge_target, 0x2C6B783302612037ULL, 0x1D4D919AA996D763ULL, 0x96B8B2C4AB4D8698ULL, 0xF91A712619A305FBULL) \
@@ -183,7 +183,7 @@
     X("parfor_ai_update_v3", rva_parfor_ai_update_v3, near_parfor_ai_update_v3, 0x0CDBF5B7E34872DCULL, 0x0000000000000000ULL, 0xE443933E4591CDA2ULL, 0x0000000000000000ULL) \
     X("lambda_ai_update_v3", rva_lambda_ai_update_v3, near_lambda_ai_update_v3, 0x2FEA861908F83F71ULL, 0x0000000000000000ULL, 0x6E721F365ED21A6DULL, 0x0000000000000000ULL) \
     X("parfor_sup_consumer", rva_parfor_sup_consumer, near_parfor_sup_consumer, 0x060BE6501A100787ULL, 0x0000000000000000ULL, 0x54C90CAA2EF7F71CULL, 0x0000000000000000ULL) \
-    X("lambda_sup_consumer", rva_lambda_sup_consumer, near_lambda_sup_consumer, 0x18E48F00C4A382FBULL, 0xDAE4A8B6C170705FULL, 0xE37895E3B10B0C63ULL, 0x76C11EC59C5EA6E4ULL) \
+    X("lambda_sup_consumer", rva_lambda_sup_consumer, near_lambda_sup_consumer, 0xDAE4A8B6C170705FULL, 0x18E48F00C4A382FBULL, 0x76C11EC59C5EA6E4ULL, 0xE37895E3B10B0C63ULL) \
     X("parfor_sup_prov", rva_parfor_sup_prov, near_parfor_sup_prov, 0x30B6F2BE5EFFD802ULL, 0x0000000000000000ULL, 0x5F184FB0BB4A62EAULL, 0x0000000000000000ULL) \
     X("lambda_sup_prov", rva_lambda_sup_prov, near_lambda_sup_prov, 0xA4385EAF6EAEBA7EULL, 0xB04F30D70DF51793ULL, 0x07AD8848B6F26F58ULL, 0x0000000000000000ULL) \
     X("parfor_sup_hub", rva_parfor_sup_hub, near_parfor_sup_hub, 0x060BE6501A100787ULL, 0x0000000000000000ULL, 0x54C90CAA2EF7F71CULL, 0x0000000000000000ULL) \
@@ -201,7 +201,7 @@
     X("tf_check_comp", rva_tf_check_comp, near_tf_check_comp, 0xE645BFD88D172089ULL, 0x8DFBBE6943D9C488ULL, 0x9F46877579AF3F4AULL, 0x9730C4F8D407889AULL) \
     X("tf_get_mod_value", rva_tf_get_mod_value, near_tf_get_mod_value, 0xDF0B4FB226EFC658ULL, 0x95D56C3F6E70FD6CULL, 0xAEE21BE8F101F36CULL, 0x904C44786AFB91B0ULL) \
     X("render_2d_tree", rva_render_2d_tree, near_render_2d_tree, 0x7D363FC409D953D3ULL, 0x87EB6A4BE0415F0FULL, 0xEF85F8D63E5459D1ULL, 0x0000000000000000ULL) \
-    X("entity_quadtree_upd", rva_entity_quadtree_upd, near_entity_quadtree_upd, 0x5AD2C61A7A03F84BULL, 0xDF8AC2AAE0FA4099ULL, 0x1925C55B9010B6B0ULL, 0x31754E65DC6425F0ULL) \
+    X("entity_quadtree_upd", rva_entity_quadtree_upd, near_entity_quadtree_upd, 0xEEA5E41232D74EBBULL, 0x5AD2C61A7A03F84BULL, 0x31754E65DC6425F0ULL, 0x1925C55B9010B6B0ULL) \
     X("decision_cat_list_upd", rva_decision_cat_list_upd, near_decision_cat_list_upd, 0x2B39EE515FA55AF0ULL, 0x0000000000000000ULL, 0xE1729E0405FA45E6ULL, 0x0000000000000000ULL) \
     X("decision_cat_alert_upd", rva_decision_cat_alert_upd, near_decision_cat_alert_upd, 0xF80151C26D392781ULL, 0x7236B697B14BF73EULL, 0x5E390A4A44087FABULL, 0xBFB7D51E4106D1C3ULL) \
     X("gather_overlay_gui", rva_gather_overlay_gui, near_gather_overlay_gui, 0x40BEFFD18F78C750ULL, 0x0000000000000000ULL, 0xB42334F201FD7B20ULL, 0x0000000000000000ULL) \
@@ -224,7 +224,7 @@
     X("naval_can_traverse", rva_naval_can_traverse, near_naval_can_trav, 0xAF90F3AF541E0156ULL, 0x0000000000000000ULL, 0x53D9BA9D4513D849ULL, 0x0000000000000000ULL) \
     X("weather_hourly_math", rva_weather_hourly_math, near_weather_hourly, 0x51D953710FD4C422ULL, 0xE473DCFCE8E046D8ULL, 0xA93F8BE4F28A0FBEULL, 0x0000000000000000ULL) \
     X("sup_lambda6", rva_sup_lambda6, near_sup_lambda6, 0xECD56DB89CEE4178ULL, 0x0000000000000000ULL, 0x5E9CB6528528783EULL, 0x0000000000000000ULL) \
-    X("sup_lambda4", rva_sup_lambda4, near_sup_lambda4, 0xB52B28AA8E687B75ULL, 0xDAE4A8B6C170705FULL, 0x61314908C8FEF17BULL, 0x76C11EC59C5EA6E4ULL) \
+    X("sup_lambda4", rva_sup_lambda4, near_sup_lambda4, 0xDAE4A8B6C170705FULL, 0xB52B28AA8E687B75ULL, 0x76C11EC59C5EA6E4ULL, 0x61314908C8FEF17BULL) \
     X("sup_lambda_rst", rva_sup_lambda_rst, near_sup_lambda_rst, 0x9F6812AD748C87B0ULL, 0x0000000000000000ULL, 0x593FBEE94C561668ULL, 0x0000000000000000ULL) \
     X("clear_scope_tree", rva_clear_scope_tree, near_clear_scope_tree, 0x8BD53FA0027AA917ULL, 0xF67F008731E6F4FFULL, 0x59C776BE64294FACULL, 0x0000000000000000ULL) \
     X("matches_ctry_tag", rva_matches_ctry_tag, near_matches_ctry_tag, 0x98D76E818F8422C2ULL, 0x0000000000000000ULL, 0xBEB2BB3DFF7EA0CFULL, 0x0000000000000000ULL) \
@@ -233,13 +233,13 @@
     X("sup_dist_fn", rva_sup_dist_fn, near_sup_dist_fn, 0x528CE3CE8E0F49F2ULL, 0x89ED5E0D6865BAC8ULL, 0x7433DD7BE86DCD42ULL, 0x628A55F86A3CB357ULL) \
     X("sup_node_stable_sort", rva_sup_node_stable_sort, near_sup_node_stable_sort, 0xC5C19811E418667AULL, 0x9472A0F80E584D3BULL, 0x5C02C0E039C0AA1FULL, 0x0000000000000000ULL) \
     X("army_member_lambda", rva_army_member_lambda, near_army_member_lambda, 0x7E3D62E19F323F13ULL, 0x0000000000000000ULL, 0x1DA8473F0B4ECABDULL, 0x0000000000000000ULL) \
-    X("strat_air_lambda", rva_strat_air_lambda, near_strat_air_lambda, 0xE1284B95AC0609FCULL, 0x78A4898F813159CDULL, 0xAB2A003DD231F6C9ULL, 0xB91B57DA1CD66B92ULL) \
+    X("strat_air_lambda", rva_strat_air_lambda, near_strat_air_lambda, 0x78A4898F813159CDULL, 0xE1284B95AC0609FCULL, 0xB91B57DA1CD66B92ULL, 0xAB2A003DD231F6C9ULL) \
     X("parfor_trade_p1", rva_parfor_trade_p1, near_parfor_trade_p1, 0x30B6F2BE5EFFD802ULL, 0x0000000000000000ULL, 0x5F184FB0BB4A62EAULL, 0x0000000000000000ULL) \
-    X("lambda_trade_p1", rva_lambda_trade_p1, near_lambda_trade_p1, 0xF69070A1D7FDE60EULL, 0x78A4898F813159CDULL, 0x1ED93676ADDE063DULL, 0xB91B57DA1CD66B92ULL) \
+    X("lambda_trade_p1", rva_lambda_trade_p1, near_lambda_trade_p1, 0x78A4898F813159CDULL, 0xF69070A1D7FDE60EULL, 0xB91B57DA1CD66B92ULL, 0x1ED93676ADDE063DULL) \
     X("find_locator_or_bone", rva_find_locator_or_bone, near_find_locator_or_bone, 0x5D6C4ABAF79C4A21ULL, 0x0000000000000000ULL, 0x114E7EA455F7F7FBULL, 0x0000000000000000ULL) \
     X("find_bone_by_name", rva_find_bone_by_name, near_find_bone_by_name, 0xB820330DC36C5850ULL, 0x0000000000000000ULL, 0xFF7C9C14FAB25305ULL, 0x0000000000000000ULL) \
-    X("land_astar", rva_land_astar, near_land_astar, 0x86C4F02EC380A169ULL, 0x8F9541D05FAF7BACULL, 0x7B6A2C00AAA18441ULL, 0x1F98848C849CC396ULL) \
-    X("army_calc_org_regain", rva_army_calc_org_regain, near_army_calc_org_regain, 0xD3B58724B5B02832ULL, 0x6DFEE4972873C3A9ULL, 0x8DA505D66E97E4BAULL, 0x4C2F840466563345ULL) \
+    X("land_astar", rva_land_astar, near_land_astar, 0x44D9D9DD6D315D94ULL, 0x9E0F25F0369516EAULL, 0x4887AEF620FF8823ULL, 0x7B6A2C00AAA18441ULL) \
+    X("army_calc_org_regain", rva_army_calc_org_regain, near_army_calc_org_regain, 0x9A8D17597E9531DCULL, 0xD3B58724B5B02832ULL, 0x8DA505D66E97E4BAULL, 0x4C2F840466563345ULL) \
     X("frontline_dbg_fn", rva_frontline_dbg_fn, near_frontline_dbg_fn, 0x036E1FF3C015A53FULL, 0x617472D019B37DDCULL, 0x38169C8CEA54D618ULL, 0x00227C8E83A645CBULL) \
     X("refptr_get_mut", rva_refptr_get_mut, near_refptr_get_mut, 0xC1523B9FCAE1F932ULL, 0x1FE611A58BB39979ULL, 0xE50FE23ABB336344ULL, 0x0DF024E99794A4E5ULL) \
     X("refptr_get_const", rva_refptr_get_const, near_refptr_get_const, 0x75E356505DF5BD10ULL, 0x1FE611A58BB39979ULL, 0xADE543A6A0F62E49ULL, 0xC9877B2FFEA1FEF1ULL) \
@@ -254,7 +254,7 @@
     X("supply_flow_collect", rva_supply_flow_collect, near_supply_flow_collect, 0xE4C48E13968F925FULL, 0x0000000000000000ULL, 0x03919DF9217A54FDULL, 0x0000000000000000ULL) \
     X("arena_alloc40_zero", rva_arena_alloc40_zero, near_arena_alloc40_zero, 0x91F4746CF5957235ULL, 0x37563FE57C0C694DULL, 0xC90AF52ADC22AB85ULL, 0x68018DFFAC84FB12ULL) \
     X("worker_wake", rva_worker_wake, near_worker_wake, 0x2F1C7E96C37047EAULL, 0x0000000000000000ULL, 0x22B9101EF33BDD6CULL, 0x0000000000000000ULL) \
-    X("sup_lambda_sort", rva_sup_lambda_sort, near_sup_lambda_sort, 0x6B864B566F3132B0ULL, 0x78A4898F813159CDULL, 0xF21AD93CF7691D77ULL, 0xB91B57DA1CD66B92ULL) \
+    X("sup_lambda_sort", rva_sup_lambda_sort, near_sup_lambda_sort, 0x78A4898F813159CDULL, 0x6B864B566F3132B0ULL, 0xB91B57DA1CD66B92ULL, 0xF21AD93CF7691D77ULL) \
     X("sup_lambda_ctry_prov", rva_sup_lambda_ctry_prov, near_sup_lambda_ctry_prov, 0x8E86FF1075E606F6ULL, 0x0000000000000000ULL, 0x8ACD1530F6DA7BA4ULL, 0x0000000000000000ULL) \
     X("sup_lambda_ctry_upd", rva_sup_lambda_ctry_upd, near_sup_lambda_ctry_upd, 0x37B7622E6B4A5563ULL, 0x0000000000000000ULL, 0x818CCD780815A068ULL, 0x0000000000000000ULL) \
     X("sup_lambda_prov_mod", rva_sup_lambda_prov_mod, near_sup_lambda_prov_mod, 0xA4385EAF6EAEBA7EULL, 0xB04F30D70DF51793ULL, 0x07AD8848B6F26F58ULL, 0x0000000000000000ULL) \
