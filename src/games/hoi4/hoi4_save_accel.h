@@ -22,12 +22,10 @@ struct SaveAccelStats {
     uint64_t last_disk_commit_us = 0u;
 };
 
-// Matches safe relative save paths under "save games/" ending in ".hoi4" or ".tmp".
 bool IsLocalHoi4SavePath(const char* fname) noexcept;
 
 bool IsSpoolHandle(const void* file) noexcept;
 
-// Call inside BeginHookBatch()..EndHookBatch() (safe under DllMain Loader Lock; spawns zero threads).
 bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg);
 
 void FlushSaveSpoolBarrier() noexcept;
@@ -42,4 +40,4 @@ bool VerifySaveQuitBarrierTargetsOffline(uintptr_t host_base,
 
 bool RunSaveSpoolBarrierUnitTest();
 
-} // namespace hoi4_save
+}

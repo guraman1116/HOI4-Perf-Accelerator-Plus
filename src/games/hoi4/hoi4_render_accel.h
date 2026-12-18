@@ -4,7 +4,7 @@
 
 namespace hoi4_sigs {
 struct ResolvedSigs;
-} // namespace hoi4_sigs
+}
 
 namespace hoi4_accel {
 
@@ -34,4 +34,4 @@ void GetRenderAccelStats(RenderAccelStats& out) noexcept;
 
 bool RunRenderAccelUnitTests() noexcept;
 
-} // namespace hoi4_accel
+}

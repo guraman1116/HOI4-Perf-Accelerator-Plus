@@ -39,6 +39,8 @@ using FnPhysfsOpenAppend  = void*(__fastcall*)(const char* fname);
 using FnPhysfsDelete      = int(__fastcall*)(const char* fname);
 using FnPhysfsStat        = int(__fastcall*)(const char* fname, void* st);
 using FnPhysfsExists      = int(__fastcall*)(const char* fname);
+using FnPhysfsGetRealDir  = const char*(__fastcall*)(const char* fname);
+using FnPhysfsFindDir     = void*(__fastcall*)(const char* fname);
 using FnPhysfsEnumerate   = int(__fastcall*)(const char* dir, void* cb, void* data);
 using FnPhysfsEnumFiles   = char**(__fastcall*)(const char* dir);
 using FnPhysfsFreeList    = void(__fastcall*)(void* list_var);
@@ -83,6 +85,8 @@ FnPhysfsOpenAppend  g_orig_open_append   = nullptr;
 FnPhysfsDelete      g_orig_delete        = nullptr;
 FnPhysfsStat        g_orig_stat          = nullptr;
 FnPhysfsExists      g_orig_exists        = nullptr;
+FnPhysfsGetRealDir  g_orig_get_real_dir  = nullptr;
+FnPhysfsFindDir     g_orig_find_dir      = nullptr;
 FnPhysfsEnumerate   g_orig_enumerate     = nullptr;
 FnPhysfsEnumFiles   g_orig_enum_files    = nullptr;
 FnPhysfsFreeList    g_orig_free_list     = nullptr;
@@ -172,6 +176,21 @@ void* DecodeTailJmpDoOpenWrite(void* open_write_fn) noexcept {
             int32_t rel = 0;
             std::memcpy(&rel, c + 3, 4u);
             return const_cast<uint8_t*>(c + 7 + rel);
+        }
+        return nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void* DecodeSubRsp28CallHelper(void* fn) noexcept {
+    if (!fn) return nullptr;
+    __try {
+        const auto* c = reinterpret_cast<const uint8_t*>(fn);
+        if (c[0] == 0x48u && c[1] == 0x83u && c[2] == 0xECu && c[3] == 0x28u && c[4] == 0xE8u) {
+            int32_t rel = 0;
+            std::memcpy(&rel, c + 5, 4u);
+            return const_cast<uint8_t*>(c + 9 + rel);
         }
         return nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -345,6 +364,16 @@ int __fastcall DetourPhysfsExists(const char* fname) {
     }
     MaybeUnifiedBarrierAscii(fname);
     return g_orig_exists(fname);
+}
+
+const char* __fastcall DetourPhysfsGetRealDir(const char* fname) {
+    MaybeUnifiedBarrierAscii(fname);
+    return g_orig_get_real_dir(fname);
+}
+
+void* __fastcall DetourPhysfsFindDir(const char* fname) {
+    MaybeUnifiedBarrierAscii(fname);
+    return g_orig_find_dir(fname);
 }
 
 struct EnumWrapCtx {
@@ -524,6 +553,7 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     void* p_delete       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_delete",         "?PHYSFS_delete@@");
     void* p_stat         = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_stat",           "?PHYSFS_stat@@");
     void* p_exists       = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_exists",         "?PHYSFS_exists@@");
+    void* p_get_real_dir = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_getRealDir",     "?PHYSFS_getRealDir@@");
     void* p_enumerate    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerate",      "?PHYSFS_enumerate@@");
     void* p_enum_files   = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_enumerateFiles", "?PHYSFS_enumerateFiles@@");
     void* p_free_list    = ResolveHostExportByNameOrPrefix(host_base, "PHYSFS_freeList",       "?PHYSFS_freeList@@");
@@ -609,6 +639,21 @@ bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     }
     if (p_exists && InstallExportHook("PHYSFS_exists(PhysfsLayer)", p_exists, reinterpret_cast<void*>(&DetourPhysfsExists), &orig)) {
         g_orig_exists = reinterpret_cast<FnPhysfsExists>(orig); ++hooks;
+    }
+    if (spool_ready) {
+        void* p_find_exists = DecodeSubRsp28CallHelper(p_exists);
+        void* p_find_real   = DecodeSubRsp28CallHelper(p_get_real_dir);
+        bool hooked_find_dir = false;
+        if (p_find_exists && p_find_exists == p_find_real) {
+            if (InstallExportHook("PHYSFS_findDir(SaveBarrier)", p_find_exists, reinterpret_cast<void*>(&DetourPhysfsFindDir), &orig)) {
+                g_orig_find_dir = reinterpret_cast<FnPhysfsFindDir>(orig); ++hooks;
+                hooked_find_dir = true;
+            }
+        }
+        if (!hooked_find_dir && p_get_real_dir &&
+            InstallExportHook("PHYSFS_getRealDir(SaveBarrier)", p_get_real_dir, reinterpret_cast<void*>(&DetourPhysfsGetRealDir), &orig)) {
+            g_orig_get_real_dir = reinterpret_cast<FnPhysfsGetRealDir>(orig); ++hooks;
+        }
     }
     if (p_enumerate && InstallExportHook("PHYSFS_enumerate(PhysfsLayer)", p_enumerate, reinterpret_cast<void*>(&DetourPhysfsEnumerate), &orig)) {
         g_orig_enumerate = reinterpret_cast<FnPhysfsEnumerate>(orig); ++hooks;
@@ -760,6 +805,7 @@ bool RunSaveSpoolBarrierUnitTest() {
     static constexpr char kExpected[] = "HOI4txt\n# async_save_spool quit barrier integrity payload\n";
     constexpr size_t kExpectedLen = sizeof(kExpected) - 1u;
 
+    const auto st0 = g_spool.Stats();
     const auto stats_before = GetSaveAccelStats();
     void* h = g_spool.OpenSpoolHandle(tmp_dir_utf8.c_str(), rel_name.c_str());
     if (!h || !IsSpoolHandle(h)) return false;
@@ -776,9 +822,15 @@ bool RunSaveSpoolBarrierUnitTest() {
         return false;
     }
 
+    const auto st_mid = g_spool.Stats();
+    const bool accounting_ok =
+        (st_mid.pending_commits >= 1u && st_mid.pending_commits < 0x80000000u) ||
+        (st_mid.commits_completed >= st0.commits_completed + 1u);
+
     FlushSaveSpoolBarrier();
 
-    const bool pending_zero = !g_spool.HasPendingCommits();
+    const auto st_end = g_spool.Stats();
+    const bool pending_zero = !g_spool.HasPendingCommits() && (st_end.pending_commits == 0u);
     const auto stats_after  = GetSaveAccelStats();
 
     bool file_ok = false;
@@ -796,11 +848,13 @@ bool RunSaveSpoolBarrierUnitTest() {
     }
     DeleteFileW(target_path.c_str());
 
-    return pending_zero &&
+    return accounting_ok &&
+           pending_zero &&
+           st_end.sync_fallbacks == st0.sync_fallbacks &&
            stats_after.commits_submitted >= stats_before.commits_submitted + 1u &&
            stats_after.commits_completed >= stats_before.commits_completed + 1u &&
            stats_after.commits_failed == stats_before.commits_failed &&
            file_ok;
 }
 
-} // namespace hoi4_save
+}

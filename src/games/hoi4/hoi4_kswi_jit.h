@@ -21,14 +21,11 @@ struct KswiJitStats {
     uint64_t l2_jit_reordered      = 0;
 };
 
-// Installs K-SWI FlagContainer, CHasIdeaTrigger SSE2, and S-FOLD Offsite Trade hooks,
-// and initializes the Layer-2 W^X Bool-Trigger JIT tables/context from resolved signatures.
 void InstallKswiJitHooks(uintptr_t base,
                          const hoi4_sigs::ResolvedSigs& sigs,
                          uint32_t& hooks_installed,
                          uint32_t& hooks_failed);
 
-// Idempotently installs ScopedMetaEval guards on CMetaTrigger/CMetaEffect virtual entrypoints.
 void InstallMetaEvalGuardHooks(uintptr_t base,
                                const hoi4_sigs::ResolvedSigs& sigs,
                                uint32_t& hooks_installed,
@@ -38,8 +35,6 @@ void OnKswiJitSessionReset();
 
 void GetKswiJitStats(KswiJitStats& out);
 
-// 65,536-slot 4-way Layer-2 W^X flattening JIT, falling back to `orig_fn` when uncompilable
-// or when profiler/trigger logging is enabled.
 uint8_t EvalBoolTriggerL2Jit(void* self,
                              void* scope,
                              uint8_t mode,
@@ -49,7 +44,6 @@ void BumpFlagContainerEpoch();
 
 void FlushDeferredCountryTrades();
 
-// UpdateCountryTrade calls are only eligible for S-FOLD coalescing inside this scope.
 void EnterOffsiteBuildingEffectScope() noexcept;
 void ExitOffsiteBuildingEffectScope() noexcept;
 
@@ -65,8 +59,6 @@ struct ScopedOffsiteBuildingEffect {
     ScopedOffsiteBuildingEffect& operator=(const ScopedOffsiteBuildingEffect&) = delete;
 };
 
-// Heap-allocated dynamic triggers/formulas created by meta_trigger/meta_effect are destroyed right
-// after evaluation and must never be cached by address in JIT / Idea / Formula pointer tables.
 bool IsInMetaEvalScope() noexcept;
 void EnterMetaEvalScope() noexcept;
 void ExitMetaEvalScope() noexcept;
@@ -87,4 +79,4 @@ bool RunL2JitTransientAbaRegressionTest();
 bool RunKswiPurityLatticeJitTest();
 bool RunKswiBoolDagFoldJitTest();
 
-} // namespace hoi4_accel
+}

@@ -43,7 +43,6 @@ using FnRailwayAStar     = uint8_t(__fastcall*)(
     int32_t max_prov_id, int32_t max_depth, void* ctx,
     FnRailEdgePred edge_pred, FnRailEdgeCost edge_cost, FnRailOnSuccess on_success);
 
-// Supply/scope/tag hotspot signatures
 using FnSupParLambda       = void(__fastcall*)(void* task_wrap);
 using FnSupLambda6Callee   = uint8_t(__fastcall*)(uint8_t* node);
 using FnSupLambda4Callee   = void(__fastcall*)(uint8_t* data_elem, const uint8_t* sup_obj, uint8_t* node);
@@ -57,13 +56,11 @@ using FnMctEvalDynTag      = void*(__fastcall*)(uint8_t* dyn_obj, void* out_tag,
 using FnMctResolveTag      = void*(__fastcall*)(uint8_t* tag_obj, void* out_tag, void* scope, uint8_t flag);
 using FnMctTagIdx          = uint32_t(__fastcall*)(const uint32_t* tag_ptr);
 
-// Gradient border, CI RH lookup & supply distribution hotspot signatures
 using FnCaseInsensRHLookup = uint8_t**(__fastcall*)(const uint8_t* table, uint8_t** out_iter, const uint8_t* key_view);
 using FnGradBorderFill     = void(__fastcall*)(const uint8_t* self, const int32_t* range);
 using FnGradGetProvVCall   = const uint8_t*(__fastcall*)(void* map_sub, int32_t prov_id);
 using FnSupNodeStableSort  = void(__fastcall*)(const uint8_t* const* const* ctx_ptr, const int32_t* range);
 
-// Parallel lambda & Land A* signatures
 using FnVoidThis           = void(__fastcall*)(uint8_t* obj);
 using FnStratAirRangeBody  = void(__fastcall*)(void* cap_ptr, const int32_t* range);
 using FnLandAStar          = uint8_t(__fastcall*)(void* pathfinder, void* out_path, const uint8_t* query);
@@ -83,7 +80,6 @@ using FnLandStratSpeed     = int64_t*(__fastcall*)(int64_t* out_spd, const uint8
 using FnLandRelCanUse      = uint8_t(__fastcall*)(const uint8_t* rel);
 using FnLandReconstruct    = void(__fastcall*)(const void* goal_node, const void* nodes_base, void* out_path);
 
-// Combat, frontline, supply-dist & BFS signatures
 using FnSupCtry2Prov       = void(__fastcall*)(uint8_t* self);
 using FnSupCtry2Helper     = void(__fastcall*)(void* ctx, uint8_t* slot);
 using FnEquipValidChain    = uint8_t(__fastcall*)(const uint8_t* equip, void* country);
@@ -92,7 +88,6 @@ using FnEqScopeSetCtry     = void(__fastcall*)(void* scope, void* country, uint8
 using FnEqScopeDtor        = void(__fastcall*)(void* scope);
 using FnCalcStrengthRatio  = int64_t*(__fastcall*)(const uint8_t* obj, int64_t* out);
 
-// Production, SupplyFlowCollect & Arena40 signatures
 using FnProdHourlyUpdate   = void(__fastcall*)(uint8_t* prod);
 using FnProdEqValid        = uint8_t(__fastcall*)(const void* eq, const void* ctry_tag);
 using FnProdRemoveLines    = void(__fastcall*)(uint8_t* prod, const void* span, uint8_t flag);
@@ -148,7 +143,6 @@ const int32_t*          g_crt_locale_changed_slot    = nullptr;
 FnGradBorderFill        g_orig_grad_border_fill      = nullptr;
 FnSupNodeStableSort     g_orig_sup_node_stable_sort  = nullptr;
 
-// Parallel lambda & Land A* hooks & helpers
 FnSupParLambda          g_orig_army_member_lambda    = nullptr;
 FnSupParLambda          g_orig_strat_air_lambda      = nullptr;
 FnStratAirRangeBody     g_fn_strat_air_callee        = nullptr;
@@ -173,7 +167,6 @@ void*                   g_land_default_alloc         = nullptr;
 const int64_t*          g_land_strat_speed_mul       = nullptr;
 const int32_t*          g_land_mode5_war_mul         = nullptr;
 
-// Combat, frontline, supply-dist & BFS hooks & helpers
 FnSupCtry2Prov          g_orig_sup_ctry2_prov        = nullptr;
 FnSupCtry2Helper        g_fn_sup_ctry2_helper        = nullptr;
 const int64_t*          g_sup_ctry2_mul_slot         = nullptr;
@@ -196,7 +189,6 @@ alignas(64) std::atomic<uint64_t> g_e2_sup_ctry2_fast{0u};
 alignas(64) std::atomic<uint64_t> g_e2_eq_chain_fast{0u};
 alignas(64) std::atomic<uint64_t> g_e2_str_ratio_fast{0u};
 
-// Production, SupplyFlowCollect & Arena40 hooks & helpers
 FnProdHourlyUpdate      g_orig_prod_hourly_update    = nullptr;
 const int64_t*          g_prod_scale_global          = nullptr;
 FnProdEqValid           g_fn_prod_eq_valid           = nullptr;
@@ -259,7 +251,6 @@ __forceinline void IncE3ArenaZeroFast() noexcept {
     }
 }
 
-// UpdateSupply batched lambdas & CanProduce hooks & helpers
 using FnSupLambdaDeref       = uint8_t*(__fastcall*)(uint8_t* const* slot);
 using FnSupLambdaCtry1       = void(__fastcall*)(uint8_t* obj);
 using FnSupLambdaCtryUpd     = void(__fastcall*)(uint8_t* sub, uint8_t* elem);
@@ -380,7 +371,6 @@ __forceinline int64_t FixedDiv100k(int64_t x) noexcept {
     return eng::algo::FixedDiv100kExact(x);
 }
 
-//    Handles plain names, @TAG/@STATE/@NUMBER dynamic prefixes (sv+0x90 != 0),
 uint8_t* __fastcall DetourBuildVarName(
     const uint8_t* sv, uint8_t* out_std_str, void* scope_ctx, const uint8_t* idx_sv) noexcept {
     const uint64_t base_len = *reinterpret_cast<const uint64_t*>(sv + 0x80);
@@ -433,7 +423,6 @@ uint8_t* __fastcall DetourBuildVarName(
     return g_orig_build_var_name(sv, out_std_str, scope_ctx, idx_sv);
 }
 
-//    Hoists dynamic @TAG/@STATE prefix + ResolveVarMap + DynMap guard + FNV-1a
 uint8_t __fastcall DetourIsInArrayTrigger(const uint8_t* self, void* scope) noexcept {
     int64_t fp_size = 0LL;
     g_ctx.eval_sv_fn(self + 0x128, &fp_size, scope, nullptr, 0u);
@@ -474,7 +463,17 @@ uint8_t __fastcall DetourIsInArrayTrigger(const uint8_t* self, void* scope) noex
             }
             buf[prefix_pos++] = '^';
 
-            const bool check_temp = is_temp_only || (*reinterpret_cast<const int32_t*>(arr_sv + 0x64) == 0);
+            const bool has_explicit_scope =
+                arr_sv[0x0C] != 0u ||
+                *reinterpret_cast<const int32_t*>(arr_sv + 0x10) != 0 ||
+                *reinterpret_cast<const int32_t*>(arr_sv + 0x18) > 0 ||
+                *reinterpret_cast<const uint64_t*>(arr_sv + 0x20) != 0ULL ||
+                *reinterpret_cast<const int32_t*>(arr_sv + 0x28) > 0 ||
+                *reinterpret_cast<const int32_t*>(arr_sv + 0x2C) != 0 ||
+                *reinterpret_cast<const int32_t*>(arr_sv + 0x30) != 0 ||
+                *reinterpret_cast<const uint64_t*>(arr_sv + 0x50) != 0ULL ||
+                *reinterpret_cast<const int32_t*>(arr_sv + 0x64) != 0;
+            const bool check_temp = is_temp_only || !has_explicit_scope;
             const uint8_t* const tmap = check_temp ? GetTempVarMapFast() : nullptr;
             if (check_temp && tmap == nullptr) {
                 return g_orig_is_in_array_trig(self, scope);
@@ -488,7 +487,6 @@ uint8_t __fastcall DetourIsInArrayTrigger(const uint8_t* self, void* scope) noex
                 vm = g_ctx.resolve_vm_fn(arr_sv, scope, &out_a, &out_b, &p1, &p2, &p3, &p4, &p5, &p6);
                 if (vm != nullptr) {
                     const uint8_t* const dyn_map = *reinterpret_cast<const uint8_t* const*>(vm + 0x30);
-                    // Disassembly-verified (hoi4+0x0058D693): vanilla probes dyn_map with [sv+0x70] base_ptr/base_len.
                     if (algo::MsvcUnorderedMapFindFnv1a(dyn_map, base_ptr, base_len) != nullptr) {
                         return g_orig_is_in_array_trig(self, scope);
                     }
@@ -537,7 +535,6 @@ uint8_t __fastcall DetourIsInArrayTrigger(const uint8_t* self, void* scope) noex
 }
 
 void __fastcall DetourEffectExecute(const uint8_t* eff, void* scope) noexcept {
-    // S-FOLD Offsite Trade Coalescer: strictly scope deferral to CAddOffsiteBuildingEffect;
     const bool is_offsite = eff && hoi4_accel::IsOffsiteBuildingEffect(const_cast<uint8_t*>(eff));
     if (!is_offsite) {
         hoi4_accel::FlushDeferredCountryTrades();
@@ -637,7 +634,6 @@ void __fastcall DetourCleanupDeletedGuiObjects(uint8_t* gui) {
     ckit::gui::CleanupDeletedGuiObjectsSafe(gui, kHoi4GuiLayout, g_fn_cgui_post_cleanup, g_cgui_null_rescued);
 }
 
-//    Eliminates 450B release-mode O(N^2) debug assert + 16-core spinlock bouncing!
 void* __fastcall DetourOrderGetRootGroup(uint8_t* order) noexcept {
     return ckit::sync::ReadDirtyCachedPtrLockFree(
         order,
@@ -660,7 +656,6 @@ void* __fastcall DetourOrderGetParentGroup(uint8_t* order) noexcept {
         g_fn_rwlock_wunlock);
 }
 
-// COrderGroupList::FindOwnerOf (0x00C46E10) — SSE2 pointer scan inside group arrays
 const uint8_t* __fastcall DetourOrderFindOwner(const uint8_t* list_arr, const void* target_order) noexcept {
     const int32_t n_groups = *reinterpret_cast<const int32_t*>(list_arr + 0x0C);
     if (n_groups <= 0) return nullptr;
@@ -677,7 +672,6 @@ const uint8_t* __fastcall DetourOrderFindOwner(const uint8_t* list_arr, const vo
     return nullptr;
 }
 
-//    4-wide baseline SSE2 zero-skip skips ~85-90% of zero slots in 3 cycles!
 void __fastcall DetourAccumSubUnitStats(
     int64_t* dst_base,
     const int64_t* mod_base,
@@ -688,9 +682,9 @@ void __fastcall DetourAccumSubUnitStats(
     uint8_t skip_stat3,
     uint8_t allow_stat3e,
     int32_t div_count) noexcept {
-    int64_t* const dst_stats = dst_base + 12;       // +0x60
-    const int64_t* const mod_stats = mod_base + 12; // +0x60
-    const int64_t stat45_mult = dst_base[2];        // +0x10
+    int64_t* const dst_stats = dst_base + 12;
+    const int64_t* const mod_stats = mod_base + 12;
+    const int64_t stat45_mult = dst_base[2];
 
     const int32_t n_stats = g_accum_stat_count;
     const bool    v1202   = (n_stats == 0x4F);
@@ -714,7 +708,6 @@ void __fastcall DetourAccumSubUnitStats(
             if (i == idx_45) {
                 v = FixedDiv100k(v * stat45_mult);
             } else if (i == 0x10) {
-                // Stat 0x10 intentionally omits scale_b multiplication.
             } else if (i == idx_41) {
                 const int64_t den = static_cast<int64_t>(div_count) * 100000LL;
                 if (den != 0LL && (static_cast<uint64_t>(v) + 0x7FFFFFFFFFFFFFFEULL) <= 0xFFFFFFFFFFFFFFFCULL) {
@@ -1004,7 +997,6 @@ uint8_t __fastcall DetourRailwayAStar(
         int32_t cur = heap_sz++;
         h[cur].f  = 0LL;
         h[cur].id = sid;
-        // Exact vanilla sift-up: swaps while parent.f >= child.f
         while (cur > 0) {
             const int32_t par = (cur - 1) >> 1;
             if (h[par].f < h[cur].f) break;
@@ -1021,7 +1013,6 @@ uint8_t __fastcall DetourRailwayAStar(
         const int32_t cur_id = h[0].id;
         --heap_sz;
         if (heap_sz > 0) {
-            // Exact vanilla sift-down tie-breaking: stops iff hf < lf && hf < rf; picks right on tie.
             const RailHeapEntry16 hole = h[heap_sz];
             const int64_t hf = hole.f;
             int32_t p = 0;
@@ -1128,13 +1119,6 @@ uint8_t __fastcall DetourRailwayAStar(
     return 0u;
 }
 
-// ============================================================================
-// Supply/Scope/Tag Hotspots (profile-driven, 100% bit-exact, 0-RVA)
-// ============================================================================
-
-// D2a: UpdateSupply lambda_6 (0x0F52610, 4.66s total / 4.40s = 94.4% pure lock-xadd self!)
-// Coarsens atomic fetch_add batch size (exact disjoint partition of [0, total)), removes
-// debug-assert wrapper 0x0F45850, and inlines the 5ns hot path of 0x12B4760.
 void __fastcall DetourSupplyLambda6(void* task_wrap) {
     auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
@@ -1173,9 +1157,9 @@ void __fastcall DetourSupplyLambda6(void* task_wrap) {
             if (inline_ok && node) {
                 const uint8_t* const prov = *reinterpret_cast<const uint8_t* const*>(node + 0x78u);
                 if (*reinterpret_cast<const int32_t*>(prov + 0x484u) > 0) {
-                    flag_val = 0u; // callee returns 1 -> 1 ^ 1 == 0
+                    flag_val = 0u;
                 } else if (*reinterpret_cast<const int32_t*>(node + 0xB8u) <= 0) {
-                    flag_val = 1u; // callee returns 0 -> 0 ^ 1 == 1
+                    flag_val = 1u;
                 } else {
                     flag_val = static_cast<uint8_t>(g_fn_sup_lambda6_callee(node) ^ 1u);
                 }
@@ -1191,7 +1175,6 @@ void __fastcall DetourSupplyLambda6(void* task_wrap) {
     g_sup_l6_batches.fetch_add(batches, std::memory_order_relaxed);
 }
 
-// D2b: UpdateSupply lambda_4 (0x0F52570, 3.82s total / 1.43s lock-xadd self)
 void __fastcall DetourSupplyLambda4(void* task_wrap) {
     auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
@@ -1233,7 +1216,6 @@ void __fastcall DetourSupplyLambda4(void* task_wrap) {
     g_sup_l4_batches.fetch_add(batches, std::memory_order_relaxed);
 }
 
-// D2c: UpdateSupply lambda_AD0 (0x0F52AD0, 17.93s total / Critical-Path Blame #6)
 void __fastcall DetourSupplyLambdaResetNodes(void* task_wrap) {
     auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
@@ -1269,8 +1251,6 @@ void __fastcall DetourSupplyLambdaResetNodes(void* task_wrap) {
     g_sup_lrst_batches.fetch_add(batches, std::memory_order_relaxed);
 }
 
-// D3: ClearScopeTreeNode (0x0655000, 2.53s total / 2.37s pure self)
-// Eliminates leaf ArrayAppend(..., 0) + memcpy(..., 0) calls and leaf recursive dispatches.
 void __fastcall DetourClearScopeTreeNode(uint8_t* self, uint8_t hard_delete) {
     if (hard_delete != 0u) {
         g_orig_clear_scope_tree(self, hard_delete);
@@ -1288,7 +1268,6 @@ void __fastcall DetourClearScopeTreeNode(uint8_t* self, uint8_t hard_delete) {
     uint8_t* const* const children = *reinterpret_cast<uint8_t* const* const*>(self + 0x18u);
     for (int32_t i = 0; i < cnt; ++i) {
         uint8_t* const child = children[i];
-        // Child's embedded sub-tree sits at child + 0x10; its children_count is at (child + 0x10) + 0x24 == child + 0x34.
         if (*reinterpret_cast<const int32_t*>(child + 0x34u) > 0) {
             DetourClearScopeTreeNode(child + 0x10u, 0u);
         } else {
@@ -1300,7 +1279,6 @@ void __fastcall DetourClearScopeTreeNode(uint8_t* self, uint8_t hard_delete) {
         *reinterpret_cast<int32_t*>(child + 0x1Cu) = 0;
     }
 
-    // Fast non-realloc pool append (exact parity with 0x018E830 when insert_pos == pool_sz).
     uint8_t** const pool_data = *reinterpret_cast<uint8_t***>(self + 0x30u);
     const int32_t pool_cap    = *reinterpret_cast<const int32_t*>(self + 0x38u);
     const int32_t pool_sz     = *reinterpret_cast<const int32_t*>(self + 0x3Cu);
@@ -1315,16 +1293,13 @@ void __fastcall DetourClearScopeTreeNode(uint8_t* self, uint8_t hard_delete) {
     *reinterpret_cast<int32_t*>(self + 0x24u) = 0;
 }
 
-// D4: FindTargetEntryByCountryTag (0x105D020, 1.79s total / 1.49s self inside 0x0D86AA0 7.12s)
-// Avoids constructing/destroying a 176B CScope on every 544B entry when the tag is static
-// (proven: 0x0C0C000 never touches scope r8 when [entry+0x1A0] == nullptr), plus stride prefetch.
 uint8_t* __fastcall DetourFindTargetEntryByCountryTag(uint8_t* self, const uint32_t* query) {
     const int32_t count = *reinterpret_cast<const int32_t*>(self + 0x4B4u);
     if (count <= 0) return nullptr;
 
     const uint32_t q_tag = query[0];
     const uint32_t q_idx = query[1];
-    alignas(8) uint8_t scope_buf[0xC0]; // >= 0xB0 bytes matching vanilla [rsp+0x20..0xD0]
+    alignas(8) uint8_t scope_buf[0xC0];
     uint32_t fast_hits = 0u;
 
     for (int32_t i = 0; i < count; ++i) {
@@ -1344,7 +1319,6 @@ uint8_t* __fastcall DetourFindTargetEntryByCountryTag(uint8_t* self, const uint3
             g_fn_mct_eval_dyn_tag(entry + 0xC8u, &tmp_buf, sc, 0u);
             g_fn_mct_scope_dtor(scope_buf);
         } else if (var_ptr == nullptr) {
-            // Static country tag: 0x0C0C000 never reads r8 (scope)!
             g_fn_mct_resolve_tag(entry + 0x198u, &tmp_buf, nullptr, 0u);
             ++fast_hits;
         } else {
@@ -1383,10 +1357,6 @@ uint8_t* __fastcall DetourFindTargetEntryByCountryTag(uint8_t* self, const uint3
     return nullptr;
 }
 
-// ============================================================================
-// Case-Insensitive FNV-1a 32-bit Robin Hood String Lookup
-// Exact parity with hoi4+0x2547D20 -> 0x25585C0 -> 0x25E68F8 (_strnicmp) -> 0x25E68AC
-// ============================================================================
 __forceinline bool AsciiCaseInsensitiveEqNulStop(const char* a, const char* b, size_t n) noexcept {
     size_t i = 0u;
     while (i + 8u <= n) {
@@ -1483,12 +1453,6 @@ uint8_t** __fastcall DetourCaseInsensitiveRHLookup(
     return out_iter;
 }
 
-// ============================================================================
-// CGradientBorder::CFillBufferThreaded (0x163BCC0)
-// Eliminates Pass 1 dead distance scan, all 9 IDIVs (incl. 2 per-pixel),
-// per-pixel lock/assert checks, and uses baseline SSE2 4-wide point distance
-// scan with 100% bit-exact IEEE-754 parity and zero-lock TLS scratch buffer.
-// ============================================================================
 struct GradBorderTlsScratch {
     std::vector<uint8_t>        cell_active;
     std::vector<const uint8_t*> cell_ptrs;
@@ -1610,10 +1574,6 @@ void __fastcall DetourGradientBorderFill(const uint8_t* self, const int32_t* ran
         const int32_t y1 = div_h_nonneg(min_y + box_h);
         const int32_t x1 = div_w_nonneg(min_x + box_w);
 
-        // Pass 1: Exact coarse cell occupancy (replaces redundant point-by-point distance scan).
-        // Proof: in vanilla 0x163C1E9, cell_active[idx] = (best_d2 < FLT_MAX), which is 1 iff
-        // at least one neighbor cell in [-rx..rx] x [-ry..ry] has count != 0 (every int16 point
-        // yields d2 <= 2*65535^2 < FLT_MAX).
         const int32_t cy_lo = (y0 > 0) ? y0 : 0;
         const int32_t cy_hi = (y1 < grid_rows - 1) ? y1 : (grid_rows - 1);
         const int32_t cx_lo = (x0 > 0) ? x0 : 0;
@@ -1640,7 +1600,6 @@ void __fastcall DetourGradientBorderFill(const uint8_t* self, const int32_t* ran
             }
         }
 
-        // Pass 2: Per-scanline exact distance field with SSE2 4-wide point scan & zero per-pixel IDIVs.
         int32_t cached_gx = -1;
         int32_t cached_gy = -1;
         ncells = 0;
@@ -1683,8 +1642,6 @@ void __fastcall DetourGradientBorderFill(const uint8_t* self, const int32_t* ran
                 const int16_t px16 = static_cast<int16_t>(start_x16 + static_cast<int16_t>(dx_i));
                 const int32_t px   = static_cast<int32_t>(px16);
 
-                // Exact replication of vanilla 0x163C32D..0x163C348 quirk:
-                // advances active_ptr when rem_x > tile_w (NOT >= tile_w!).
                 if (rem_x > tile_w) {
                     rem_x -= tile_w;
                     ++active_ptr;
@@ -1714,7 +1671,7 @@ void __fastcall DetourGradientBorderFill(const uint8_t* self, const int32_t* ran
                     }
 
                     if (ncells > 0) {
-                        float best_d2 = 3.4028234663852886e+38f; // exact 0x7F7FFFFF (FLT_MAX)
+                        float best_d2 = 3.4028234663852886e+38f;
                         const __m128i vpx = _mm_set1_epi32(px);
                         const __m128i vpy = _mm_set1_epi32(py);
                         __m128 vbest   = _mm_set1_ps(best_d2);
@@ -1797,12 +1754,6 @@ void __fastcall DetourGradientBorderFill(const uint8_t* self, const int32_t* ran
     }
 }
 
-// ============================================================================
-// Supply Distribution Loop W^X Micro-Stub (0x12B1AD0 in 0x12B0FF0)
-// Eliminates dead 64-bit idiv r14 on the last element of every inner loop
-// (100% of 1-source, 50% of 2-source, 33% of 3-source nodes) + adds exact
-// fast-paths (rcx==0, 32-bit unsigned div, power-of-2 shift) before idiv r14.
-// ============================================================================
 size_t EmitSupplyDistIdivStubBytes(
     uint8_t* buf, size_t cap, uintptr_t stub_addr,
     uintptr_t nonlast_target, uintptr_t last_target) noexcept {
@@ -1828,94 +1779,86 @@ size_t EmitSupplyDistIdivStubBytes(
         return true;
     };
 
-    // 1. Last-element dead-IDIV bypass: if (r11 + 0x18 == [rsp + 0x68]) { r15 = rdi; jmp last; }
     static constexpr uint8_t kChkLast[] = {
-        0x49, 0x8D, 0x43, 0x18,             // lea rax, [r11 + 0x18]
-        0x48, 0x3B, 0x44, 0x24, 0x68,       // cmp rax, qword ptr [rsp + 0x68]
-        0x75, 0x00                          // jne not_last
+        0x49, 0x8D, 0x43, 0x18,
+        0x48, 0x3B, 0x44, 0x24, 0x68,
+        0x75, 0x00
     };
     emit(kChkLast, sizeof(kChkLast));
     const size_t disp_not_last = pos - 1u;
 
-    static constexpr uint8_t kSetR15[] = { 0x4C, 0x8B, 0xFF }; // mov r15, rdi
+    static constexpr uint8_t kSetR15[] = { 0x4C, 0x8B, 0xFF };
     emit(kSetR15, sizeof(kSetR15));
     if (!emit_rel32_jmp(last_target)) return 0u;
 
-    // 2. Non-last: exact vanilla sentinel check
     const size_t lbl_not_last = pos;
     static constexpr uint8_t kSentinel[] = {
-        0x49, 0x8B, 0x4B, 0x08,                                 // mov rcx, qword ptr [r11 + 8]
-        0x48, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, // movabs rax, 0x7FFFFFFFFFFFFFFE
-        0x48, 0x03, 0xC1,                                       // add rax, rcx
-        0x48, 0x83, 0xF8, 0xFC,                                 // cmp rax, -4
-        0x77, 0x00                                              // ja is_sentinel
+        0x49, 0x8B, 0x4B, 0x08,
+        0x48, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+        0x48, 0x03, 0xC1,
+        0x48, 0x83, 0xF8, 0xFC,
+        0x77, 0x00
     };
     emit(kSentinel, sizeof(kSentinel));
     const size_t disp_is_sentinel = pos - 1u;
 
-    // 3. Fast path: rcx == 0 -> rcx stays 0
     static constexpr uint8_t kZeroChk[] = {
-        0x48, 0x85, 0xC9,                   // test rcx, rcx
-        0x74, 0x00                          // je done_nonlast
+        0x48, 0x85, 0xC9,
+        0x74, 0x00
     };
     emit(kZeroChk, sizeof(kZeroChk));
     const size_t disp_zero_done = pos - 1u;
 
-    // 4. rax = rcx * 100000 (exact 64-bit signed mod 2^64) + 32-bit unsigned div fast-path
     static constexpr uint8_t kMulAnd32Chk[] = {
-        0x48, 0x69, 0xC1, 0xA0, 0x86, 0x01, 0x00, // imul rax, rcx, 0x186A0
-        0x4C, 0x8B, 0xC0,                         // mov r8, rax
-        0x4D, 0x09, 0xF0,                         // or r8, r14
-        0x49, 0xC1, 0xE8, 0x20,                   // shr r8, 32
-        0x75, 0x00                                // jnz check_pow2
+        0x48, 0x69, 0xC1, 0xA0, 0x86, 0x01, 0x00,
+        0x4C, 0x8B, 0xC0,
+        0x4D, 0x09, 0xF0,
+        0x49, 0xC1, 0xE8, 0x20,
+        0x75, 0x00
     };
     emit(kMulAnd32Chk, sizeof(kMulAnd32Chk));
     const size_t disp_chk_pow2 = pos - 1u;
 
     static constexpr uint8_t kDiv32[] = {
-        0x31, 0xD2,                         // xor edx, edx
-        0x41, 0xF7, 0xF6,                   // div r14d
-        0x89, 0xC1,                         // mov ecx, eax
-        0xEB, 0x00                          // jmp done_nonlast
+        0x31, 0xD2,
+        0x41, 0xF7, 0xF6,
+        0x89, 0xC1,
+        0xEB, 0x00
     };
     emit(kDiv32, sizeof(kDiv32));
     const size_t disp_div32_done = pos - 1u;
 
-    // 5. Fast path: rax >= 0 && power-of-2 r14 -> bsf + shr
     const size_t lbl_chk_pow2 = pos;
     static constexpr uint8_t kPow2[] = {
-        0x48, 0x85, 0xC0,                   // test rax, rax
-        0x78, 0x00,                         // js slow_idiv
-        0x4D, 0x8D, 0x46, 0xFF,             // lea r8, [r14 - 1]
-        0x4D, 0x85, 0xC6,                   // test r14, r8
-        0x75, 0x00,                         // jnz slow_idiv
-        0x49, 0x0F, 0xBC, 0xCE,             // bsf rcx, r14
-        0x48, 0xD3, 0xE8,                   // shr rax, cl
-        0x48, 0x8B, 0xC8,                   // mov rcx, rax
-        0xEB, 0x00                          // jmp done_nonlast
+        0x48, 0x85, 0xC0,
+        0x78, 0x00,
+        0x4D, 0x8D, 0x46, 0xFF,
+        0x4D, 0x85, 0xC6,
+        0x75, 0x00,
+        0x49, 0x0F, 0xBC, 0xCE,
+        0x48, 0xD3, 0xE8,
+        0x48, 0x8B, 0xC8,
+        0xEB, 0x00
     };
     const size_t disp_neg_slow   = pos + 4u;
     const size_t disp_npow2_slow = pos + 13u;
     emit(kPow2, sizeof(kPow2));
     const size_t disp_pow2_done = pos - 1u;
 
-    // 6. Exact 64-bit signed fallback
     const size_t lbl_slow_idiv = pos;
     static constexpr uint8_t kSlowIdiv[] = {
-        0x48, 0x99,                         // cqo
-        0x49, 0xF7, 0xFE,                   // idiv r14
-        0x48, 0x8B, 0xC8,                   // mov rcx, rax
-        0xEB, 0x00                          // jmp done_nonlast
+        0x48, 0x99,
+        0x49, 0xF7, 0xFE,
+        0x48, 0x8B, 0xC8,
+        0xEB, 0x00
     };
     emit(kSlowIdiv, sizeof(kSlowIdiv));
     const size_t disp_slow_done = pos - 1u;
 
-    // 7. Sentinel -> 0xFFFFFFFF
     const size_t lbl_is_sentinel = pos;
-    static constexpr uint8_t kMovSent[] = { 0xB9, 0xFF, 0xFF, 0xFF, 0xFF }; // mov ecx, 0xFFFFFFFF
+    static constexpr uint8_t kMovSent[] = { 0xB9, 0xFF, 0xFF, 0xFF, 0xFF };
     emit(kMovSent, sizeof(kMovSent));
 
-    // 8. Jump back to nonlast_target (0x12B1B1B)
     const size_t lbl_done_nonlast = pos;
     if (!emit_rel32_jmp(nonlast_target)) return 0u;
 
@@ -1961,11 +1904,6 @@ bool InstallSupplyDistIdivStub(
     return ok;
 }
 
-// ============================================================================
-// SupplyNode Dual std::stable_sort Worker (0x0F45A50)
-// Eliminates up to 4x calls to CCountryTag::GetIndex (0xC0C530) per compare,
-// heap _get_temporary_buffer/free allocs, and memmove overhead; 100% stable!
-// ============================================================================
 struct SupSortItem24 {
     uint32_t f0;
     uint32_t f4;
@@ -2083,7 +2021,6 @@ void StableSortSupItems24(SupSortItem24* arr, int32_t n, const int32_t* tag_to_i
                 continue;
             }
             while (l < mid && r < hi) {
-                // Stability: take left when src_v[r] is NOT strictly less than src_v[l]!
                 if (LessSupItem24(src_v[r], src_i[r], src_v[l], src_i[l])) {
                     dst_v[o] = src_v[r];
                     dst_i[o] = src_i[r];
@@ -2227,11 +2164,6 @@ void __fastcall DetourSupplyNodeStableSort(
     }
 }
 
-// ============================================================================
-// Batched lock-xadd Parallel Lambdas (0x0020D460 & 0x00CC8400)
-// Eliminates stride=1 atomic contention across workers while preserving exact
-// element execution and balanced tail-stealing.
-// ============================================================================
 void __fastcall DetourArmyMemberLambda(void* task_wrap) {
     auto* const ctx      = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
@@ -2300,12 +2232,6 @@ void __fastcall DetourStratAirLambda(void* task_wrap) {
     g_lxd_air_batches.fetch_add(batches, std::memory_order_relaxed);
 }
 
-// ============================================================================
-// Land Pathfinding A* (0x00E9F680)
-// Eliminates per-call 320KB node-table zeroing, 13KB closed-array memset,
-// 213KB open-heap Alloc/Free, and thread-stack allocator overhead via O(1)
-// generation-stamped TLS buffers + 100% bit-exact vanilla binary min-heap!
-// ============================================================================
 struct LandNode24 {
     uint16_t prov_id;
     uint16_t parent_id;
@@ -2367,7 +2293,6 @@ __forceinline void LandHeapPush(std::vector<LandHeapItem16>& h, int64_t f, uint3
     LandHeapItem16* const d = h.data();
     while (idx > 0) {
         const int32_t par = (idx - 1) >> 1;
-        // Exact vanilla sift-up (0xCCBFD2 / 0xE9CB33): cmp par.f, child.f; jl break (swaps when par.f >= child.f!)
         if (d[par].f < d[idx].f) break;
         const LandHeapItem16 tmp = d[par];
         d[par] = d[idx];
@@ -2395,7 +2320,6 @@ __forceinline LandHeapItem16 LandHeapPop(std::vector<LandHeapItem16>& h) noexcep
             const int64_t pf = d[cur].f;
             const int64_t lf = d[l].f;
             const int64_t rf = d[r].f;
-            // Exact vanilla sift-down (0xCD359A..0xCD35BA): stop if pf < lf && pf < rf; pick left iff lf < rf!
             if (pf < lf && pf < rf) break;
             const int32_t pick = (lf < rf) ? l : r;
             const LandHeapItem16 tmp = d[cur];
@@ -2414,7 +2338,8 @@ __forceinline LandHeapItem16 LandHeapPop(std::vector<LandHeapItem16>& h) noexcep
 }
 
 uint8_t __fastcall DetourLandAStar(void* pathfinder, void* out_path, const uint8_t* query) {
-    if (!g_fn_land_precheck || !g_ctx.gamestate_slot || !g_ctx.off_gs_tag_to_idx || !g_ctx.off_gs_countries) {
+    if (!pathfinder || !g_fn_land_precheck || !g_ctx.gamestate_slot || !g_ctx.off_gs_tag_to_idx || !g_ctx.off_gs_countries ||
+        *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pathfinder) + 0x48) != 1) {
         return g_orig_land_astar(pathfinder, out_path, query);
     }
 
@@ -2481,7 +2406,6 @@ uint8_t __fastcall DetourLandAStar(void* pathfinder, void* out_path, const uint8
     LandNode24* const nodes    = tls.nodes.data();
     tls.heap.clear();
 
-    // Get province pointer array via virtual [gs+8]->v[2]()
     using FnGetProvsWrap = const uint8_t* const* const*(__fastcall*)(void* gs_sub);
     void* const gs_sub = const_cast<uint8_t*>(gs + 8);
     const auto get_provs_fn = (*reinterpret_cast<const FnGetProvsWrap* const*>(gs_sub))[2];
@@ -2505,14 +2429,11 @@ uint8_t __fastcall DetourLandAStar(void* pathfinder, void* out_path, const uint8
     const int64_t heur_mul         = (strat_redep != 0u) ? 50000LL : 125000LL;
     const int32_t map_w            = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pathfinder) + 0x4C);
     const int32_t map_half         = map_w / 2;
-    const int32_t heur_mode        = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(pathfinder) + 0x48);
 
-    // Seed start node
     node_gen[start_id] = gen;
     nodes[start_id] = LandNode24{ static_cast<uint16_t>(start_id), 0u, 0u, 0LL, 0LL };
     LandHeapPush(tls.heap, 0LL, static_cast<uint32_t>(start_id));
 
-    // Mode 5 temporary state list
     LandMode5Arr mode5_arr{ nullptr, 0, 0, g_land_default_alloc };
     struct Mode5Guard {
         LandMode5Arr& arr;
@@ -2683,7 +2604,7 @@ uint8_t __fastcall DetourLandAStar(void* pathfinder, void* out_path, const uint8
                     if (speed != 0LL) {
                         const uint64_t chk = static_cast<uint64_t>(edge_cost) + 0x7FFFFFFFFFFFFFFEULL;
                         if (chk > 0xFFFFFFFFFFFFFFFCULL) {
-                            edge_cost = static_cast<int64_t>(0xFFFFFFFFu); // exact mov ebx, 0xFFFFFFFF
+                            edge_cost = static_cast<int64_t>(0xFFFFFFFFu);
                         } else {
                             edge_cost = (edge_cost * 100000LL) / speed;
                         }
@@ -2726,14 +2647,10 @@ uint8_t __fastcall DetourLandAStar(void* pathfinder, void* out_path, const uint8
                 const int32_t dy = goal_y - *reinterpret_cast<const int32_t*>(ndef + 0xB4);
                 if (dx < -map_half)      dx += map_w;
                 else if (dx > map_half)  dx -= map_w;
-                if (heur_mode == 1) {
-                    const int32_t d2 = dx * dx + dy * dy;
-                    const double d2f = static_cast<double>(d2);
-                    const int32_t dist_i = static_cast<int32_t>(std::sqrt(d2f));
-                    h = FixedDiv100k((static_cast<int64_t>(dist_i) * 100000LL) * heur_mul);
-                } else {
-                    h = static_cast<int64_t>(dx + dy) * 100000LL;
-                }
+                const int32_t d2 = dx * dx + dy * dy;
+                const double d2f = static_cast<double>(d2);
+                const int32_t dist_i = static_cast<int32_t>(std::sqrt(d2f));
+                h = FixedDiv100k((static_cast<int64_t>(dist_i) * 100000LL) * heur_mul);
                 node_gen[nbr_id] = gen;
                 nodes[nbr_id].prov_id = static_cast<uint16_t>(nbr_id);
             }
@@ -2778,13 +2695,11 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
         }
     };
 
-    // 1. Precheck: first direct call in prologue [0..0x60)
     std::vector<uintptr_t> tmp;
     read_call_at(0u, 0x60u, tmp);
     if (tmp.empty()) return false;
     const uintptr_t addr_precheck = tmp[0];
 
-    // 2. Find `cmp dword ptr [r12], 5` (41 83 3C 24 05) -> g_land_default_alloc (prior LEA) & build_mode5 (next CALL)
     uintptr_t addr_def_alloc   = 0u;
     uintptr_t addr_build_mode5 = 0u;
     uintptr_t addr_prov_ctrl   = 0u;
@@ -2802,10 +2717,8 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
         if (ins.len == 0u) break;
         const uint8_t* const p = fn + off;
 
-        // `lea rax, [rip+disp]` right before `cmp dword ptr [r12], 5`
         if (!addr_build_mode5 && ins.len == 5u &&
             p[0] == 0x41u && p[1] == 0x83u && p[2] == 0x3Cu && p[3] == 0x24u && p[4] == 0x05u) {
-            // Backscan up to 24B for `lea rax, [rip+disp32]` (48 8D 05)
             for (size_t b = (off >= 24u ? off - 24u : 0u); b + 7u <= off; ++b) {
                 if (fn[b] == 0x48u && fn[b + 1u] == 0x8Du && fn[b + 2u] == 0x05u) {
                     int32_t disp = 0;
@@ -2818,7 +2731,6 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
             if (!tmp.empty()) addr_build_mode5 = tmp[0];
         }
 
-        // `mov byte ptr [r15+r9], 1` (43 C6 04 0F 01) -> prov_get_ctrl + tag_is_same right after
         if (!off_closed_set && ins.len == 5u &&
             p[0] == 0x43u && p[1] == 0xC6u && p[2] == 0x04u && p[3] == 0x0Fu && p[4] == 0x01u) {
             off_closed_set = off;
@@ -2830,20 +2742,17 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
             }
         }
 
-        // Jump table load: `mov ecx, dword ptr [r10 + rax*4 + disp32]` (41 8B 8C 82 <disp32>)
         if (!jt_rva && ins.len == 8u &&
             p[0] == 0x41u && p[1] == 0x8Bu && p[2] == 0x8Cu && p[3] == 0x82u) {
             std::memcpy(&jt_rva, p + 4u, 4u);
         }
 
-        // `imul rcx, qword ptr [rip + disp32]` (48 0F AF 0D <disp32>)
         if (!addr_strat_mul && ins.len == 8u &&
             p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x0Du) {
             int32_t disp = 0;
             std::memcpy(&disp, p + 4u, 4u);
             addr_strat_mul = reinterpret_cast<uintptr_t>(fn + off + 8u) + static_cast<ptrdiff_t>(disp);
             off_strat_mul  = off;
-            // Preceding call is calc_strat_speed (`call rel32` 8 bytes earlier: 5B call + 3B `mov rcx,[rax]`)
             if (off >= 8u && fn[off - 8u] == 0xE8u) {
                 int32_t rel = 0;
                 std::memcpy(&rel, fn + off - 7u, 4u);
@@ -2851,7 +2760,6 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
             }
         }
 
-        // `movsxd rbx, dword ptr [rip + disp32]` (48 63 1D <disp32>)
         if (!addr_mode5_mul && off_strat_mul != 0u && ins.len == 7u &&
             p[0] == 0x48u && p[1] == 0x63u && p[2] == 0x1Du) {
             int32_t disp = 0;
@@ -2859,7 +2767,6 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
             addr_mode5_mul = reinterpret_cast<uintptr_t>(fn + off + 7u) + static_cast<ptrdiff_t>(disp);
         }
 
-        // `call rel32; mov bl, 1` (E8 xx xx xx xx B3 01) -> reconstruct_path
         if (!addr_reconstruct && ins.is_direct_call_rel32 && off + 7u <= kScanLen &&
             p[5] == 0xB3u && p[6] == 0x01u) {
             addr_reconstruct = reinterpret_cast<uintptr_t>(fn + off + 5u) + static_cast<ptrdiff_t>(ins.rel32);
@@ -2873,7 +2780,6 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
         return false;
     }
 
-    // 3. Read 6-entry switch jump table (cases 0..5)
     uint32_t jt[6]{};
     if (!eng::patch::SafeReadBytes(host_base + jt_rva, jt, sizeof(jt))) {
         return false;
@@ -2910,7 +2816,6 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
     const uintptr_t addr_is_at_war  = c3[4];
     const uintptr_t addr_prov_case3 = c3[5];
 
-    // 4. Find rel_can_use_path: call immediately after is_at_war in [off_strat_mul..off_strat_mul+0x150)
     uintptr_t addr_rel_can_use = 0u;
     tmp.clear();
     read_call_at(off_strat_mul, std::min<size_t>(off_strat_mul + 0x150u, kScanLen), tmp);
@@ -2945,12 +2850,6 @@ bool ValidateAndBindLandAStar(uintptr_t host_base, const hoi4_sigs::ResolvedSigs
     return true;
 }
 
-// ============================================================================
-// CArmy::CalcOrgRegain Unconditional CTriggerScope Skip (0x0CE4AE5)
-// Checks state->dynamic_modifiers ([rbx+0x7b0], count [rbx+0x7bc]) for any
-// entry matching org_dyn_mod_id (0x4D) BEFORE constructing CTriggerScope.
-// Preserves rbx, rcx, rdi, rsi, rbp, rsp, r12-r15; uses only scratch regs.
-// ============================================================================
 size_t EmitOrgRegainScopeSkipStubBytes(
     uint8_t* out, size_t cap, uintptr_t stub_base,
     uintptr_t skip_dst, uintptr_t resume_dst, uint8_t mod_id, uintptr_t shards_addr) noexcept {
@@ -2974,53 +2873,53 @@ size_t EmitOrgRegainScopeSkipStubBytes(
     };
 
     static constexpr uint8_t kHead[] = {
-        0x8B, 0x83, 0xBC, 0x07, 0x00, 0x00, // mov eax, dword ptr [rbx + 0x7bc]
-        0x85, 0xC0,                         // test eax, eax
-        0x7E, 0x00                          // jle .skip_scope
+        0x8B, 0x83, 0xBC, 0x07, 0x00, 0x00,
+        0x85, 0xC0,
+        0x7E, 0x00
     };
     if (!emit(kHead, sizeof(kHead))) return 0u;
     const size_t fix_jle_skip = pos - 1u;
 
     static constexpr uint8_t kOuterInit[] = {
-        0x4C, 0x8B, 0x83, 0xB0, 0x07, 0x00, 0x00, // mov r8, qword ptr [rbx + 0x7b0]
-        0x41, 0x89, 0xC1                          // mov r9d, eax
+        0x4C, 0x8B, 0x83, 0xB0, 0x07, 0x00, 0x00,
+        0x41, 0x89, 0xC1
     };
     if (!emit(kOuterInit, sizeof(kOuterInit))) return 0u;
     const size_t lbl_outer = pos;
 
     static constexpr uint8_t kOuterBody1[] = {
-        0x49, 0x8B, 0x50, 0x18,                   // mov rdx, qword ptr [r8 + 0x18]
-        0x48, 0x85, 0xD2,                         // test rdx, rdx
-        0x74, 0x00                                // je .next_outer
+        0x49, 0x8B, 0x50, 0x18,
+        0x48, 0x85, 0xD2,
+        0x74, 0x00
     };
     if (!emit(kOuterBody1, sizeof(kOuterBody1))) return 0u;
     const size_t fix_je_next = pos - 1u;
 
     static constexpr uint8_t kOuterBody2[] = {
-        0x44, 0x8B, 0x9A, 0xC4, 0x01, 0x00, 0x00, // mov r11d, dword ptr [rdx + 0x1c4]
-        0x45, 0x85, 0xDB,                         // test r11d, r11d
-        0x7E, 0x00                                // jle .next_outer
+        0x44, 0x8B, 0x9A, 0xC4, 0x01, 0x00, 0x00,
+        0x45, 0x85, 0xDB,
+        0x7E, 0x00
     };
     if (!emit(kOuterBody2, sizeof(kOuterBody2))) return 0u;
     const size_t fix_jle_next = pos - 1u;
 
     static constexpr uint8_t kInnerInit[] = {
-        0x4C, 0x8B, 0x92, 0xB8, 0x01, 0x00, 0x00  // mov r10, qword ptr [rdx + 0x1b8]
+        0x4C, 0x8B, 0x92, 0xB8, 0x01, 0x00, 0x00
     };
     if (!emit(kInnerInit, sizeof(kInnerInit))) return 0u;
     const size_t lbl_inner = pos;
 
     const uint8_t kCmpMod[] = {
-        0x41, 0x83, 0x3A, mod_id,                 // cmp dword ptr [r10], mod_id
-        0x74, 0x00                                // je .need_scope
+        0x41, 0x83, 0x3A, mod_id,
+        0x74, 0x00
     };
     if (!emit(kCmpMod, sizeof(kCmpMod))) return 0u;
     const size_t fix_je_need = pos - 1u;
 
     static constexpr uint8_t kInnerStep[] = {
-        0x49, 0x81, 0xC2, 0xD8, 0x00, 0x00, 0x00, // add r10, 0xd8
-        0x41, 0xFF, 0xCB,                         // dec r11d
-        0x75, 0x00                                // jnz .inner
+        0x49, 0x81, 0xC2, 0xD8, 0x00, 0x00, 0x00,
+        0x41, 0xFF, 0xCB,
+        0x75, 0x00
     };
     if (!emit(kInnerStep, sizeof(kInnerStep))) return 0u;
     {
@@ -3039,9 +2938,9 @@ size_t EmitOrgRegainScopeSkipStubBytes(
     }
 
     static constexpr uint8_t kOuterStep[] = {
-        0x49, 0x83, 0xC0, 0x40,                   // add r8, 0x40
-        0x41, 0xFF, 0xC9,                         // dec r9d
-        0x75, 0x00                                // jnz .outer
+        0x49, 0x83, 0xC0, 0x40,
+        0x41, 0xFF, 0xC9,
+        0x75, 0x00
     };
     if (!emit(kOuterStep, sizeof(kOuterStep))) return 0u;
     {
@@ -3058,17 +2957,17 @@ size_t EmitOrgRegainScopeSkipStubBytes(
     }
     if (shards_addr != 0u) {
         static constexpr uint8_t kShardHead[] = {
-            0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00, // mov eax, dword ptr gs:[0x48]
-            0xC1, 0xE8, 0x02,                               // shr eax, 2
-            0x83, 0xE0, 0x0F,                               // and eax, 15
-            0x48, 0xC1, 0xE0, 0x06,                         // shl rax, 6
-            0x48, 0xBA                                      // movabs rdx, shards_addr
+            0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00,
+            0xC1, 0xE8, 0x02,
+            0x83, 0xE0, 0x0F,
+            0x48, 0xC1, 0xE0, 0x06,
+            0x48, 0xBA
         };
         if (!emit(kShardHead, sizeof(kShardHead))) return 0u;
         if (pos + 12u > cap) return 0u;
         std::memcpy(out + pos, &shards_addr, 8u);
         pos += 8u;
-        static constexpr uint8_t kShardInc[] = { 0x48, 0xFF, 0x04, 0x02 }; // inc qword ptr [rdx + rax]
+        static constexpr uint8_t kShardInc[] = { 0x48, 0xFF, 0x04, 0x02 };
         if (!emit(kShardInc, sizeof(kShardInc))) return 0u;
     }
     if (!emit_jmp32(skip_dst)) return 0u;
@@ -3079,7 +2978,7 @@ size_t EmitOrgRegainScopeSkipStubBytes(
         if (dn < -128 || dn > 127) return 0u;
         out[fix_je_need] = static_cast<uint8_t>(static_cast<int8_t>(dn));
     }
-    static constexpr uint8_t kOrigLea[] = { 0x48, 0x8D, 0x8D, 0xB0, 0x05, 0x00, 0x00 }; // lea rcx, [rbp + 0x5b0]
+    static constexpr uint8_t kOrigLea[] = { 0x48, 0x8D, 0x8D, 0xB0, 0x05, 0x00, 0x00 };
     if (!emit(kOrigLea, sizeof(kOrigLea))) return 0u;
     if (!emit_jmp32(resume_dst)) return 0u;
     return pos;
@@ -3111,11 +3010,6 @@ bool InstallOrgRegainScopeSkipStub(
     return ok;
 }
 
-// ============================================================================
-// Player Frontline Dead Debug Loop Skip (0x01574B45..0x015756DC)
-// Runtime-verifies 0x001542E0 starts with ret / ret 0 before bypassing the
-// 2,967-byte zero-side-effect std::string formatting loop.
-// ============================================================================
 bool InstallFrontlineDbgSkipStub(
     uintptr_t host_base, uint32_t rva_start, uint32_t rva_end, uint32_t rva_stub) noexcept {
     if (!rva_start || !rva_end || !rva_stub || rva_end <= rva_start) return false;
@@ -3138,7 +3032,6 @@ bool InstallFrontlineDbgSkipStub(
         eng::patch::SealNearPool();
         return false;
     }
-    // movabs rax, &g_e2_frt_dbg_skip; inc qword ptr [rax]; jmp dst
     const uintptr_t ctr_addr = reinterpret_cast<uintptr_t>(&g_e2_frt_dbg_skip);
     stub[0] = 0x48u; stub[1] = 0xB8u;
     std::memcpy(stub + 2u, &ctr_addr, 8u);
@@ -3157,13 +3050,6 @@ bool InstallFrontlineDbgSkipStub(
     return ok;
 }
 
-// ============================================================================
-// CRefPtr::_pPtr Zero-Frame Guarded Fast Patch (0x1564CD0/D50)
-// Replaces 18-byte prologue (push rbx; sub rsp, 0x30; cmp [flag], 0; mov rbx, rcx; je)
-// with zero-frame inline fastpath:
-//   cmp byte ptr [g_assert_enabled], 0; jne +4; mov rax, [rcx]; ret; jmp slow_stub
-// Preserves 100% vanilla assert path if -debug ever enables g_assert_enabled!
-// ============================================================================
 bool InstallRefPtrFastPatch(
     const char* name, uintptr_t host_base, uint32_t fn_rva, uint32_t flag_rva) noexcept {
     if (!fn_rva || !flag_rva) return false;
@@ -3190,7 +3076,6 @@ bool InstallRefPtrFastPatch(
         eng::patch::SealNearPool();
         return false;
     }
-    // Slow stub: push rbx; sub rsp, 0x30; mov rbx, rcx; jmp fn_addr + 18
     static constexpr uint8_t kSlowHead[9] = {
         0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0xD9
     };
@@ -3216,10 +3101,10 @@ bool InstallRefPtrFastPatch(
     pat18[0] = 0x80u; pat18[1] = 0x3Du;
     const int32_t nd32 = static_cast<int32_t>(new_disp64);
     std::memcpy(pat18 + 2u, &nd32, 4u);
-    pat18[6]  = 0x00u; // cmp byte ptr [g_assert_enabled], 0
-    pat18[7]  = 0x75u; pat18[8] = 0x04u; // jne +4 -> pat18[13]
-    pat18[9]  = 0x48u; pat18[10] = 0x8Bu; pat18[11] = 0x01u; // mov rax, [rcx]
-    pat18[12] = 0xC3u; // ret
+    pat18[6]  = 0x00u;
+    pat18[7]  = 0x75u; pat18[8] = 0x04u;
+    pat18[9]  = 0x48u; pat18[10] = 0x8Bu; pat18[11] = 0x01u;
+    pat18[12] = 0xC3u;
     pat18[13] = 0xE9u;
     const int32_t rs32 = static_cast<int32_t>(rel_stub);
     std::memcpy(pat18 + 14u, &rs32, 4u);
@@ -3227,18 +3112,14 @@ bool InstallRefPtrFastPatch(
     return eng::patch::InstallCodeBytesPatch(name, fn_addr, exp18, pat18, sizeof(exp18));
 }
 
-// ============================================================================
-// Supply Country Consumer-to-Province Distribution (0x012B6200)
-// 100% bit-exact zero-idiv fastpath + inlined tag_to_idx + exact tail order!
-// ============================================================================
 constexpr int64_t kE2FixedOne     = 100000LL;
-constexpr int64_t kE2SafeMulLimit = 92233720368547LL; // INT64_MAX / 100000
+constexpr int64_t kE2SafeMulLimit = 92233720368547LL;
 
 __forceinline int64_t ComputeSupCtry2RatioExact(
     int64_t rcx, int64_t r8, int64_t sub_val, bool& fast_div) noexcept {
     if (static_cast<uint64_t>(rcx) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
         fast_div = true;
-        return kE2FixedOne; // Vanilla: rdi = 0xFFFFFFFF -> cmovg rdi, 0x186A0 => 100000
+        return kE2FixedOne;
     }
     if (rcx == 0LL) {
         fast_div = true;
@@ -3432,11 +3313,6 @@ void __fastcall DetourSupplyCtry2Prov(uint8_t* self) noexcept {
     }
 }
 
-// ============================================================================
-// Equipment Validity Chain (0x00CF5230)
-// Zero-frame fast walk when no ancestor has a non-empty trigger; lazily
-// constructs ONE reused CTriggerScope across triggered ancestors.
-// ============================================================================
 thread_local uint32_t t_e2_eq_chain_batch = 0u;
 
 __declspec(noinline) uint8_t __fastcall EquipValidChainSlow(
@@ -3499,10 +3375,6 @@ uint8_t __fastcall DetourEquipValidChain(const uint8_t* equip, void* country) no
     return 1u;
 }
 
-// ============================================================================
-// Strength Ratio Zero-IDIV Leaf (0x00FFBDE0)
-// 100% bit-exact including 0x7FFFFFFFFFFFFFFE overflow sentinel -> 100000!
-// ============================================================================
 thread_local uint32_t t_e2_str_ratio_batch = 0u;
 
 __forceinline int64_t CalcStrengthRatioExact(int64_t cur, int64_t max_val, bool& fast_hit) noexcept {
@@ -3519,7 +3391,6 @@ __forceinline int64_t CalcStrengthRatioExact(int64_t cur, int64_t max_val, bool&
         return kE2FixedOne;
     }
     if (static_cast<uint64_t>(cur) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
-        // Vanilla 0x00FFBE1F: mov eax, 0xFFFFFFFF (zero-extended -> 4294967295) -> min(rax, 100000) == 100000!
         fast_hit = true;
         return kE2FixedOne;
     }
@@ -3541,9 +3412,6 @@ int64_t* __fastcall DetourCalcStrengthRatio(const uint8_t* obj, int64_t* out) no
     return out;
 }
 
-// ============================================================================
-// OpenList BFS Ring-Buffer 5x idiv r15d -> Branchless cmove
-// ============================================================================
 uint32_t InstallOpenListIdivPatches(uintptr_t host_base, const uint32_t sites[5]) noexcept {
     static constexpr uint8_t kExpR14[29] = {
         0x41, 0x8D, 0x46, 0x01, 0x85, 0xC0, 0x79, 0x0E,
@@ -3551,10 +3419,10 @@ uint32_t InstallOpenListIdivPatches(uintptr_t host_base, const uint32_t sites[5]
         0x99, 0x41, 0xF7, 0xFF, 0x44, 0x8B, 0xF2
     };
     static constexpr uint8_t kPatR14[29] = {
-        0x41, 0xFF, 0xC6,             // inc r14d
-        0x45, 0x39, 0xFE,             // cmp r14d, r15d
-        0x31, 0xC0,                   // xor eax, eax
-        0x44, 0x0F, 0x44, 0xF0,       // cmove r14d, eax
+        0x41, 0xFF, 0xC6,
+        0x45, 0x39, 0xFE,
+        0x31, 0xC0,
+        0x44, 0x0F, 0x44, 0xF0,
         0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
         0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
     };
@@ -3564,10 +3432,10 @@ uint32_t InstallOpenListIdivPatches(uintptr_t host_base, const uint32_t sites[5]
         0x99, 0x41, 0xF7, 0xFF, 0x8B, 0xF2
     };
     static constexpr uint8_t kPatEsi[26] = {
-        0xFF, 0xC6,                   // inc esi
-        0x44, 0x39, 0xFE,             // cmp esi, r15d
-        0x31, 0xC0,                   // xor eax, eax
-        0x0F, 0x44, 0xF0,             // cmove esi, eax
+        0xFF, 0xC6,
+        0x44, 0x39, 0xFE,
+        0x31, 0xC0,
+        0x0F, 0x44, 0xF0,
         0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
         0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
     };
@@ -3587,11 +3455,8 @@ uint32_t InstallOpenListIdivPatches(uintptr_t host_base, const uint32_t sites[5]
     return patched;
 }
 
-} // namespace
+}
 
-// Shared @TAG / @STATE / @NUMBER Dynamic Prefix Formatter (0 Heap Allocs!)
-// Exact parity with CScriptedValue::BuildVariableName (0x0058DB76..0x0058DE36)
-// and ScopeFromFixedPointId (0x0058CA50..0x0058D1BF).
 bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
                                void* scope_ctx,
                                char* dst,
@@ -3616,7 +3481,7 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
         if (!mgr || !gs || !g_ctx.off_gs_tag_to_idx || !g_ctx.off_gs_countries) return false;
 
         const uint32_t raw3 = static_cast<uint32_t>(fp) & 0x0FFFFFFFu;
-        if ((raw3 & 0x0F000000u) != 0u) return false; // bits 24..27 non-zero -> not a 3-byte ASCII tag!
+        if ((raw3 & 0x0F000000u) != 0u) return false;
         char tag_buf[4]{
             static_cast<char>(raw3 & 0xFFu),
             static_cast<char>((raw3 >> 8) & 0xFFu),
@@ -3638,7 +3503,6 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
         const int32_t resolved_id = resolved_tbl[raw_id];
         if (resolved_id <= 0) return false;
 
-        // Strict bounds + null checks on t2i, countries, and tag_strs (prevents -1 / 0xFFFFFFFF OOB!).
         const int32_t t2i_cnt  = *reinterpret_cast<const int32_t*>(gs + g_ctx.off_gs_tag_to_idx + 0x0Cu);
         const int32_t ctry_cnt = *reinterpret_cast<const int32_t*>(gs + g_ctx.off_gs_countries + 0x0Cu);
         const int32_t tstr_cnt = *reinterpret_cast<const int32_t*>(gs + 0x364);
@@ -3680,8 +3544,6 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
         return false;
     }
 
-    // Both state-ID path (int_to_string(whole)) and numeric path (uint32_to_string(whole) + optional "_" + frac)
-    // produce bit-identical ASCII output! Verified separator literal at hoi4+0x27A3D64 is "_".
     if (fp >= 0LL && tag_hi == 0ULL) {
         const int64_t whole = FixedDiv100k(fp);
         const int32_t frac  = static_cast<int32_t>(fp - whole * 100000LL);
@@ -3697,15 +3559,6 @@ bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
     return false;
 }
 
-// ============================================================================
-// CProduction::HourlyUpdate (0x00EDFAC0)
-//   - Stack-local tmp_buf[64] (heap fallback >64) eliminates TLS static guard +
-//     per-country CArray Alloc/Free in Loop 1.
-//   - Per-call 16-slot direct-mapped (eq_ptr -> valid) memo for constant country->tag
-//     (Loop 1 is strictly read-only until RemoveLines at 0x00EDFCD6).
-//   - 4-entry TLS vtable cache replacing MSVC __RTDynamicCast in Loop 2 (fallback to
-//     __RTDynamicCast on unseen vtables). 100% bit-exact.
-// ============================================================================
 struct ProdVtblCastEntry {
     uintptr_t vtbl    = 0u;
     intptr_t  delta   = 0;
@@ -3742,7 +3595,6 @@ __forceinline uint8_t* FastCastGenToBldProdLine(void* line, uint64_t& local_vtc_
 }
 
 void __fastcall DetourProdHourlyUpdate(uint8_t* prod) {
-    // 1. Exact fixed-point cap update on [prod + 0x4C8] (0x00EDFAE7..0x00EDFB6F)
     const int64_t q0 = FixedDiv100k(*reinterpret_cast<const int64_t*>(prod + 0x390));
     const int32_t diff32 = static_cast<int32_t>(q0) - *reinterpret_cast<const int32_t*>(prod + 0x3C8);
     const int64_t scaled = static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(diff32) * 100000LL) *
@@ -3755,7 +3607,6 @@ void __fastcall DetourProdHourlyUpdate(uint8_t* prod) {
     if (cur4c8 < lim) lim = cur4c8;
     *reinterpret_cast<int32_t*>(prod + 0x4C8) = lim;
 
-    // 2. Loop 1: collect invalid production lines using stack buffer + 16-slot (eq -> valid) memo
     void* stack_buf[64];
     std::vector<void*> heap_buf;
     void** invalid_ptr = stack_buf;
@@ -3816,7 +3667,6 @@ void __fastcall DetourProdHourlyUpdate(uint8_t* prod) {
                         invalid_cnt > 0 ? (invalid_ptr + invalid_cnt) : nullptr };
     g_fn_prod_remove_lines(prod, &span, 0u);
 
-    // 3. Mid-section state updates (0x00EDFCDE..0x00EDFD0C)
     if (prod[0x4C0] != 0u) {
         g_fn_prod_ee2d10(prod);
         prod[0x4C0] = 0u;
@@ -3826,7 +3676,6 @@ void __fastcall DetourProdHourlyUpdate(uint8_t* prod) {
         g_fn_prod_ee3510(prod, 1u);
     }
 
-    // 4. Loop 2: backwards scan of building production lines with 4-entry TLS vtable cache
     const int32_t bld_cnt = *reinterpret_cast<const int32_t*>(prod + 0x7C);
     uint64_t local_vtc_hits = 0u;
     for (int64_t idx = static_cast<int64_t>(bld_cnt) - 1; idx >= 0; --idx) {
@@ -3877,7 +3726,6 @@ bool ValidateAndBindProdHourlyUpdate(uintptr_t host_base, const hoi4_sigs::Resol
         if (ins.len == 0u) break;
         const uint8_t* const p = fn + off;
 
-        // `imul rcx, qword ptr [rip + disp32]` (48 0F AF 0D <disp32>)
         if (!scale_global && ins.len == 8u &&
             p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x0Du) {
             int32_t disp = 0;
@@ -3885,7 +3733,6 @@ bool ValidateAndBindProdHourlyUpdate(uintptr_t host_base, const hoi4_sigs::Resol
             scale_global = reinterpret_cast<uintptr_t>(fn + off + 8u) + static_cast<ptrdiff_t>(disp);
         }
 
-        // `lea r9, [rip + disp32]` (4C 8D 0D) followed by `lea r8, [rip + disp32]` (4C 8D 05)
         if (!td_dst && ins.len == 7u && p[0] == 0x4Cu && p[1] == 0x8Du && p[2] == 0x0Du &&
             off + 14u <= kScanLen && p[7] == 0x4Cu && p[8] == 0x8Du && p[9] == 0x05u) {
             int32_t d9 = 0, d8 = 0;
@@ -3903,13 +3750,8 @@ bool ValidateAndBindProdHourlyUpdate(uintptr_t host_base, const hoi4_sigs::Resol
         off += ins.len;
     }
 
-    // Expected direct calls in body before epilogue (excluding TLS init stub calls after ret):
-    // [0]=0xC30880 (eq_valid), [1]=memcpy, [2]=0xEE5830 (remove_lines),
-    // [3]=0xEE2D10, [4]=0xEE7E60, [5]=0xEE7E60 (dup!), [6]=0xEE3510,
-    // [7]=__RTDynamicCast, [8]=0x11695B0, [9]=0x726990, [10]=0xEE54A0,
-    // [11]=0xC0B430, [12]=0x1169800, [13]=0xED5610
     if (!scale_global || !td_src || !td_dst || calls.size() < 14u) return false;
-    if (calls[4].tgt != calls[5].tgt) return false; // structural cross-check on 0xEE7E60!
+    if (calls[4].tgt != calls[5].tgt) return false;
 
     g_prod_scale_global    = reinterpret_cast<const int64_t*>(scale_global);
     g_prod_td_src          = reinterpret_cast<void*>(td_src);
@@ -3929,12 +3771,6 @@ bool ValidateAndBindProdHourlyUpdate(uintptr_t host_base, const hoi4_sigs::Resol
     return true;
 }
 
-// ============================================================================
-// SupplyFlowCollect (0x0117F3D0)
-//   - Deduplicates pure 0x7429B0(country) call (2 -> 1).
-//   - Hoists CCountryTag::GetIndex(country + 8) ONCE before both loops (was per-node!).
-//   - Preserves exact fixed-point FixedDiv100k + exact IPdxAllocator growth.
-// ============================================================================
 struct SfcOutItem16 {
     void*   node_ptr;
     int64_t val;
@@ -3985,7 +3821,6 @@ int64_t* __fastcall DetourSupplyFlowCollect(int64_t* out_sum, void* /*unused_rdx
         return out_sum;
     }
 
-    // Hoist CCountryTag::GetIndex ONCE for both loops (constant country->tag!)
     const uint32_t raw_tag = *reinterpret_cast<const uint32_t*>(ctry_tag);
     const int64_t ctry_idx = (raw_tag == 0u) ? 0LL : static_cast<int64_t>(g_fn_sfc_tag_idx(ctry_tag));
 
@@ -4042,7 +3877,6 @@ bool ValidateAndBindSupplyFlowCollect(uintptr_t host_base, const hoi4_sigs::Reso
         if (ins.len == 0u) break;
         const uint8_t* const p = fn + off;
 
-        // `movss xmm6, dword ptr [rip + disp32]` (F3 0F 10 35 <disp32>)
         if (!grow_ptr && ins.len == 8u &&
             p[0] == 0xF3u && p[1] == 0x0Fu && p[2] == 0x10u && p[3] == 0x35u) {
             int32_t disp = 0;
@@ -4050,14 +3884,12 @@ bool ValidateAndBindSupplyFlowCollect(uintptr_t host_base, const hoi4_sigs::Reso
             grow_ptr = reinterpret_cast<uintptr_t>(fn + off + 8u) + static_cast<ptrdiff_t>(disp);
         }
 
-        // `movabs rbp, 0x29F16B11C6D1E109`
         if (!has_magic && ins.len == 10u && p[0] == 0x48u && p[1] == 0xBDu) {
             uint64_t imm = 0u;
             std::memcpy(&imm, p + 2u, 8u);
             if (imm == 0x29F16B11C6D1E109ULL) has_magic = true;
         }
 
-        // `imul rcx, qword ptr [rip + disp32]` (48 0F AF 0D <disp32>)
         if (ins.len == 8u && p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x0Du) {
             int32_t disp = 0;
             std::memcpy(&disp, p + 4u, 4u);
@@ -4074,7 +3906,6 @@ bool ValidateAndBindSupplyFlowCollect(uintptr_t host_base, const hoi4_sigs::Reso
         off += ins.len;
     }
 
-    // Expected direct calls: [0]=0x7429B0, [1]=0xC0C530, [2]=memcpy, [3]=0x7429B0, [4]=0xC0C530, [5]=memcpy
     if (!has_magic || !grow_ptr || !mul1 || mul1 != mul2 || calls.size() < 5u) return false;
     fn_lists1 = calls[0];
     fn_tag1   = calls[1];
@@ -4089,11 +3920,6 @@ bool ValidateAndBindSupplyFlowCollect(uintptr_t host_base, const hoi4_sigs::Reso
     return true;
 }
 
-// ============================================================================
-// ArenaAlloc40Zero (0x00EFEBD0)
-//   - Replaces scalar 5-qword zero loop with std::memset(ptr, 0, count * 40u).
-//   - Falls back to vanilla if assert_enabled != 0. 100% bit-exact.
-// ============================================================================
 void* __fastcall DetourArenaAlloc40Zero(uint8_t** arena_slot, void** out_span, int32_t count) {
     if (g_arena_assert_enabled && *g_arena_assert_enabled != 0u && g_orig_arena_alloc40_zero) {
         return g_orig_arena_alloc40_zero(arena_slot, out_span, count);
@@ -4131,20 +3957,17 @@ bool ValidateAndBindArenaAlloc40Zero(uintptr_t host_base, const hoi4_sigs::Resol
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, kScanLen - off);
         if (ins.len == 0u) break;
         const uint8_t* const p = fn + off;
-        // `lea esi, [rbx + rbx*4]; shl esi, 3` (8D 34 9B C1 E6 03)
         if (!has_mul40 && off + 6u <= kScanLen &&
             p[0] == 0x8Du && p[1] == 0x34u && p[2] == 0x9Bu &&
             p[3] == 0xC1u && p[4] == 0xE6u && p[5] == 0x03u) {
             has_mul40 = true;
         }
-        // `cmp byte ptr [rip + disp32], 0` (80 3D <disp32> 00)
         if (!has_assert_cmp && ins.len == 7u && p[0] == 0x80u && p[1] == 0x3Du && p[6] == 0x00u) {
             int32_t disp = 0;
             std::memcpy(&disp, p + 2u, 4u);
             const uintptr_t tgt = reinterpret_cast<uintptr_t>(fn + off + 7u) + static_cast<ptrdiff_t>(disp);
             if (tgt == expected_assert) has_assert_cmp = true;
         }
-        // `lea rax, [rax + 0x28]` (48 8D 40 28)
         if (!has_step40 && ins.len == 4u &&
             p[0] == 0x48u && p[1] == 0x8Du && p[2] == 0x40u && p[3] == 0x28u) {
             has_step40 = true;
@@ -4156,11 +3979,6 @@ bool ValidateAndBindArenaAlloc40Zero(uintptr_t host_base, const hoi4_sigs::Resol
     return true;
 }
 
-// ============================================================================
-// 4x UpdateSupply Critical-Path lock-xadd Batched Lambdas
-//   0x0F52CA0 (node sort, cap=64), 0x0F52D10 (country prov, cap=32),
-//   0x0F522C0 (country upd, cap=32), 0x0F52110 (prov mod, cap=64)
-// ============================================================================
 __forceinline uint8_t* FastSupPtrDeref(uint8_t* const* slot) noexcept {
     if (g_e4_assert_enabled_slot && *g_e4_assert_enabled_slot == 0u) {
         uint8_t* const p = *slot;
@@ -4169,7 +3987,6 @@ __forceinline uint8_t* FastSupPtrDeref(uint8_t* const* slot) noexcept {
     return g_fn_e4_sup_deref ? g_fn_e4_sup_deref(slot) : *slot;
 }
 
-// E4-4a: 0x00F52CA0 (112B) — node-level SupplyNodeStableSort batching
 void __fastcall DetourSupLambdaSort(void* task_wrap) {
     auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
@@ -4205,7 +4022,6 @@ void __fastcall DetourSupLambdaSort(void* task_wrap) {
     g_e4_sup_lambda_batches.fetch_add(batches, std::memory_order_relaxed);
 }
 
-// E4-4b: 0x00F52D10 (202B) — country-level consumer->prov + post-pass batching
 void __fastcall DetourSupLambdaCtryProv(void* task_wrap) {
     auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
@@ -4252,7 +4068,6 @@ void __fastcall DetourSupLambdaCtryProv(void* task_wrap) {
     g_e4_sup_lambda_batches.fetch_add(batches, std::memory_order_relaxed);
 }
 
-// E4-4c: 0x00F522C0 (161B) — country-level supply update batching
 void __fastcall DetourSupLambdaCtryUpd(void* task_wrap) {
     auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
@@ -4293,7 +4108,6 @@ void __fastcall DetourSupLambdaCtryUpd(void* task_wrap) {
     g_e4_sup_lambda_batches.fetch_add(batches, std::memory_order_relaxed);
 }
 
-// E4-4d: 0x00F52110 (412B) — node-level province supply modifier batching
 void __fastcall DetourSupLambdaProvMod(void* task_wrap) {
     auto* const ctx = *reinterpret_cast<uint8_t**>(reinterpret_cast<uint8_t*>(task_wrap) + 8);
     const int32_t stride = *reinterpret_cast<const int32_t*>(ctx + 0x20);
@@ -4360,10 +4174,6 @@ void __fastcall DetourSupLambdaProvMod(void* task_wrap) {
     g_e4_sup_lambda_batches.fetch_add(batches, std::memory_order_relaxed);
 }
 
-// ============================================================================
-// CProductionLine::CanProduce (0x00C30880, 39B) Zero-Frame Fastpath
-// Zero pointer caching -> 100% UAF-free for dynamic equipment designer variants!
-// ============================================================================
 thread_local uint32_t t_e4_can_produce_batch = 0u;
 
 uint8_t __fastcall DetourProdLineCanProduce(const uint8_t* prod_line, void* tag) noexcept {
@@ -4395,7 +4205,6 @@ uint8_t __fastcall DetourProdLineCanProduce(const uint8_t* prod_line, void* tag)
     return g_fn_e4_equip_valid_chain(node, tag);
 }
 
-// UpdateSupply & CanProduce Binding Validators (strict decoded-instruction verification before hooking)
 bool ValidateAndBindSupLambdaSort(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
     if (!s.rva_sup_lambda_sort || s.near_sup_lambda_sort < 5u || !s.rva_sup_node_stable_sort) return false;
     const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_lambda_sort);
@@ -4549,7 +4358,6 @@ bool ValidateAndBindProdLineCanProduce(uintptr_t host_base, const hoi4_sigs::Res
         off += ins.len;
     }
     if (!has_3f8 || !has_eq_call) return false;
-    // Also verify EquipValidChain (+0x5E0, +0x14, +0x548, +0x540) structure
     const uint8_t* const eq_fn = reinterpret_cast<const uint8_t*>(want_eq);
     bool has_5e0 = false, has_548 = false, has_540 = false;
     off = 0u;
@@ -4569,16 +4377,6 @@ bool ValidateAndBindProdLineCanProduce(uintptr_t host_base, const hoi4_sigs::Res
     return true;
 }
 
-// ============================================================================
-// CRT memcmp, Simulation Leaves & Air Hotspots (0-RVA, Pure Baseline SSE2, 0-LSB Bit-Exact)
-//   E5-2 : Static CRT memcmp (0x02611CE0) -> unaligned SSE2 _mm_loadu_si128
-//   E5-3a: Supply route min-val updater (0x012C3840) -> 0-call leaf
-//   E5-3b: Unit strength-cap updater (0x00C8D2C0) -> inlined Handle + Ratio
-//   E5-3c: Airbase/unit metric vfunc (0x00CD5960) -> inlined 2x flag getters
-//   E5-4a: CCountry::CalcAirScore (0x0072E260) -> dedup + hoist + 3-insn stat
-//   E5-4b: CAirTheater::CollectMissionWings (0x00CC70A0) -> hoisted set insert
-// ============================================================================
-
 using FnE5CrtMemcmp         = int(__fastcall*)(const void*, const void*, size_t);
 using FnE5SupRouteMinVals   = void(__fastcall*)(uint8_t*);
 using FnE5UnitStrCap        = void(__fastcall*)(uint8_t*);
@@ -4595,15 +4393,14 @@ FnE5AirBaseMetric    g_orig_e5_airbase_metric   = nullptr;
 FnE5CalcAirScore     g_orig_e5_calc_air_score   = nullptr;
 FnE5CollectWings     g_orig_e5_collect_wings    = nullptr;
 
-// Dynamically extracted globals (0-RVA!)
-const uint8_t* const* g_e5_hmgr_high            = nullptr; // ResolveHandle (> 0x1268)
-const uint8_t* const* g_e5_hmgr_mid             = nullptr; // ResolveHandle (0x64..0x1268)
-const uint8_t* const* g_e5_hmgr_low             = nullptr; // ResolveHandle (< 0x64 array[100])
-const int64_t*        g_e5_airbase_metric_mul   = nullptr; // AirBaseMetricVfunc multiplier
-FnE5GetAirData        g_fn_e5_get_air_data      = nullptr; // CalcAirScore 0x7429B0
-const int64_t*        g_e5_air_score_mult_slot  = nullptr; // CalcAirScore SCORE_CALC_SCORE_MULT
-FnE5TagGetIndex       g_fn_e5_tag_idx           = nullptr; // Tag::GetIndex
-const float*          g_e5_cmw_grow_factor      = nullptr; // CollectMissionWings 1.5f growth
+const uint8_t* const* g_e5_hmgr_high            = nullptr;
+const uint8_t* const* g_e5_hmgr_mid             = nullptr;
+const uint8_t* const* g_e5_hmgr_low             = nullptr;
+const int64_t*        g_e5_airbase_metric_mul   = nullptr;
+FnE5GetAirData        g_fn_e5_get_air_data      = nullptr;
+const int64_t*        g_e5_air_score_mult_slot  = nullptr;
+FnE5TagGetIndex       g_fn_e5_tag_idx           = nullptr;
+const float*          g_e5_cmw_grow_factor      = nullptr;
 
 thread_local uint32_t t_e5_rmv_batch = 0u;
 thread_local uint32_t t_e5_usc_batch = 0u;
@@ -4611,7 +4408,6 @@ thread_local uint32_t t_e5_abm_batch = 0u;
 thread_local uint32_t t_e5_cas_batch = 0u;
 thread_local uint32_t t_e5_cmw_batch = 0u;
 
-// Inline 0x0228E760 + 0x0228C770 (Global Handle Resolver Robin-Hood lookup)
 __forceinline uint8_t* InlineResolveHandleE5(const uint32_t* h) noexcept {
     const uint32_t h0 = h[0];
     const uint32_t h1 = h[1];
@@ -4646,7 +4442,6 @@ __forceinline uint8_t* InlineResolveHandleE5(const uint32_t* h) noexcept {
     return nullptr;
 }
 
-// E5-2: Pure baseline SSE2 unaligned memcmp (0 aligned SIMD, 0 page over-reads, 0 atomics, exact -1/0/+1)
 __forceinline int E5CmpByteU8(uint8_t a, uint8_t b) noexcept {
     return (a < b) ? -1 : 1;
 }
@@ -4768,7 +4563,6 @@ int __fastcall DetourE5CrtMemcmp(const void* a_raw, const void* b_raw, size_t n)
     return 0;
 }
 
-// E5-3a: Supply route min-val updater (0x012C3840) — eliminates per-element call to CFixedPoint::operator-(100000)
 void __fastcall DetourE5SupRouteMinVals(uint8_t* obj) noexcept {
     const uint8_t* const sub = *reinterpret_cast<const uint8_t* const*>(obj + 0x80);
     const uint8_t* it  = *reinterpret_cast<const uint8_t* const*>(sub + 0x218);
@@ -4790,7 +4584,6 @@ void __fastcall DetourE5SupRouteMinVals(uint8_t* obj) noexcept {
     }
 }
 
-// E5-3b: Unit strength-cap updater (0x00C8D2C0) — 0-call leaf inlining ResolveHandle + CalcStrengthRatio
 void __fastcall DetourE5UnitStrCap(uint8_t* unit) noexcept {
     const auto* const h = reinterpret_cast<const uint32_t*>(unit + 0x740);
     if (h[0] == 0u && h[1] == 0u) {
@@ -4808,7 +4601,6 @@ void __fastcall DetourE5UnitStrCap(uint8_t* unit) noexcept {
     int64_t out_val = 0LL;
     if (max_val > 0LL) {
         const int64_t cur_val = *reinterpret_cast<const int64_t*>(obj + 0x38);
-        // Fast exact path for normal fixed-point range [0 .. 9.22e13]
         if (cur_val >= 0LL && cur_val <= 92233720368547LL && cap_base <= 92233720368547LL) {
             if (cur_val == 0LL) {
                 out_val = 0LL;
@@ -4821,7 +4613,6 @@ void __fastcall DetourE5UnitStrCap(uint8_t* unit) noexcept {
                 else if (out_val > cap_base) out_val = cap_base;
             }
         } else {
-            // 100% bit-exact fallback matching 0x00FFBDE0 + 0x00C8D309 overflow wrap semantics
             int64_t ratio = 0LL;
             if (static_cast<uint64_t>(cur_val) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
                 ratio = 0xFFFFFFFFLL;
@@ -4843,7 +4634,6 @@ void __fastcall DetourE5UnitStrCap(uint8_t* unit) noexcept {
     }
 }
 
-// E5-3c: Airbase/unit metric vfunc (0x00CD5960) — 0-call early-out + inlines 0x00C5ACF0 & 0x00C5B270
 int64_t* __fastcall DetourE5AirBaseMetricVfunc(uint8_t* self, int64_t* out_val, int64_t* out_scaled) noexcept {
     const uint8_t* const p = *reinterpret_cast<const uint8_t* const*>(self + 0x1E0);
     if (!p) {
@@ -4879,7 +4669,6 @@ int64_t* __fastcall DetourE5AirBaseMetricVfunc(uint8_t* self, int64_t* out_val, 
     return out_val;
 }
 
-// Guard: |stat| <= 9e7 && |cnt| <= 1e6 => |cnt * 100000 * stat| <= 9e18 < INT64_MAX (unsigned, zero UB)
 __forceinline int64_t ComputeAirScoreWingTerm(int64_t stat, int64_t cnt) noexcept {
     if (static_cast<uint64_t>(stat) + 90000000ULL <= 180000000ULL &&
         static_cast<uint64_t>(cnt) + 1000000ULL <= 2000000ULL) {
@@ -4892,7 +4681,6 @@ __forceinline int64_t ComputeAirScoreWingTerm(int64_t stat, int64_t cnt) noexcep
     return static_cast<int64_t>(wrapped_prod) / 100000LL;
 }
 
-// CCountry::CalcAirScore (0x0072E260) — dedup 0x7429B0 + hoist Tag::GetIndex + collapse 4 nested calls to 3 insns
 int64_t* __fastcall DetourE5CalcAirScore(uint8_t* country, int64_t* out_val, void* tooltip_str) noexcept {
     if (tooltip_str != nullptr) {
         return g_orig_e5_calc_air_score(country, out_val, tooltip_str);
@@ -4929,7 +4717,6 @@ int64_t* __fastcall DetourE5CalcAirScore(uint8_t* country, int64_t* out_val, voi
                 const int32_t wing_cnt = *reinterpret_cast<const int32_t*>(grp + 0x34);
                 for (int32_t w = 0; w < wing_cnt; ++w) {
                     const uint8_t* const wing = wings[w];
-                    // Collapses 0x00FEA9A0 -> 0x00FEAA50 -> 0x00FE84C0 -> 0x0109FB90(1)==0 (stat 0x33)
                     const int8_t mission_slot = *reinterpret_cast<const int8_t*>(wing + 0x970 + 0x18);
                     int64_t stat = 0LL;
                     if (mission_slot != -1) {
@@ -4956,7 +4743,6 @@ int64_t* __fastcall DetourE5CalcAirScore(uint8_t* country, int64_t* out_val, voi
     return out_val;
 }
 
-// E5-4b: CAirTheater::CollectMissionWings (0x00CC70A0) — hoists sorted-set insert out of innermost wing loop
 __forceinline void E5PushPtrPdxArray(uint8_t* arr, void* ptr, float grow_factor) noexcept {
     int32_t size = *reinterpret_cast<int32_t*>(arr + 0x0C);
     int32_t cap  = *reinterpret_cast<int32_t*>(arr + 0x08);
@@ -4990,7 +4776,6 @@ __forceinline void E5InsertUniqueSortedI32(uint8_t* arr, int32_t key, float grow
     int32_t cap   = *reinterpret_cast<int32_t*>(arr + 0x08);
     int32_t size  = *reinterpret_cast<int32_t*>(arr + 0x0C);
 
-    // Branchless lower_bound (signed int32 ascending, exact match to 0x00CC7300)
     int32_t base = 0;
     int32_t n = size;
     while (n > 0) {
@@ -5004,7 +4789,7 @@ __forceinline void E5InsertUniqueSortedI32(uint8_t* arr, int32_t key, float grow
         }
     }
     if (base < size && data[base] == key) {
-        return; // Already present — zero push/pop, zero realloc!
+        return;
     }
 
     if (size == cap) {
@@ -5038,7 +4823,6 @@ __forceinline void E5InsertUniqueSortedI32(uint8_t* arr, int32_t key, float grow
 }
 
 void __fastcall DetourE5CollectMissionWings(uint8_t* self, const uint8_t* filter) noexcept {
-    // 1. Reset bucket sizes (stride 0x18 at self+0x140, count self+0x14C)
     uint8_t* const buckets = *reinterpret_cast<uint8_t**>(self + 0x140);
     const int32_t bucket_cnt = *reinterpret_cast<const int32_t*>(self + 0x14C);
     for (int32_t b = 0; b < bucket_cnt; ++b) {
@@ -5051,7 +4835,6 @@ void __fastcall DetourE5CollectMissionWings(uint8_t* self, const uint8_t* filter
         return;
     }
 
-    // Hoist Tag::GetIndex(self + 0x90) ONCE before outer loop!
     const uint8_t* const tag_ptr = self + 0x90;
     const int32_t tag_idx = (*reinterpret_cast<const uint32_t*>(tag_ptr) == 0u)
         ? 0
@@ -5079,8 +4862,13 @@ void __fastcall DetourE5CollectMissionWings(uint8_t* self, const uint8_t* filter
             continue;
         }
 
+        const int32_t tbl_cnt = *reinterpret_cast<const int32_t*>(item + 0x3C);
+        if (tag_idx < 0 || tag_idx >= tbl_cnt) continue;
         const uint8_t* const* const tbl = *reinterpret_cast<const uint8_t* const* const*>(item + 0x30);
-        const uint8_t* const arr = tbl[tag_idx] + 0xB8;
+        if (!tbl) continue;
+        const uint8_t* const slot_ptr = tbl[tag_idx];
+        if (!slot_ptr) continue;
+        const uint8_t* const arr = slot_ptr + 0xB8;
         const uint8_t* const* const grps = *reinterpret_cast<const uint8_t* const* const*>(arr + 0x00);
         const int32_t grp_cnt = *reinterpret_cast<const int32_t*>(arr + 0x0C);
         if (grp_cnt <= 0) continue;
@@ -5101,7 +4889,6 @@ void __fastcall DetourE5CollectMissionWings(uint8_t* self, const uint8_t* filter
                 pushed_any = true;
             }
         }
-        // Hoisted unique sorted insert: ONCE per outer airbase/region instead of once per wing!
         if (pushed_any) {
             E5InsertUniqueSortedI32(self + 0xC8, region_id, grow_factor);
         }
@@ -5113,9 +4900,6 @@ void __fastcall DetourE5CollectMissionWings(uint8_t* self, const uint8_t* filter
     }
 }
 
-// ============================================================================
-// CRT memcmp / SimLeaf / Air Binding Validators (strict 0-RVA decoded-instruction verification)
-// ============================================================================
 bool ValidateAndBindResolveHandleE5(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
     if (!s.rva_resolve_handle) return false;
     const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_resolve_handle);
@@ -5125,7 +4909,6 @@ bool ValidateAndBindResolveHandleE5(uintptr_t host_base, const hoi4_sigs::Resolv
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fn + off, 0x78u - off);
         if (ins.len == 0u) break;
         const uint8_t* const p = fn + off;
-        // `mov rax, qword ptr [rip + disp32]` (48 8B 05 <disp32>)
         if (ins.len == 7u && p[0] == 0x48u && p[1] == 0x8Bu && p[2] == 0x05u) {
             int32_t disp = 0;
             std::memcpy(&disp, p + 3u, 4u);
@@ -5133,7 +4916,6 @@ bool ValidateAndBindResolveHandleE5(uintptr_t host_base, const hoi4_sigs::Resolv
             if (!hi_slot) hi_slot = tgt;
             else if (!mid_slot) mid_slot = tgt;
         }
-        // `lea r8, [rip + disp32]` (4C 8D 05 <disp32>)
         if (ins.len == 7u && p[0] == 0x4Cu && p[1] == 0x8Du && p[2] == 0x05u) {
             int32_t disp = 0;
             std::memcpy(&disp, p + 3u, 4u);
@@ -5153,7 +4935,6 @@ bool ValidateAndBindResolveHandleE5(uintptr_t host_base, const hoi4_sigs::Resolv
 bool ValidateAndBindE5CrtMemcmp(uintptr_t host_base, const hoi4_sigs::ResolvedSigs& s) noexcept {
     if (!s.rva_crt_memcmp || s.near_crt_memcmp < 5u) return false;
     const uint8_t* const fn = reinterpret_cast<const uint8_t*>(host_base + s.rva_crt_memcmp);
-    // Verify `sub rdx, rcx; cmp r8, 8` prologue and `bswap rax; bswap rcx; cmp rax, rcx; sbb eax, eax; sbb eax, -1; ret` tail
     return fn[0] == 0x48u && fn[1] == 0x2Bu && fn[2] == 0xD1u &&
            fn[3] == 0x49u && fn[4] == 0x83u && fn[5] == 0xF8u && fn[6] == 0x08u &&
            fn[0xB8] == 0x48u && fn[0xB9] == 0x0Fu && fn[0xBA] == 0xC8u &&
@@ -5205,14 +4986,12 @@ bool ValidateAndBindE5UnitStrCap(uintptr_t host_base, const hoi4_sigs::ResolvedS
     return has_308 && has_700 && has_magic;
 }
 
-// Validates leaf airbase-slot getter (e.g. 0x00CB4690) uses +0x30 slot array and +0xB8 wing-group offset.
 bool VerifyE5AirBaseSlotGetter(uintptr_t fn_addr) noexcept {
     if (!fn_addr) return false;
     const uint8_t* const p0 = reinterpret_cast<const uint8_t*>(fn_addr);
     bool has_30 = false, has_b8 = false;
     size_t off = 0u;
     while (off < 0x100u) {
-        // Stop on inter-function padding (2+ consecutive 0xCC); skip single assert int3 inside body.
         if (p0[off] == 0xCCu && (off + 1u >= 0x100u || p0[off + 1u] == 0xCCu)) break;
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p0 + off, 0x100u - off);
         if (ins.len == 0u) break;
@@ -5251,7 +5030,6 @@ bool ValidateAndBindE5AirBaseMetric(uintptr_t host_base, const hoi4_sigs::Resolv
             std::memcpy(&imm, p + 2u, 8u);
             if (imm == 0x29F16B11C6D1E109ULL) has_magic = true;
         }
-        // `imul rdx, qword ptr [rip + disp32]` (48 0F AF 15 <disp32>)
         if (ins.len == 8u && p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x15u) {
             int32_t disp = 0;
             std::memcpy(&disp, p + 4u, 4u);
@@ -5261,7 +5039,6 @@ bool ValidateAndBindE5AirBaseMetric(uintptr_t host_base, const hoi4_sigs::Resolv
     }
     if (!has_1e0 || !has_1b0 || !has_magic || !mul_slot || !call_flag0 || !call_flag1) return false;
 
-    // Decode 1-insn leaf flag getters (0x00C5ACF0 -> +0x24C, 0x00C5B270 -> +0x24D) to fail-closed on struct shift.
     auto check_leaf_disp4 = [](uintptr_t callee, int32_t want_disp) noexcept -> bool {
         const uint8_t* const cf = reinterpret_cast<const uint8_t*>(callee);
         size_t o = 0u;
@@ -5306,7 +5083,6 @@ bool ValidateAndBindE5CalcAirScore(uintptr_t host_base, const hoi4_sigs::Resolve
             last_direct_call = tgt;
             ++call_idx;
         }
-        // `imul rcx, rcx, 0x186A0` immediately follows `call GetWingMissionStat` (0x00FEA9A0)
         if (!call_wing_stat && last_direct_call && ins.imm_size == 4u &&
             sig_x64::ReadS32(p + ins.imm_off) == 100000) {
             call_wing_stat = last_direct_call;
@@ -5316,7 +5092,6 @@ bool ValidateAndBindE5CalcAirScore(uintptr_t host_base, const hoi4_sigs::Resolve
             std::memcpy(&imm, p + 2u, 8u);
             if (imm == 0x29F16B11C6D1E109ULL) has_magic = true;
         }
-        // `imul rbx, qword ptr [rip + disp32]` (48 0F AF 1D <disp32>)
         if (ins.len == 8u && p[0] == 0x48u && p[1] == 0x0Fu && p[2] == 0xAFu && p[3] == 0x1Du) {
             int32_t disp = 0;
             std::memcpy(&disp, p + 4u, 4u);
@@ -5328,8 +5103,6 @@ bool ValidateAndBindE5CalcAirScore(uintptr_t host_base, const hoi4_sigs::Resolve
         return false;
     }
 
-    // Validate 4-hop wing stat chain (0x00FEA9A0 -> 0x00FEAA50 -> 0x00FE84C0 -> 0x0109FB90)
-    // verifying offsets +0x970, +0x390, +0x18, stride 0x278, and bit-index ctz leaf.
     uintptr_t hop2 = 0u;
     {
         const uint8_t* const h1 = reinterpret_cast<const uint8_t*>(call_wing_stat);
@@ -5394,7 +5167,6 @@ bool ValidateAndBindE5CalcAirScore(uintptr_t host_base, const hoi4_sigs::Resolve
     }
     if (!hop4 || !has_18 || !has_278) return false;
 
-    // Verify hop4 (0x0109FB90) contains the `xor eax, eax; sar ebx, 1` ctz loop (f(1) == 0)
     bool has_ctz_sar = false;
     {
         const uint8_t* const h4 = reinterpret_cast<const uint8_t*>(hop4);
@@ -5434,7 +5206,6 @@ bool ValidateAndBindE5CollectMissionWings(uintptr_t host_base, const hoi4_sigs::
         if (ins.is_direct_call_rel32) {
             const uintptr_t tgt = reinterpret_cast<uintptr_t>(p + ins.len) + static_cast<ptrdiff_t>(ins.rel32);
             const uint8_t* const cf = reinterpret_cast<const uint8_t*>(tgt);
-            // Leaf 1 (0x00C59850): `cmp dword ptr [rcx + 0x1B4], 0; setg al; ret`
             if (!has_callee_1b4) {
                 size_t o = 0u;
                 while (o < 0x18u) {
@@ -5447,11 +5218,9 @@ bool ValidateAndBindE5CollectMissionWings(uintptr_t host_base, const hoi4_sigs::
                     if (cop == 0xC3u) break;
                 }
             }
-            // Leaf 2 (0x00CB4690): slot array +0x30 and wing-group array +0xB8
             if (!has_callee_slot30_b8 && VerifyE5AirBaseSlotGetter(tgt)) {
                 has_callee_slot30_b8 = true;
             }
-            // Leaf 3 (0x007187C0): `mov rax, qword ptr [rcx + 0x30]; ret`
             if (!has_callee_wing30) {
                 const sig_x64::InsnInfo ci0 = sig_x64::DecodeInsn(cf, 0x10u);
                 if (ci0.len >= 4u && ci0.disp_size == 1u && ci0.disp32 == 0x30 && cf[ci0.len] == 0xC3u) {
@@ -5462,7 +5231,6 @@ bool ValidateAndBindE5CollectMissionWings(uintptr_t host_base, const hoi4_sigs::
         if (ins.disp_size == 4u && ins.disp32 == 0x140) has_140 = true;
         if (ins.disp_size == 4u && ins.disp32 == 0xC8)  has_c8  = true;
         if (ins.disp_size == 4u && ins.disp32 == 0x730) has_730 = true;
-        // `movss xmm6, dword ptr [rip + disp32]` (F3 0F 10 35 <disp32>)
         if (ins.len == 8u && p[0] == 0xF3u && p[1] == 0x0Fu && p[2] == 0x10u && p[3] == 0x35u) {
             int32_t disp = 0;
             std::memcpy(&disp, p + 4u, 4u);
@@ -5497,7 +5265,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         const uintptr_t addr = host_base + rva;
         const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
         void* dummy_orig = nullptr;
-        // Pass orig_out directly so InstallInlineAuto publishes *orig_out + MemoryBarrier BEFORE threads resume!
         if (eng::patch::InstallInlineAuto(name, addr, near_len, abs_len ? abs_len : 14, detour,
                                           orig_out ? orig_out : &dummy_orig)) {
             ++g_hooks_installed;
@@ -5560,7 +5327,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void*>(&DetourCleanupDeletedGuiObjects), nullptr);
     }
 
-    // Must hook both GetRootGroup and GetParentGroup together so UpdateGroupCache is SeqLock-bracketed.
     if (s.rva_order_get_root && s.near_order_get_root >= 5u &&
         s.rva_order_get_parent && s.near_order_get_parent >= 5u &&
         s.rva_order_update_cache && s.rva_rwlock_wlock && s.rva_rwlock_wunlock) {
@@ -5571,7 +5337,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                       reinterpret_cast<void*>(&DetourOrderGetRootGroup), nullptr)) {
             if (!hook_late("HOI4_OrderGetParentGroup", s.rva_order_get_parent, s.near_order_get_parent,
                            reinterpret_cast<void*>(&DetourOrderGetParentGroup), nullptr)) {
-                // Roll back partial pair so UpdateGroupCache cannot run un-bracketed!
                 eng::patch::UninstallPatchByTarget(host_base + s.rva_order_get_root);
                 --g_hooks_installed;
             }
@@ -5610,8 +5375,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Land Pathfinding A* (0x00E9F680) — full zero-alloc TLS generation-stamped A*.
-    // When hooked, skip the redundant ERMS zero-loop patch at 0x00E9F8F6!
     bool land_astar_hooked = false;
     if (ValidateAndBindLandAStar(host_base, s)) {
         if (hook_late("HOI4_LandAStar", s.rva_land_astar, s.near_land_astar,
@@ -5627,16 +5390,15 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
             0x48, 0x89, 0x70, 0xF0, 0x48, 0x89, 0x70, 0xF8, 0x48, 0x89, 0x30,
             0x48, 0x8D, 0x40, 0x18, 0xFF, 0xC9, 0x85, 0xC9, 0x7F, 0xEB
         };
-        // Zero-extends 32-bit edi -> rcx (safe even if upper 32 bits of rdi are non-zero!), preserves full 64-bit rdi.
         static constexpr uint8_t kPatErms31[31] = {
-            0x48, 0x89, 0xFA,                   // mov rdx, rdi
-            0x8B, 0xCF,                         // mov ecx, edi        (zero-extend 32-bit edi -> rcx!)
-            0x48, 0x8D, 0x0C, 0x49,             // lea rcx, [rcx+rcx*2]
-            0x48, 0xC1, 0xE1, 0x03,             // shl rcx, 3          (rcx = 24 * uint32_t(edi))
-            0x49, 0x8B, 0xFD,                   // mov rdi, r13
-            0x31, 0xC0,                         // xor eax, eax
-            0xF3, 0xAA,                         // rep stosb
-            0x48, 0x89, 0xD7,                   // mov rdi, rdx
+            0x48, 0x89, 0xFA,
+            0x8B, 0xCF,
+            0x48, 0x8D, 0x0C, 0x49,
+            0x48, 0xC1, 0xE1, 0x03,
+            0x49, 0x8B, 0xFD,
+            0x31, 0xC0,
+            0xF3, 0xAA,
+            0x48, 0x89, 0xD7,
             0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
         };
         if (eng::patch::InstallCodeBytesPatch("HOI4_LandAStar_ERMS",
@@ -5679,13 +5441,8 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_railway_astar));
     }
 
-    // UpdateSupply lambda_6 (0x0F52610, 4.66s / 94.4% pure lock-xadd self)
     if (s.rva_sup_lambda6 && s.near_sup_lambda6 >= 5u && s.rva_sup_lambda6_callee) {
         g_fn_sup_lambda6_callee = reinterpret_cast<FnSupLambda6Callee>(host_base + s.rva_sup_lambda6_callee);
-        // Structurally verify callee (0x12B4760) layout before enabling inline 5ns fast-path:
-        //   +0x06: 48 8B 41 78           mov rax, [rcx + 0x78]
-        //   +0x0D: 83 B8 84 04 00 00 00  cmp dword ptr [rax + 0x484], 0
-        //   +0x16: 8B 81 B8 00 00 00     mov eax, [rcx + 0xB8]
         const uint8_t* const cp = reinterpret_cast<const uint8_t*>(host_base + s.rva_sup_lambda6_callee);
         g_sup_l6_inline_ok =
             (cp[0x06] == 0x48u && cp[0x07] == 0x8Bu && cp[0x08] == 0x41u && cp[0x09] == 0x78u &&
@@ -5698,7 +5455,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_lambda6));
     }
 
-    // UpdateSupply lambda_4 (0x0F52570, 3.82s / 1.43s lock-xadd self)
     if (s.rva_sup_lambda4 && s.near_sup_lambda4 >= 5u && s.rva_sup_lambda4_callee) {
         g_fn_sup_lambda4_callee = reinterpret_cast<FnSupLambda4Callee>(host_base + s.rva_sup_lambda4_callee);
         hook_late("HOI4_SupLambda4", s.rva_sup_lambda4, s.near_sup_lambda4,
@@ -5706,7 +5462,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_lambda4));
     }
 
-    // UpdateSupply lambda_AD0 (0x0F52AD0, 17.93s / Critical-Path Blame #6)
     if (s.rva_sup_lambda_rst && s.near_sup_lambda_rst >= 5u && s.rva_sup_lambda_rst_callee) {
         g_fn_sup_lambda_rst_callee = reinterpret_cast<FnSupLambdaRstCallee>(host_base + s.rva_sup_lambda_rst_callee);
         hook_late("HOI4_SupLambdaRst", s.rva_sup_lambda_rst, s.near_sup_lambda_rst,
@@ -5714,7 +5469,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_lambda_rst));
     }
 
-    // ClearScopeTreeNode (0x0655000, 2.53s / 2.37s pure self + eliminates memcpy(0))
     if (s.rva_clear_scope_tree && s.near_clear_scope_tree >= 5u && s.rva_clear_scope_tree_append) {
         g_fn_clear_scope_tree_append = reinterpret_cast<FnClearScopeAppend>(host_base + s.rva_clear_scope_tree_append);
         hook_late("HOI4_ClearScopeTree", s.rva_clear_scope_tree, s.near_clear_scope_tree,
@@ -5722,7 +5476,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_clear_scope_tree));
     }
 
-    // FindTargetEntryByCountryTag (0x105D020, 1.79s / 1.49s self inside 0x0D86AA0)
     if (s.rva_matches_ctry_tag && s.near_matches_ctry_tag >= 5u &&
         s.rva_mct_scope_ctor && s.rva_mct_scope_dtor &&
         s.rva_mct_eval_dyn_tag && s.rva_mct_resolve_tag && s.rva_mct_tag_idx) {
@@ -5736,7 +5489,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_matches_ctry_tag));
     }
 
-    // Case-Insensitive FNV-1a 32-bit Robin Hood Lookup (0x2547D20, Spike #7)
     if (s.rva_ci_rh_lookup && s.near_ci_rh_lookup >= 5u && s.rva_crt_locale_changed) {
         g_crt_locale_changed_slot = reinterpret_cast<const int32_t*>(host_base + s.rva_crt_locale_changed);
         hook_late("HOI4_CaseInsensRHLookup", s.rva_ci_rh_lookup, s.near_ci_rh_lookup,
@@ -5744,15 +5496,12 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_ci_rh_lookup));
     }
 
-    // CGradientBorder::CFillBufferThreaded (0x163BCC0, Startup #1 = 9.66s + 1.59s)
     if (s.rva_grad_border_fill && s.near_grad_border_fill >= 5u) {
         hook_late("HOI4_GradBorderFill", s.rva_grad_border_fill, s.near_grad_border_fill,
                   reinterpret_cast<void*>(&DetourGradientBorderFill),
                   reinterpret_cast<void**>(&g_orig_grad_border_fill));
     }
 
-    // Supply Distribution Loop Dead-IDIV + Fast-Div W^X Stub (0x12B1AD0 in 0x12B0FF0)
-    // Gated by s.near_sup_dist_fn >= 5u so BodyContract auto-sleeps the W^X stub if 0x12B0FF0 changes!
     if (s.rva_sup_dist_fn && s.near_sup_dist_fn >= 5u &&
         s.rva_sup_dist_idiv_loop && s.rva_sup_dist_nonlast && s.rva_sup_dist_last) {
         if (InstallSupplyDistIdivStub(host_base, s.rva_sup_dist_idiv_loop,
@@ -5762,7 +5511,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // SupplyNode Dual std::stable_sort Worker (0x0F45A50, Blame #3 = 372ms)
     if (g_ctx.gamestate_slot && g_ctx.off_gs_tag_to_idx &&
         s.rva_sup_node_stable_sort && s.near_sup_node_stable_sort >= 5u) {
         hook_late("HOI4_SupNodeStableSort", s.rva_sup_node_stable_sort, s.near_sup_node_stable_sort,
@@ -5770,7 +5518,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_node_stable_sort));
     }
 
-    // Batched lock-xadd Parallel Lambdas (0x0020D460 & 0x00CC8400)
     if (s.rva_army_member_lambda && s.near_army_member_lambda >= 5u) {
         hook_late("HOI4_ArmyMemberLambda", s.rva_army_member_lambda, s.near_army_member_lambda,
                   reinterpret_cast<void*>(&DetourArmyMemberLambda),
@@ -5783,7 +5530,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_strat_air_lambda));
     }
 
-    // CArmy::CalcOrgRegain unconditional CTriggerScope skip
     if (s.rva_army_calc_org_regain && s.near_army_calc_org_regain >= 5u &&
         s.rva_org_scope_patch_site && s.rva_org_scope_skip_dst && s.org_dyn_mod_id) {
         if (InstallOrgRegainScopeSkipStub(host_base, s.rva_org_scope_patch_site,
@@ -5793,7 +5539,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Player frontline dead debug loop skip
     if (s.rva_frontline_dbg_fn && s.near_frontline_dbg_fn >= 5u &&
         s.rva_frontline_dbg_start && s.rva_frontline_dbg_end && s.rva_frontline_dbg_stub) {
         if (InstallFrontlineDbgSkipStub(host_base, s.rva_frontline_dbg_start,
@@ -5803,7 +5548,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // CRefPtr::_pPtr mut & const zero-frame guarded fast patch
     if (s.rva_assert_enabled_flag) {
         if (s.rva_refptr_get_mut && s.near_refptr_get_mut >= 5u &&
             InstallRefPtrFastPatch("HOI4_RefPtrMutFast", host_base, s.rva_refptr_get_mut, s.rva_assert_enabled_flag)) {
@@ -5819,7 +5563,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Supply country consumer->province distribution (0x012B6200)
     if (g_ctx.gamestate_slot && g_ctx.off_gs_tag_to_idx &&
         s.rva_sup_ctry2_prov && s.near_sup_ctry2_prov >= 5u &&
         s.rva_sup_ctry2_helper && s.rva_sup_ctry2_mul) {
@@ -5830,7 +5573,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_sup_ctry2_prov));
     }
 
-    // Equipment validity chain (0x00CF5230)
     if (s.rva_equip_valid_chain && s.near_equip_valid_chain >= 5u &&
         s.rva_eq_scope_ctor && s.rva_eq_scope_set_ctry && s.rva_eq_scope_dtor) {
         g_fn_eq_scope_ctor     = reinterpret_cast<FnEqScopeCtor>(host_base + s.rva_eq_scope_ctor);
@@ -5841,14 +5583,12 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void**>(&g_orig_equip_valid_chain));
     }
 
-    // Strength ratio zero-idiv leaf (0x00FFBDE0)
     if (s.rva_calc_strength_ratio && s.near_calc_strength_ratio >= 5u) {
         hook_late("HOI4_CalcStrengthRatio", s.rva_calc_strength_ratio, s.near_calc_strength_ratio,
                   reinterpret_cast<void*>(&DetourCalcStrengthRatio),
                   reinterpret_cast<void**>(&g_orig_calc_strength_ratio));
     }
 
-    // OpenList BFS 5x idiv r15d -> branchless cmove
     if (s.rva_openlist_bfs_fn && s.near_openlist_bfs_fn >= 5u && s.rva_openlist_idiv[0]) {
         const uint32_t n = InstallOpenListIdivPatches(host_base, s.rva_openlist_idiv);
         if (n > 0u) {
@@ -5858,7 +5598,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // CProduction::HourlyUpdate, SupplyFlowCollect, ArenaAlloc40Zero
     if (g_ctx.enable_prod_arena_opt) {
         if (ValidateAndBindProdHourlyUpdate(host_base, s)) {
             hook_late("HOI4_ProdHourlyUpdate", s.rva_prod_hourly_update, s.near_prod_hourly_update,
@@ -5877,7 +5616,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // 4x UpdateSupply Critical-Path lock-xadd Batched Lambdas (0x0F52CA0/D10/2C0/110)
     if (g_ctx.enable_supply_lambdas_opt) {
         g_e4_assert_enabled_slot = s.rva_assert_enabled_flag
             ? reinterpret_cast<const uint8_t*>(host_base + s.rva_assert_enabled_flag)
@@ -5904,7 +5642,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // CProductionLine::CanProduce (0x00C30880, 39B) zero-frame inline archetype walk
     if (g_ctx.enable_can_produce_opt && ValidateAndBindProdLineCanProduce(host_base, s)) {
         hook_late("HOI4_ProdLineCanProduce", s.rva_prod_line_can_produce, s.near_prod_line_can_produce,
                   reinterpret_cast<void*>(&DetourProdLineCanProduce),
@@ -5924,7 +5661,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Compact simulation leaves (SupRouteMinVals + UnitStrCap + AirBaseMetricVfunc)
     if (g_ctx.enable_sim_leaf_inlines) {
         if (ValidateAndBindE5SupRouteMinVals(host_base, s)) {
             if (hook_late("HOI4_E5_SupRouteMinVals", s.rva_sup_route_minvals, s.near_sup_route_minvals,
@@ -5949,7 +5685,6 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
         }
     }
 
-    // Air score & mission wing collection hotspots (CalcAirScore + CollectMissionWings)
     if (g_ctx.enable_air_hotspot_opt) {
         if (ValidateAndBindE5CalcAirScore(host_base, s)) {
             if (hook_late("HOI4_E5_CalcAirScore", s.rva_calc_air_score, s.near_calc_air_score,
@@ -6050,7 +5785,7 @@ bool RunLateAccelUnitTests() {
         std::memcpy(ger_node + 0x10, "GER", 4);
         *reinterpret_cast<uint64_t*>(ger_node + 0x20) = 3ULL;
         *reinterpret_cast<uint64_t*>(ger_node + 0x28) = 15ULL;
-        *reinterpret_cast<int32_t*>(ger_node + 0x30)  = 5; // raw_id = 5
+        *reinterpret_cast<int32_t*>(ger_node + 0x30)  = 5;
 
         uint8_t* bkts[8 * 2]{};
         for (int b = 0; b < 8; ++b) { bkts[b * 2] = end_node; bkts[b * 2 + 1] = end_node; }
@@ -6069,7 +5804,7 @@ bool RunLateAccelUnitTests() {
         g_country_tag_mgr_slot = &mgr_ptr;
 
         auto* fake_ctry = new uint8_t[0x500]{};
-        *reinterpret_cast<int32_t*>(fake_ctry + 0x484) = 10; // live country
+        *reinterpret_cast<int32_t*>(fake_ctry + 0x484) = 10;
         uint32_t t2i[8]{ 0, 1, 2, 3, 4, 5, 6, 7 };
         const uint8_t* ctrys[8]{ nullptr, nullptr, nullptr, nullptr, nullptr, fake_ctry, nullptr, nullptr };
         alignas(16) uint8_t tag_strs[8 * 32]{};
@@ -6102,7 +5837,7 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<uint64_t*>(sv_b + 0x88) = 15ULL;
         *reinterpret_cast<const uint8_t**>(sv_b + 0x90) = pfx_sv;
         alignas(16) uint8_t idx_val[0xA0]{}; idx_val[9] = 1u;
-        *reinterpret_cast<int64_t*>(idx_val + 0x40) = 700000LL; // ^7
+        *reinterpret_cast<int64_t*>(idx_val + 0x40) = 700000LL;
 
         alignas(16) uint8_t out_s[0x20]{};
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = static_cast<int64_t>(0x40000000ULL | 'G' | ('E' << 8) | ('R' << 16));
@@ -6113,7 +5848,6 @@ bool RunLateAccelUnitTests() {
         DetourBuildVarName(sv_b, out_s, nullptr, idx_val);
         ok_dyn = ok_dyn && (std::strcmp(reinterpret_cast<const char*>(out_s), "eq@42^7") == 0);
 
-        // @3.5^7 -> "eq@3_50000^7" (exact HOI4 "_" fractional separator!)
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = 350000LL;
         DetourBuildVarName(sv_b, out_s, nullptr, idx_val);
         ok_dyn = ok_dyn && (std::strcmp(reinterpret_cast<const char*>(out_s), "eq@3_50000^7") == 0);
@@ -6134,7 +5868,6 @@ bool RunLateAccelUnitTests() {
         size_t rlen = 0u;
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = static_cast<int64_t>(0x41000000ULL | 'G' | ('E' << 8) | ('R' << 16));
         ok_dyn = ok_dyn && !TryFormatDynamicVarPrefix(pfx_sv, nullptr, rbuf, sizeof(rbuf), rlen);
-        // (b) Unmapped tag (t2i[resolved_id] == -1 / 0xFFFFFFFF) must safely reject without OOB crash!
         t2i[5] = 0xFFFFFFFFu;
         *reinterpret_cast<int64_t*>(pfx_sv + 0x40) = static_cast<int64_t>(0x40000000ULL | 'G' | ('E' << 8) | ('R' << 16));
         ok_dyn = ok_dyn && !TryFormatDynamicVarPrefix(pfx_sv, nullptr, rbuf, sizeof(rbuf), rlen);
@@ -6203,7 +5936,6 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<int32_t*>(fake_gui + 0xF4)    = 4;
         const uint64_t rescued_before = g_cgui_null_rescued.load(std::memory_order_relaxed);
         DetourCleanupDeletedGuiObjects(fake_gui);
-        // Re-entrant call while busy_flag==1 must be ignored.
         fake_gui[0x161] = 1u;
         fake_gui[0x162] = 1u;
         DetourCleanupDeletedGuiObjects(fake_gui);
@@ -6239,10 +5971,10 @@ bool RunLateAccelUnitTests() {
         };
 
         alignas(16) uint8_t fake_ord[0x40]{};
-        fake_ord[0x28] = 1u; // dirty!
-        void* r1 = DetourOrderGetRootGroup(fake_ord);   // slow path -> refresh
-        void* p1 = DetourOrderGetParentGroup(fake_ord); // fast lock-free path!
-        void* r2 = DetourOrderGetRootGroup(fake_ord);   // fast lock-free path!
+        fake_ord[0x28] = 1u;
+        void* r1 = DetourOrderGetRootGroup(fake_ord);
+        void* p1 = DetourOrderGetParentGroup(fake_ord);
+        void* r2 = DetourOrderGetRootGroup(fake_ord);
         g_fn_rwlock_wlock       = sv_wl;
         g_fn_rwlock_wunlock     = sv_wu;
         g_fn_order_update_cache = sv_up;
@@ -6274,7 +6006,7 @@ bool RunLateAccelUnitTests() {
 
     {
         int64_t dst_ref[100]{}, dst_opt[100]{}, mod_buf[100]{}, src_buf[80]{};
-        dst_ref[2] = dst_opt[2] = 150000LL; // stat 0x45 multiplier
+        dst_ref[2] = dst_opt[2] = 150000LL;
         for (int i = 0; i < 78; ++i) {
             mod_buf[12 + i] = static_cast<int64_t>((i * 7 - 30) * 1000LL);
             dst_ref[12 + i] = dst_opt[12 + i] = static_cast<int64_t>(i * 5000LL);
@@ -6329,8 +6061,8 @@ bool RunLateAccelUnitTests() {
         g_ts_off.techdef_maxlvl = 0x3DCu;
 
         auto* tech_def = new uint8_t[0x400]{};
-        *reinterpret_cast<int32_t*>(tech_def + 0x38)  = 2; // 1-based -> slot 1
-        *reinterpret_cast<int32_t*>(tech_def + 0x3DC) = 1; // max_level = 1
+        *reinterpret_cast<int32_t*>(tech_def + 0x38)  = 2;
+        *reinterpret_cast<int32_t*>(tech_def + 0x3DC) = 1;
 
         auto* excl_1 = new uint8_t[0x180]{}; *reinterpret_cast<int32_t*>(excl_1 + 0x170) = 1;
         auto* excl_6 = new uint8_t[0x180]{}; *reinterpret_cast<int32_t*>(excl_6 + 0x170) = 6;
@@ -6346,10 +6078,10 @@ bool RunLateAccelUnitTests() {
             *reinterpret_cast<int32_t*>(e + 0xD4)                = xcnt;
             return e;
         };
-        uint8_t* e_done      = make_entry(1, nullptr, 0);        // researched -> +1
-        uint8_t* e_not_done  = make_entry(0, nullptr, 0);        // level < max -> +0
-        uint8_t* e_excl_blk  = make_entry(2, excl_all_blk, 2);   // all excl in {1,6} -> status=1 -> +0
-        uint8_t* e_excl_ok   = make_entry(1, excl_part_blk, 2);  // partial excl -> level>=max -> +1
+        uint8_t* e_done      = make_entry(1, nullptr, 0);
+        uint8_t* e_not_done  = make_entry(0, nullptr, 0);
+        uint8_t* e_excl_blk  = make_entry(2, excl_all_blk, 2);
+        uint8_t* e_excl_ok   = make_entry(1, excl_part_blk, 2);
 
         const uint8_t* ents[4][2] = {
             { nullptr, e_done },
@@ -6377,13 +6109,13 @@ bool RunLateAccelUnitTests() {
         g_ctx.off_gs_countries  = 0x310u;
         g_ctx.off_gs_tag_to_idx = 0x340u;
 
-        uint32_t members[6] = { 1u, 2u, 3u, 4u, 0u, 0xFFFFFFFFu }; // tag 0 -> nullptr; 0xFFFFFFFF -> OOB guarded
+        uint32_t members[6] = { 1u, 2u, 3u, 4u, 0u, 0xFFFFFFFFu };
         alignas(8) uint8_t tshare[0x40]{};
         *reinterpret_cast<uint32_t**>(tshare + 0x18) = members;
         *reinterpret_cast<int32_t*>(tshare + 0x24)   = 6;
 
         const int32_t got = DetourTechSharingCountResearched(tshare, tech_def);
-        *reinterpret_cast<int32_t*>(tech_def + 0x38) = 0; // slot = -1 -> must return 0
+        *reinterpret_cast<int32_t*>(tech_def + 0x38) = 0;
         const int32_t got_zero = DetourTechSharingCountResearched(tshare, tech_def);
 
         delete[] tech_def; delete[] excl_1; delete[] excl_6; delete[] excl_2;
@@ -6398,7 +6130,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 8. Monthly Railway A* (exact tie-breaking, heur_scale mutation, negative cost, depth limit, re-entrancy fallback)
     {
         static uint8_t* s_provs[8]{};
         static int32_t  s_edges[8][4]{};
@@ -6419,17 +6150,16 @@ bool RunLateAccelUnitTests() {
             return p;
         };
 
-        // Diamond graph: 0 -> {1, 2} -> 3 (equal cost tie-break + wrap-around X + impassable edge 0->4)
-        s_provs[0] = make_prov(0, 10, 0, 3);  // edges: 1, 2, 4
-        s_provs[1] = make_prov(1, 20, 0, 1);  // edge:  3
-        s_provs[2] = make_prov(2, 20, 0, 1);  // edge:  3
-        s_provs[3] = make_prov(3, 990, 0, 0); // wraps across map_w=1000 (dx = -20)
-        s_provs[4] = make_prov(4, 15, 0, 1);  // edge:  3 (blocked by ecost < 0)
+        s_provs[0] = make_prov(0, 10, 0, 3);
+        s_provs[1] = make_prov(1, 20, 0, 1);
+        s_provs[2] = make_prov(2, 20, 0, 1);
+        s_provs[3] = make_prov(3, 990, 0, 0);
+        s_provs[4] = make_prov(4, 15, 0, 1);
         s_edges[0][0] = 1; s_edges[0][1] = 2; s_edges[0][2] = 4;
         s_edges[1][0] = 3; s_edges[2][0] = 3; s_edges[4][0] = 3;
 
         alignas(8) uint8_t fake_sea_mgr[0x60]{};
-        *reinterpret_cast<int32_t*>(fake_sea_mgr + 0x40) = 1000; // map_w
+        *reinterpret_cast<int32_t*>(fake_sea_mgr + 0x40) = 1000;
         const uint8_t* sea_ptr = fake_sea_mgr;
 
         const auto saved_ctx  = g_ctx;
@@ -6464,7 +6194,6 @@ bool RunLateAccelUnitTests() {
             if (s_trigger_reent) {
                 s_trigger_reent = false;
                 auto* sa = static_cast<const uint8_t*>(c);
-                // Re-entrant call while TLS is in_use must invoke fallback without corrupting active search!
                 auto dummy_pred = +[](const uint8_t*, const uint8_t*, void*) noexcept -> uint8_t { return 0u; };
                 auto dummy_cost = +[](int64_t* o, const uint8_t*, const uint8_t*, void*, int64_t*) noexcept -> int64_t* { *o = 0; return o; };
                 DetourRailwayAStar(nullptr, sa, s_provs[3], nullptr, 8, 0, nullptr, dummy_pred, dummy_cost, nullptr);
@@ -6473,7 +6202,7 @@ bool RunLateAccelUnitTests() {
         };
         auto cost_fn = +[](int64_t* out, const uint8_t*, const uint8_t* nxt, void*, int64_t* hscale) noexcept -> int64_t* {
             const int32_t nid = *reinterpret_cast<const int32_t*>(nxt + 0xA4);
-            *hscale = FixedDiv100k((*hscale) * 1000LL); // exact 0xF09400 mutation to 1000
+            *hscale = FixedDiv100k((*hscale) * 1000LL);
             *out = (nid == 4) ? -1LL : 100000LL;
             return out;
         };
@@ -6486,7 +6215,6 @@ bool RunLateAccelUnitTests() {
         const uint8_t blocked_depth = DetourRailwayAStar(
             nullptr, starts_arr, s_provs[3], nullptr, 8, 1, starts_arr, pred_fn, cost_fn, ok_fn);
 
-        // Exact vanilla sift-up tie-break: push 1 (f=100k+h), then push 2 (same f) -> swaps with parent 1 -> 2 popped first!
         const bool rail_ok = (found == 1u) && (blocked_depth == 0u) &&
                              (s_total_g == 200000LL) && (s_fallback_calls == 1u) &&
                              (s_recon_len == 3 && s_recon_path[0] == 0 && s_recon_path[1] == 2 && s_recon_path[2] == 3);
@@ -6506,7 +6234,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 9. UpdateSupply lambda_6 / lambda_4 / lambda_rst coarsening + inline fast-path
     {
         constexpr int32_t kN = 300;
         static uint32_t s_l6_slow_calls = 0u;
@@ -6524,10 +6251,6 @@ bool RunLateAccelUnitTests() {
         std::memset(s_seen_rst, 0, sizeof(s_seen_rst));
         s_l6_slow_calls = 0u; s_l4_calls = 0u; s_lrst_calls = 0u;
 
-        // Build 300 fake nodes + provs:
-        //   i%3==0 -> prov+0x484 = 5 (>0) -> fast out=0 (no callee)
-        //   i%3==1 -> prov+0x484 = 0, node+0xB8 = 0 -> fast out=1 (no callee)
-        //   i%3==2 -> prov+0x484 = 0, node+0xB8 = 2 -> calls slow callee returning 0 -> out=1
         uint8_t* provs[kN]{};
         uint8_t* nodes[kN]{};
         int32_t  idx_arr[kN]{};
@@ -6567,7 +6290,7 @@ bool RunLateAccelUnitTests() {
         uint8_t* data_arr_ptr = data_arr;
         alignas(8) uint8_t ctx[0x40]{};
         *reinterpret_cast<int32_t*>(ctx + 0x18u) = kN;
-        *reinterpret_cast<int32_t*>(ctx + 0x20u) = 1; // vanilla stride=1 -> coarsened!
+        *reinterpret_cast<int32_t*>(ctx + 0x20u) = 1;
         *reinterpret_cast<int32_t**>(ctx + 0x28u) = reinterpret_cast<int32_t*>(&idx_arr_ptr);
         *reinterpret_cast<uint8_t**>(ctx + 0x30u) = sup_obj;
         *reinterpret_cast<uint8_t**>(ctx + 0x38u) = reinterpret_cast<uint8_t*>(&out_flags_ptr);
@@ -6604,7 +6327,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 10. ClearScopeTreeNode (leaf no-op + nested recycle + inline append + hard_delete pass-through)
     {
         static uint32_t s_append_calls = 0u;
         static uint32_t s_hard_calls   = 0u;
@@ -6620,10 +6342,10 @@ bool RunLateAccelUnitTests() {
         };
 
         alignas(8) uint8_t leaf_node[0x48]{};
-        DetourClearScopeTreeNode(leaf_node, 0u); // count==0 -> pure no-op!
+        DetourClearScopeTreeNode(leaf_node, 0u);
 
-        alignas(8) uint8_t child0[0x58]{}; // leaf child (child0+0x34 == 0)
-        alignas(8) uint8_t child1[0x58]{}; // nested child with 1 grandchild
+        alignas(8) uint8_t child0[0x58]{};
+        alignas(8) uint8_t child1[0x58]{};
         alignas(8) uint8_t gchild[0x58]{};
         *reinterpret_cast<int32_t*>(child0 + 0x1Cu) = 77;
         *reinterpret_cast<int32_t*>(child1 + 0x1Cu) = 88;
@@ -6646,7 +6368,7 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<int32_t*>(root + 0x3Cu)   = 0;
 
         DetourClearScopeTreeNode(root, 0u);
-        DetourClearScopeTreeNode(root, 1u); // hard_delete -> pass-through
+        DetourClearScopeTreeNode(root, 1u);
 
         const bool cst_ok = (s_append_calls == 0u) && (s_hard_calls == 1u) &&
             (*reinterpret_cast<int32_t*>(root + 0x24u) == 0) &&
@@ -6667,7 +6389,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 11. FindTargetEntryByCountryTag (zero CScope ctor on static tags, dynamic fallback, miss)
     {
         static uint32_t s_ctor = 0u, s_dtor = 0u, s_dyn = 0u;
         s_ctor = 0u; s_dtor = 0u; s_dyn = 0u;
@@ -6686,16 +6407,16 @@ bool RunLateAccelUnitTests() {
         g_fn_mct_tag_idx = +[](const uint32_t* t) noexcept -> uint32_t { return (*t == 55u) ? 9u : 0u; };
 
         auto* entries = new uint8_t[3 * 0x220u]{};
-        *reinterpret_cast<int32_t*>(entries + 0 * 0x220u + 0x198u) = 42; // static tag 42
-        *reinterpret_cast<int32_t*>(entries + 1 * 0x220u + 0x198u) = 55; // static tag 55 (idx=9)
-        *reinterpret_cast<uint8_t*>(entries + 2 * 0x220u + 0xD0u)  = 1u; // dynamic tag -> 77
+        *reinterpret_cast<int32_t*>(entries + 0 * 0x220u + 0x198u) = 42;
+        *reinterpret_cast<int32_t*>(entries + 1 * 0x220u + 0x198u) = 55;
+        *reinterpret_cast<uint8_t*>(entries + 2 * 0x220u + 0xD0u)  = 1u;
 
         auto* owner = new uint8_t[0x4C0u]{};
         *reinterpret_cast<uint8_t**>(owner + 0x4A8u) = entries;
         *reinterpret_cast<int32_t*>(owner + 0x4B4u)  = 3;
 
         const uint32_t q_static[2] = { 42u, 999u };
-        const uint32_t q_idx[2]    = { 99u, 9u }; // matches entry[1] via tag_idx==9
+        const uint32_t q_idx[2]    = { 99u, 9u };
         const uint32_t q_dyn[2]    = { 77u, 999u };
         const uint32_t q_miss[2]   = { 123u, 88u };
 
@@ -6719,7 +6440,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 12. CaseInsensitiveRHLookup (SSO/heap, collisions, ASCII-only, embedded NUL, locale fallback)
     {
         static uint32_t s_ci_fb = 0u;
         s_ci_fb = 0u;
@@ -6745,7 +6465,6 @@ bool RunLateAccelUnitTests() {
 
         constexpr uint32_t kMask = 7u;
         constexpr uint8_t  kMaxPsl = 4u;
-        // Total buckets = (mask + max_psl + 2) so end_idx = mask + max_psl + 1 is valid
         std::vector<uint8_t> bmem((kMask + kMaxPsl + 2u) * 0x30u, 0u);
         auto place_bucket = [&](uint32_t slot, uint8_t psl, const char* str, size_t len, bool heap) {
             uint8_t* b = bmem.data() + static_cast<size_t>(slot) * 0x30u;
@@ -6766,16 +6485,14 @@ bool RunLateAccelUnitTests() {
         const char kNulQuery[7]    = { 'A', 'B', 'C', '\0', 'q', 'r', 's' };
         const char kNonAscii[4]    = { '\xC1', '@', '[', 'Z' };
         const char kNonAsciiQ[4]   = { '\xC1', '@', '[', 'z' };
-        const char kNonAsciiBad[4] = { '\xE1', '@', '[', 'z' }; // 0xC1+0x20=0xE1 must NOT match in ASCII!
+        const char kNonAsciiBad[4] = { '\xE1', '@', '[', 'z' };
 
-        // Build clean single-slot and collision chains
         uint8_t tbl[0x20]{};
         *reinterpret_cast<uint8_t**>(tbl + 0x08) = bmem.data();
         *reinterpret_cast<int32_t*>(tbl + 0x14)  = static_cast<int32_t>(kMask);
         tbl[0x18] = kMaxPsl;
         uint8_t* const expected_end = bmem.data() + static_cast<size_t>(kMask + kMaxPsl + 1u) * 0x30u;
 
-        // Place heap key at slot = hash&7, with a dummy collision ahead of it (psl=1 at slot, target psl=2 at slot+1)
         const uint32_t h_heap = ref_ci_hash(kHeapStr, kHeapLen) & kMask;
         place_bucket(h_heap, 1u, "dummy_collision_same_len_012345", kHeapLen, true);
         place_bucket(h_heap + 1u, 2u, kHeapStr, kHeapLen, true);
@@ -6792,7 +6509,6 @@ bool RunLateAccelUnitTests() {
         bool ci_ok = (lookup("GeR_InFaNtRy_EqUiPmEnT_1939_Mk2", kHeapLen) == bmem.data() + static_cast<size_t>(h_heap + 1u) * 0x30u);
         ci_ok = ci_ok && (lookup("GeR_InFaNtRy_EqUiPmEnT_1939_Mk3", kHeapLen) == expected_end);
 
-        // Fresh table for empty string, embedded NUL, and non-ASCII check
         std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
         const uint32_t h_empty = ref_ci_hash("", 0u) & kMask;
         place_bucket(h_empty, 1u, "", 0u, false);
@@ -6801,8 +6517,6 @@ bool RunLateAccelUnitTests() {
         std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
         const uint32_t h_nul = ref_ci_hash(kNulBucket, 7u) & kMask;
         place_bucket(h_nul, 1u, kNulBucket, 7u, false);
-        // Note: hash uses ALL 7 bytes (including after NUL), so same hash requires same tail or collision!
-        // Put kNulBucket at h_nul_q (simulating Robin Hood collision where hashes land in same probe chain):
         std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
         const uint32_t h_nul_q = ref_ci_hash(kNulQuery, 7u) & kMask;
         place_bucket(h_nul_q, 1u, kNulBucket, 7u, false);
@@ -6812,13 +6526,11 @@ bool RunLateAccelUnitTests() {
         const uint32_t h_na = ref_ci_hash(kNonAscii, 4u) & kMask;
         place_bucket(h_na, 1u, kNonAscii, 4u, false);
         ci_ok = ci_ok && (lookup(kNonAsciiQ, 4u) == bmem.data() + static_cast<size_t>(h_na) * 0x30u);
-        // Force collision for kNonAsciiBad -> must NOT match kNonAscii!
         std::fill(bmem.begin(), bmem.end(), static_cast<uint8_t>(0u));
         const uint32_t h_nab = ref_ci_hash(kNonAsciiBad, 4u) & kMask;
         place_bucket(h_nab, 1u, kNonAscii, 4u, false);
         ci_ok = ci_ok && (lookup(kNonAsciiBad, 4u) == expected_end);
 
-        // Non-zero locale flag must fall back to original
         loc_flag = 1;
         uint8_t* fb_res = lookup("abc", 3u);
         ci_ok = ci_ok && (s_ci_fb == 1u) && (fb_res == reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(0x1234u)));
@@ -6831,7 +6543,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 13. CGradientBorder::CFillBufferThreaded exact bit-for-bit parity vs vanilla reference
     {
         auto run_grad_case = [](int32_t tile_w, int32_t tile_h) -> bool {
             constexpr int32_t kW = 64, kH = 48;
@@ -6839,7 +6550,6 @@ bool RunLateAccelUnitTests() {
             const int32_t rows = (kH + tile_h - 1) / tile_h;
             const int32_t ncells_tot = cols * rows;
 
-            // Deterministic pseudo-random border points distributed across cells (some empty, some 13 pts!)
             std::vector<std::vector<int16_t>> cell_pt_vecs(static_cast<size_t>(ncells_tot));
             std::vector<uint8_t> cells_raw(static_cast<size_t>(ncells_tot) * 24u, 0u);
             uint32_t rng = static_cast<uint32_t>(0x9E3779B9u ^ (tile_w * 31 + tile_h));
@@ -6847,7 +6557,7 @@ bool RunLateAccelUnitTests() {
             for (int32_t gy = 0; gy < rows; ++gy) {
                 for (int32_t gx = 0; gx < cols; ++gx) {
                     const int32_t idx = gy * cols + gx;
-                    if ((gx + gy) % 3 == 0) continue; // leave ~1/3 cells empty!
+                    if ((gx + gy) % 3 == 0) continue;
                     const int32_t npts = (idx % 2 == 0) ? 13 : 5;
                     auto& v = cell_pt_vecs[static_cast<size_t>(idx)];
                     for (int32_t k = 0; k < npts; ++k) {
@@ -6862,7 +6572,6 @@ bool RunLateAccelUnitTests() {
                 }
             }
 
-            // Build 2 fake provinces covering overlapping scanlines that cross tile boundaries
             struct Scan6 { int16_t sx; int16_t y; uint16_t len; };
             static_assert(sizeof(Scan6) == 6u, "Scan6 must be 6B");
             std::vector<Scan6> scans0, scans1;
@@ -6921,14 +6630,13 @@ bool RunLateAccelUnitTests() {
             *reinterpret_cast<uint8_t**>(job + 0x10) = grid_obj;
             *reinterpret_cast<uint8_t**>(job + 0x18) = cells_arr_obj;
             *reinterpret_cast<uint8_t**>(job + 0x20) = tex_obj;
-            *reinterpret_cast<float*>(job + 0x28)    = 4.0f;  // param_28
-            *reinterpret_cast<float*>(job + 0x2C)    = 12.0f; // param_2c
-            *reinterpret_cast<float*>(job + 0x30)    = 0.08f; // param_30
+            *reinterpret_cast<float*>(job + 0x28)    = 4.0f;
+            *reinterpret_cast<float*>(job + 0x2C)    = 12.0f;
+            *reinterpret_cast<float*>(job + 0x30)    = 0.08f;
 
             const int32_t rng2[2] = { 0, 2 };
             DetourGradientBorderFill(job, rng2);
 
-            // Exact scalar reference matching hoi4+0x163BCC0 instruction-for-instruction
             const float p28 = 4.0f, p2c = 12.0f, p30 = 0.08f;
             const float r_sc = std::sqrt(p2c + p28) * 3.0f;
             const int32_t rx = static_cast<int16_t>(static_cast<int32_t>(r_sc / static_cast<float>(tile_w) + 1.0f));
@@ -7040,49 +6748,33 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 14. SupplyDistIdivLoop W^X micro-stub LIVE x86-64 CPU execution test!
     {
         auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (!page) {
             printf("[FAIL] LateAccel SupplyDistWX VirtualAlloc failed\n");
             return false;
         }
-        // Layout in page:
-        //   +0x000: harness fn(rcx=r11_elem, rdx=end_ptr, r8=r14_div, r9=out_tag_ptr) -> rax (rcx or r15)
-        //           Sets [rsp+0x68]=end_ptr, r11=r11_elem, r14=r14_div, rdi=0x55AA12345678ULL, jmps to +0x100!
-        //   +0x100: emitted W^X micro-stub
-        //   +0x200: nonlast landing pad -> *out_tag=0, rax=rcx, epilogue ret
-        //   +0x240: last landing pad    -> *out_tag=1, rax=r15, epilogue ret
         const uintptr_t base_p   = reinterpret_cast<uintptr_t>(page);
         const uintptr_t stub_p   = base_p + 0x100u;
         const uintptr_t nonl_p   = base_p + 0x200u;
         const uintptr_t last_p   = base_p + 0x240u;
 
-        // Harness prologue at +0x000:
-        // push rdi; push r14; push r15; push rbx; sub rsp, 0x78
-        // mov [rsp+0x68], rdx  ; end_ptr
-        // mov rbx, r9          ; out_tag_ptr
-        // mov r11, rcx         ; r11_elem
-        // mov r14, r8          ; divisor
-        // movabs rdi, 0x000055AA12345678
-        // jmp rel32 (stub_p)
         size_t hpos = 0u;
         auto hemit = [&](const uint8_t* src, size_t n) { std::memcpy(page + hpos, src, n); hpos += n; };
         static constexpr uint8_t kHarness[] = {
-            0x57, 0x41, 0x56, 0x41, 0x57, 0x53,         // push rdi; push r14; push r15; push rbx
-            0x48, 0x83, 0xEC, 0x78,                     // sub rsp, 0x78
-            0x48, 0x89, 0x54, 0x24, 0x68,               // mov [rsp+0x68], rdx
-            0x4C, 0x89, 0xCB,                           // mov rbx, r9
-            0x49, 0x89, 0xCB,                           // mov r11, rcx
-            0x4D, 0x89, 0xC6,                           // mov r14, r8
-            0x48, 0xBF, 0x78, 0x56, 0x34, 0x12, 0xAA, 0x55, 0x00, 0x00 // movabs rdi, 0x55AA12345678
+            0x57, 0x41, 0x56, 0x41, 0x57, 0x53,
+            0x48, 0x83, 0xEC, 0x78,
+            0x48, 0x89, 0x54, 0x24, 0x68,
+            0x4C, 0x89, 0xCB,
+            0x49, 0x89, 0xCB,
+            0x4D, 0x89, 0xC6,
+            0x48, 0xBF, 0x78, 0x56, 0x34, 0x12, 0xAA, 0x55, 0x00, 0x00
         };
         hemit(kHarness, sizeof(kHarness));
         page[hpos] = 0xE9u;
         const int32_t rel_to_stub = static_cast<int32_t>(stub_p - (base_p + hpos + 5u));
         std::memcpy(page + hpos + 1u, &rel_to_stub, 4u);
 
-        // Nonlast landing at +0x200: mov dword ptr [rbx], 0; mov rax, rcx; add rsp, 0x78; pop rbx; pop r15; pop r14; pop rdi; ret
         static constexpr uint8_t kNonlPad[] = {
             0xC7, 0x03, 0x00, 0x00, 0x00, 0x00,
             0x48, 0x89, 0xC8,
@@ -7091,7 +6783,6 @@ bool RunLateAccelUnitTests() {
         };
         std::memcpy(page + 0x200u, kNonlPad, sizeof(kNonlPad));
 
-        // Last landing at +0x240: mov dword ptr [rbx], 1; mov rax, r15; add rsp, 0x78; pop rbx; pop r15; pop r14; pop rdi; ret
         static constexpr uint8_t kLastPad[] = {
             0xC7, 0x03, 0x01, 0x00, 0x00, 0x00,
             0x4C, 0x89, 0xF8,
@@ -7113,7 +6804,6 @@ bool RunLateAccelUnitTests() {
             const void* const end_is_last = reinterpret_cast<const uint8_t*>(elem) + 0x18u;
             const void* const end_not_last = reinterpret_cast<const uint8_t*>(elem) + 0x30u;
 
-            // Last-element bypass (even with sentinel value!)
             uint32_t is_last = 99u;
             elem[1] = 0x7FFFFFFFFFFFFFFFLL;
             const int64_t r_last = run_stub(elem, end_is_last, 100000LL, &is_last);
@@ -7127,14 +6817,14 @@ bool RunLateAccelUnitTests() {
                 { static_cast<int64_t>(0x8000000000000001ULL), 100000LL },
                 { 0x7FFFFFFFFFFFFFFELL, 100000LL },
                 { static_cast<int64_t>(0x8000000000000002ULL), 100000LL },
-                { 12345LL, 50000LL },            // 32-bit div fast-path
-                { 42949LL, 17LL },               // 32-bit div fast-path near 2^32
-                { 1500000LL, 1LL },              // pow2=1
-                { 1500000LL, 1024LL },           // pow2=1024 (>2^32 dividend)
-                { 1500000LL, (1LL << 35) },      // pow2 > 2^32 divisor
-                { -1500000LL, 1024LL },          // negative dividend with pow2 divisor -> must use signed idiv!
-                { -12345LL, 50000LL },           // negative dividend
-                { 1500000LL, 350000LL },         // typical HOI4 64-bit supply fixed-point
+                { 12345LL, 50000LL },
+                { 42949LL, 17LL },
+                { 1500000LL, 1LL },
+                { 1500000LL, 1024LL },
+                { 1500000LL, (1LL << 35) },
+                { -1500000LL, 1024LL },
+                { -12345LL, 50000LL },
+                { 1500000LL, 350000LL },
                 { 9000000000000LL, 98765432101LL }
             };
             for (const auto& tc : cases) {
@@ -7162,7 +6852,6 @@ bool RunLateAccelUnitTests() {
         if (!h2_ok) return false;
     }
 
-    // 15. SupplyNodeStableSort (24B + 16B stability & bit-exact parity vs std::stable_sort)
     {
         const auto saved_ctx = g_ctx;
         int32_t tag_to_idx[16] = { 99, 5, -3, 2, 2, 0, 10, -1, 4, 4, 8, 1, 7, 3, 6, 9 };
@@ -7189,14 +6878,14 @@ bool RunLateAccelUnitTests() {
                 v24[ni][k] = SupSortItem24{
                     (next_u() & 3u) ? (next_u() & 7u) : 0x80000001u,
                     next_u() & 3u,
-                    static_cast<uint64_t>(k), // unique payload to verify stability!
+                    static_cast<uint64_t>(k),
                     static_cast<int32_t>(next_u() % 16u),
                     static_cast<uint32_t>(k ^ 0xA5A5u)
                 };
                 v16[ni][k] = SupSortItem16{
                     static_cast<uint16_t>((next_u() & 3u) ? (next_u() & 3u) : 0x8002u),
                     static_cast<uint16_t>((next_u() & 3u) ? (next_u() & 3u) : 0x9001u),
-                    static_cast<uint32_t>(k), // unique payload to verify stability!
+                    static_cast<uint32_t>(k),
                     static_cast<int64_t>(static_cast<int32_t>(next_u() % 11u) - 5)
                 };
             }
@@ -7223,7 +6912,6 @@ bool RunLateAccelUnitTests() {
         const int32_t rng_all[2] = { 0, kNodes };
 
         DetourSupplyNodeStableSort(&p2, rng_all);
-        // Second call exercises already-sorted fast-path!
         DetourSupplyNodeStableSort(&p2, rng_all);
 
         bool sort_ok = true;
@@ -7247,7 +6935,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 15. ArmyMemberLambda (0x0020D460) & StratAirLambda (0x00CC8400) coarsened lock-xadd parity
     {
         constexpr int32_t kN = 260;
         static uint8_t s_army_seen[kN]{};
@@ -7274,7 +6961,7 @@ bool RunLateAccelUnitTests() {
             if (id >= 0 && id < kN) ++s_army_seen[id];
         };
         *reinterpret_cast<FnVoidThis*>(ctx + 0x30) = army_cb;
-        *reinterpret_cast<int32_t*>(ctx + 0x38)    = 0x10; // signed member-fn this adjustment
+        *reinterpret_cast<int32_t*>(ctx + 0x38)    = 0x10;
 
         alignas(8) uint8_t wrap[0x10]{};
         *reinterpret_cast<uint8_t**>(wrap + 0x08) = ctx;
@@ -7291,7 +6978,6 @@ bool RunLateAccelUnitTests() {
                 if (i >= 0 && i < kN) ++s_air_seen[i];
             }
         };
-        // Non-zero start = 1 matching hoi4+0xCB9B8F!
         *reinterpret_cast<int32_t*>(ctx + 0x00) = 1;
         *reinterpret_cast<int32_t*>(ctx + 0x18) = kN;
         *reinterpret_cast<int32_t*>(ctx + 0x20) = 1;
@@ -7308,8 +6994,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 16. LandAStar (0x00E9F680) bit-exact tie-breaking, strat_redeploy, avoid_tag,
-    //                out_path[0]==goal false return, re-entrancy fallback, & multi-call generation reuse
     {
         struct MockEdge48 { uint64_t pad0; int32_t nbr_id; int32_t padC; uint64_t pad10; int64_t cost; uint64_t pad20[2]; };
         static_assert(sizeof(MockEdge48) == 0x30u, "MockEdge48 must be 48B");
@@ -7336,7 +7020,6 @@ bool RunLateAccelUnitTests() {
             s_lprovs[id] = p;
         };
 
-        // Diamond 1 -> {2, 3} -> 4 with equal cost; vanilla sift-up swaps equal f so 3 pops BEFORE 2!
         std::memset(s_ledges, 0, sizeof(s_ledges));
         s_ledges[1][0].nbr_id = 2; s_ledges[1][0].cost = 100000LL;
         s_ledges[1][1].nbr_id = 3; s_ledges[1][1].cost = 100000LL;
@@ -7345,7 +7028,7 @@ bool RunLateAccelUnitTests() {
         mk_prov(1, 10, 0, 1u, 2);
         mk_prov(2, 20, 0, 1u, 1);
         mk_prov(3, 20, 0, 1u, 1);
-        mk_prov(4, 990, 0, 2u, 0); // wraps across map_w=1000; owned by tag 2 (non-allied -> 2x cost)
+        mk_prov(4, 990, 0, 2u, 0);
 
         const auto saved_ctx   = g_ctx;
         const auto saved_orig  = g_orig_land_astar;
@@ -7417,7 +7100,7 @@ bool RunLateAccelUnitTests() {
         g_fn_land_can_pass0 = +[](void* pf, const uint8_t*, const uint8_t*, const uint8_t*, const uint8_t* q) noexcept -> uint8_t {
             if (s_lreent) {
                 s_lreent = false;
-                DetourLandAStar(pf, nullptr, q); // must delegate to g_orig_land_astar cleanly!
+                DetourLandAStar(pf, nullptr, q);
             }
             return 1u;
         };
@@ -7446,16 +7129,16 @@ bool RunLateAccelUnitTests() {
 
         uint32_t avoid_tag = 0u;
         alignas(8) uint8_t pf[0x60]{};
-        *reinterpret_cast<int32_t*>(pf + 0x48) = 1;    // Euclidean
-        *reinterpret_cast<int32_t*>(pf + 0x4C) = 1000; // map_w
+        *reinterpret_cast<int32_t*>(pf + 0x48) = 1;
+        *reinterpret_cast<int32_t*>(pf + 0x4C) = 1000;
 
         alignas(8) uint8_t qry[0x40]{};
-        *reinterpret_cast<int32_t*>(qry + 0x00)   = 0; // mode 0
+        *reinterpret_cast<int32_t*>(qry + 0x00)   = 0;
         *reinterpret_cast<uint8_t**>(qry + 0x08)  = unit;
         *reinterpret_cast<uint8_t**>(qry + 0x10)  = s_lprovs[1];
         *reinterpret_cast<uint8_t**>(qry + 0x18)  = s_lprovs[4];
         *reinterpret_cast<uint32_t**>(qry + 0x20) = &avoid_tag;
-        qry[0x2D] = 1u; // strat_redeploy = 1
+        qry[0x2D] = 1u;
 
         int32_t out_buf[4] = { 0, 0, 0, 0 };
         alignas(8) uint8_t out_arr[0x18]{};
@@ -7467,17 +7150,14 @@ bool RunLateAccelUnitTests() {
         const bool p1_ok = (ok1 == 1u) && (s_lfb_calls == 1u) &&
                            (s_lrecon_len == 3 && s_lrecon[0] == 1 && s_lrecon[1] == 3 && s_lrecon[2] == 4);
 
-        // Verify out_path->data[0] == goal_id returns 0 (exact vanilla 0xEA040C)!
         out_buf[0] = 4;
         *reinterpret_cast<int32_t*>(out_arr + 0x0C) = 1;
         const uint8_t ok_dup = DetourLandAStar(pf, out_arr, qry);
 
-        // Verify avoid_tag == 1 blocks expanding start (province 1 owned by tag 1) -> returns 0!
         avoid_tag = 1u;
         *reinterpret_cast<int32_t*>(out_arr + 0x0C) = 0;
         const uint8_t ok_avoid = DetourLandAStar(pf, out_arr, qry);
 
-        // Verify second clean call with generation bump (no stale closed/node state!)
         avoid_tag = 0u;
         s_lrecon_len = 0;
         const uint8_t ok2 = DetourLandAStar(pf, out_arr, qry);
@@ -7501,7 +7181,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 17. EmitOrgRegainScopeSkipStubBytes x64 decode & bounds check
     {
         alignas(16) uint8_t buf[160]{};
         const uintptr_t fake_base = 0x140000000ULL;
@@ -7528,13 +7207,12 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 18. CalcStrengthRatioExact bit-exact parity incl. 0x7FFFFFFFFFFFFFFE sentinel
     {
         auto vanilla_str_ratio = [](int64_t cur, int64_t max_v) noexcept -> int64_t {
             if (max_v <= 0LL) return 0LL;
             uint64_t rax;
             if (static_cast<uint64_t>(cur) + 0x7FFFFFFFFFFFFFFEULL > 0xFFFFFFFFFFFFFFFCULL) {
-                rax = 0x00000000FFFFFFFFULL; // mov eax, 0xffffffff (zero-extended!)
+                rax = 0x00000000FFFFFFFFULL;
             } else {
                 const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(cur) * 100000ULL);
                 rax = static_cast<uint64_t>(prod / max_v);
@@ -7574,7 +7252,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 19. SupplyCtry2Prov bit-exact ratio + exact tail order + tag_to_idx alias + allocator balance
     {
         auto vanilla_c2_ratio = [](int64_t rcx, int64_t r8) noexcept -> int64_t {
             uint64_t rdi;
@@ -7610,7 +7287,6 @@ bool RunLateAccelUnitTests() {
             }
         }
 
-        // End-to-end DetourSupplyCtry2Prov mock with IPdxAllocator + aliased tags + tail order verification
         const auto saved_ctx = g_ctx;
         const auto saved_hlp = g_fn_sup_ctry2_helper;
         const auto saved_mul = g_sup_ctry2_mul_slot;
@@ -7650,10 +7326,9 @@ bool RunLateAccelUnitTests() {
             }
             ++s_c2_calls;
         };
-        static const int64_t s_test_mul = 50000LL; // 0.5
+        static const int64_t s_test_mul = 50000LL;
         g_sup_ctry2_mul_slot = &s_test_mul;
 
-        // tag_to_idx: raw 1 -> idx 7, raw 2 -> idx 7 (ALIAS of raw 1!), raw 3 -> idx 9, raw 0 -> distinct
         int32_t tag_map[8] = { 0, 7, 7, 9, 11, 12, 13, 14 };
         alignas(16) uint8_t fake_gs[0x400]{};
         *reinterpret_cast<int32_t**>(fake_gs + 0x340) = tag_map;
@@ -7662,21 +7337,20 @@ bool RunLateAccelUnitTests() {
         g_ctx.gamestate_slot    = &s_gs_ptr;
         g_ctx.off_gs_tag_to_idx = 0x340u;
 
-        // 4 consumers: raw_tag = 3 (+10000), raw_tag = 1 (+20000), raw_tag = 2 (alias of 1 -> +5000), raw_tag = 0 (+3000)
         alignas(16) uint8_t cons[4 * 0x28]{};
         *reinterpret_cast<uint32_t*>(cons + 0 * 0x28 + 0x04) = 3u;
         *reinterpret_cast<int64_t*>(cons  + 0 * 0x28 + 0x18) = 10000LL;
         *reinterpret_cast<uint32_t*>(cons + 1 * 0x28 + 0x04) = 1u;
         *reinterpret_cast<int64_t*>(cons  + 1 * 0x28 + 0x18) = 20000LL;
-        *reinterpret_cast<uint32_t*>(cons + 2 * 0x28 + 0x04) = 2u; // aliases 1!
+        *reinterpret_cast<uint32_t*>(cons + 2 * 0x28 + 0x04) = 2u;
         *reinterpret_cast<int64_t*>(cons  + 2 * 0x28 + 0x18) = 5000LL;
         *reinterpret_cast<uint32_t*>(cons + 3 * 0x28 + 0x04) = 0u;
         *reinterpret_cast<int64_t*>(cons  + 3 * 0x28 + 0x18) = 3000LL;
 
         alignas(16) uint8_t elem[0xE8]{};
-        *reinterpret_cast<int64_t*>(elem + 0x38) = 100000LL; // rcx
-        *reinterpret_cast<int64_t*>(elem + 0x40) = 0LL;      // sub_val -> ratio = 100000 (zero-idiv!)
-        *reinterpret_cast<int32_t*>(elem + 0x90) = 2;        // base_v = 2 -> 2 * 50000 + 100000 = 200000
+        *reinterpret_cast<int64_t*>(elem + 0x38) = 100000LL;
+        *reinterpret_cast<int64_t*>(elem + 0x40) = 0LL;
+        *reinterpret_cast<int32_t*>(elem + 0x90) = 2;
         *reinterpret_cast<void**>(elem   + 0xC8) = &mock_alloc;
         *reinterpret_cast<uint8_t**>(elem + 0xD0) = cons;
         *reinterpret_cast<int32_t*>(elem + 0xDC) = 4;
@@ -7698,10 +7372,10 @@ bool RunLateAccelUnitTests() {
             (*reinterpret_cast<uint32_t*>(self + 0x2C) == 0u) &&
             (s_c2_calls == 3) &&
             (s_c2_seen_tags[0] == 3u && s_c2_seen_vals[0] == 10000LL) &&
-            (s_c2_seen_tags[1] == 1u && s_c2_seen_vals[1] == 25000LL) && // 20000 + 5000 merged!
+            (s_c2_seen_tags[1] == 1u && s_c2_seen_vals[1] == 25000LL) &&
             (s_c2_seen_tags[2] == 0u && s_c2_seen_vals[2] == 3000LL) &&
             (s_c2_last_factor == 200000LL) &&
-            (s_alloc_live == 1); // exactly the final live buffer!
+            (s_alloc_live == 1);
         if (final_buf) s_avtbl.dealloc(&mock_alloc, final_buf);
 
         g_ctx = saved_ctx;
@@ -7714,7 +7388,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 20. EquipValidChain zero-scope fast walk + single reused scope + cycle guard
     {
         const auto saved_ct = g_fn_eq_scope_ctor;
         const auto saved_sc = g_fn_eq_scope_set_ctry;
@@ -7731,18 +7404,15 @@ bool RunLateAccelUnitTests() {
         auto* eqC = new uint8_t[0x600]{};
         *reinterpret_cast<uint8_t**>(eqA + 0x548) = eqB;
         *reinterpret_cast<uint8_t**>(eqB + 0x540) = eqC;
-        *reinterpret_cast<uint8_t**>(eqC + 0x548) = eqC; // self-loop guard
+        *reinterpret_cast<uint8_t**>(eqC + 0x548) = eqC;
 
-        // Case 1: no triggers -> 0 ctor/dtor, returns 1
         const uint8_t r1 = DetourEquipValidChain(eqA, nullptr);
         const bool ok1 = (r1 == 1u && s_eq_ctors == 0 && s_eq_dtors == 0);
 
-        // Case 2: 2-node cycle A -> B -> A with no triggers -> terminates safely, returns 1
         *reinterpret_cast<uint8_t**>(eqC + 0x548) = eqA;
         const uint8_t r_cyc = DetourEquipValidChain(eqA, nullptr);
         *reinterpret_cast<uint8_t**>(eqC + 0x548) = nullptr;
 
-        // Case 3: triggers on eqA (pass) and eqC (fail) -> 1 reused scope ctor/setc/dtor, returns 0!
         struct MockTrigVtbl { void* v0; void* v1; void* v2; uint8_t (__fastcall* eval)(const uint8_t*, void*); };
         static MockTrigVtbl s_vt_pass{ nullptr, nullptr, nullptr, +[](const uint8_t*, void*) noexcept -> uint8_t { ++s_eq_evals; return 1u; } };
         static MockTrigVtbl s_vt_fail{ nullptr, nullptr, nullptr, +[](const uint8_t*, void*) noexcept -> uint8_t { ++s_eq_evals; return 0u; } };
@@ -7769,7 +7439,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 21. DetourSupplyFlowCollect (deduped 0x7429B0 + hoisted tag_idx + exact FixedDiv100k + allocator)
     {
         const auto saved_gl  = g_fn_sfc_get_lists;
         const auto saved_ti  = g_fn_sfc_tag_idx;
@@ -7801,18 +7470,18 @@ bool RunLateAccelUnitTests() {
 
         alignas(16) uint8_t entry1[0x100]{};
         entry1[0x1E] = 1u;
-        *reinterpret_cast<int64_t*>(entry1 + 0x30) = 50000LL;  // 0.5
-        *reinterpret_cast<int64_t*>(entry1 + 0xE0) = 90000LL;  // cap = 0.9
-        *reinterpret_cast<int64_t*>(entry1 + 0xE8) = 400000LL; // 4.0 -> *0.8 = 3.2 -> *0.5 = 1.6 -> clamped to 90000!
+        *reinterpret_cast<int64_t*>(entry1 + 0x30) = 50000LL;
+        *reinterpret_cast<int64_t*>(entry1 + 0xE0) = 90000LL;
+        *reinterpret_cast<int64_t*>(entry1 + 0xE8) = 400000LL;
 
         alignas(16) uint8_t entry2[0x100]{};
         entry2[0x1E] = 1u;
-        *reinterpret_cast<int64_t*>(entry2 + 0x30) = 25000LL;  // 0.25
-        *reinterpret_cast<int64_t*>(entry2 + 0xE0) = 500000LL; // cap = 5.0
-        *reinterpret_cast<int64_t*>(entry2 + 0xE8) = 200000LL; // 2.0 -> *0.8 = 1.6 -> *0.25 = 40000!
+        *reinterpret_cast<int64_t*>(entry2 + 0x30) = 25000LL;
+        *reinterpret_cast<int64_t*>(entry2 + 0xE0) = 500000LL;
+        *reinterpret_cast<int64_t*>(entry2 + 0xE8) = 200000LL;
 
         alignas(16) uint8_t entry_off[0x100]{};
-        entry_off[0x1E] = 0u; // inactive -> skipped
+        entry_off[0x1E] = 0u;
 
         const uint8_t* tbl1[4] = { nullptr, nullptr, entry1, nullptr };
         const uint8_t* tbl2[4] = { nullptr, nullptr, entry2, nullptr };
@@ -7832,7 +7501,7 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<uint8_t***>(s_lists_obj + 0x28) = list2;
         *reinterpret_cast<int32_t*>(s_lists_obj + 0x34)   = 1;
 
-        static const int64_t s_mul = 80000LL; // 0.8
+        static const int64_t s_mul = 80000LL;
         static const float s_gf = 1.5f;
         g_fn_sfc_get_lists = +[](void*) noexcept -> uint8_t* { ++s_sfc_gl_calls; return s_lists_obj; };
         g_fn_sfc_tag_idx   = +[](const void*) noexcept -> int32_t { ++s_sfc_ti_calls; return 2; };
@@ -7868,7 +7537,6 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // 22. DetourArenaAlloc40Zero exact span, offset bump, and zero-fill
     {
         const auto saved_assert = g_arena_assert_enabled;
         static const uint8_t s_assert_off = 0u;
@@ -7890,7 +7558,6 @@ bool RunLateAccelUnitTests() {
         for (size_t i = 16u; i < 216u; ++i) if (backing[i] != 0u) arena_ok = false;
         for (size_t i = 216u; i < 256u; ++i) if (backing[i] != 0xCCu) arena_ok = false;
 
-        // Zero-count call must still return valid empty span without writing
         void* out_zero[2]{};
         DetourArenaAlloc40Zero(&arena_ptr, out_zero, 0);
         if (out_zero[0] != backing + 216 || out_zero[1] != backing + 216 || arena.off != 216) arena_ok = false;
@@ -7902,9 +7569,7 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // Unit tests: 4x UpdateSupply batched lambdas + CanProduce inline archetype walk
     {
-        // E4-4a: DetourSupLambdaSort batches [0..256) into step=4 chunks
         auto saved_orig_sort = g_orig_sup_node_stable_sort;
         auto saved_fn_sort   = g_fn_e4_sup_sort_callee;
         g_orig_sup_node_stable_sort = nullptr;
@@ -7929,7 +7594,6 @@ bool RunLateAccelUnitTests() {
             return false;
         }
 
-        // E4-4d: DetourSupLambdaProvMod computes clamp(100000 + m1 + m2 + m3, 10000) into dst_base[pid*32]
         auto saved_c1  = g_fn_e4_sup_pm_c1;
         auto saved_mod = g_fn_e4_sup_pm_mod;
         auto saved_c2  = g_fn_e4_sup_pm_c2;
@@ -7986,7 +7650,6 @@ bool RunLateAccelUnitTests() {
             return false;
         }
 
-        // E4-10: DetourProdLineCanProduce (null eq -> 0, triggerless chain -> 1 with 0 calls, triggered -> delegates!)
         auto saved_eq_fn = g_fn_e4_equip_valid_chain;
         static int32_t s_e4_eq_calls = 0;
         static const uint8_t* s_e4_eq_arg = nullptr;
@@ -8004,14 +7667,11 @@ bool RunLateAccelUnitTests() {
         alignas(16) uint8_t trig_live[0x20]{};
         *reinterpret_cast<int32_t*>(trig_live + 0x14) = 1;
 
-        // 1. null eq -> 0
         const uint8_t cp0 = DetourProdLineCanProduce(pline, nullptr);
-        // 2. child -> arch (both empty/null triggers) -> 1 with 0 fallback calls
         *reinterpret_cast<uint8_t**>(pline + 0x3F8)    = nd_child;
         *reinterpret_cast<uint8_t**>(nd_child + 0x5E0) = trig_empty;
         *reinterpret_cast<uint8_t**>(nd_child + 0x548) = nd_arch;
         const uint8_t cp1 = DetourProdLineCanProduce(pline, nullptr);
-        // 3. arch gets live trigger -> delegates directly at nd_arch, returns 0
         *reinterpret_cast<uint8_t**>(nd_arch + 0x5E0)  = trig_live;
         const uint8_t cp2 = DetourProdLineCanProduce(pline, nullptr);
         const bool cp_ok = (cp0 == 0u && cp1 == 1u && cp2 == 0u &&
@@ -8027,23 +7687,19 @@ bool RunLateAccelUnitTests() {
         }
     }
 
-    // Unit tests: CRT memcmp, simulation leaves, and air hotspots
     {
-        // E5-2: DetourE5CrtMemcmp exhaustive sizes 0..192 + 512, all alignments 0..15, unsigned byte edge cases
         alignas(64) uint8_t buf_a[560]{};
         alignas(64) uint8_t buf_b[560]{};
         for (size_t i = 0u; i < sizeof(buf_a); ++i) {
             buf_a[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
             buf_b[i] = buf_a[i];
         }
-        // Null/zero-length safety
         if (DetourE5CrtMemcmp(nullptr, nullptr, 0u) != 0) {
             printf("[FAIL] CrtMemcmp(null,null,0) != 0\n");
             return false;
         }
         for (size_t off_a = 0u; off_a < 16u; ++off_a) {
             for (size_t off_b = 0u; off_b < 16u; off_b += 3u) {
-                // Equal check for sizes 0..140 and 512
                 static constexpr size_t kTestSizes[] = {
                     0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 12u, 15u, 16u, 17u,
                     24u, 31u, 32u, 33u, 47u, 48u, 63u, 64u, 65u, 79u, 80u, 81u,
@@ -8057,7 +7713,6 @@ bool RunLateAccelUnitTests() {
                         return false;
                     }
                     if (sz > 0u) {
-                        // Test mismatch at first, mid, last, and unsigned sign-bit boundary (0x7F vs 0x80, 0x00 vs 0xFF)
                         const size_t pos_list[4] = { 0u, sz / 2u, sz - 1u, (sz > 17u ? 17u : sz - 1u) };
                         for (size_t pos : pos_list) {
                             const uint8_t orig_a = buf_a[off_a + pos];
@@ -8081,13 +7736,12 @@ bool RunLateAccelUnitTests() {
             }
         }
 
-        // E5-3a: DetourE5SupRouteMinVals
         alignas(16) uint8_t rmv_obj[0x90]{};
         alignas(16) uint8_t rmv_sub[0x240]{};
         alignas(16) uint8_t rmv_nodes[3][0x48]{};
-        *reinterpret_cast<int64_t*>(rmv_nodes[0] + 0x38) = -100000LL; // sentinel -> replaced by 500000
-        *reinterpret_cast<int64_t*>(rmv_nodes[1] + 0x38) = 200000LL;  // > 150000 -> replaced
-        *reinterpret_cast<int64_t*>(rmv_nodes[2] + 0x38) = 100000LL;  // <= 300000 -> kept
+        *reinterpret_cast<int64_t*>(rmv_nodes[0] + 0x38) = -100000LL;
+        *reinterpret_cast<int64_t*>(rmv_nodes[1] + 0x38) = 200000LL;
+        *reinterpret_cast<int64_t*>(rmv_nodes[2] + 0x38) = 100000LL;
         alignas(16) uint8_t rmv_items[3 * 24]{};
         *reinterpret_cast<uint8_t**>(rmv_items + 0 * 24 + 0x08) = rmv_nodes[0];
         *reinterpret_cast<int64_t*>(rmv_items + 0 * 24 + 0x10)  = 500000LL;
@@ -8106,7 +7760,6 @@ bool RunLateAccelUnitTests() {
             return false;
         }
 
-        // E5-3b: DetourE5UnitStrCap + InlineResolveHandleE5
         const auto saved_hi  = g_e5_hmgr_high;
         const auto saved_mid = g_e5_hmgr_mid;
         const auto saved_low = g_e5_hmgr_low;
@@ -8114,9 +7767,8 @@ bool RunLateAccelUnitTests() {
         alignas(16) uint8_t fake_bkts[16 * 24]{};
         auto* fake_target = new uint8_t[0x180]{};
         *reinterpret_cast<uint8_t**>(fake_mgr + 0x08) = fake_bkts;
-        *reinterpret_cast<int32_t*>(fake_mgr + 0x14)  = 7; // mask = 7 (8 buckets)
+        *reinterpret_cast<int32_t*>(fake_mgr + 0x14)  = 7;
         fake_mgr[0x18] = 2u;
-        // Insert handle (type=5, inst=42) into exact RobinHood slot!
         const uint32_t th0 = 5u, th1 = 42u;
         const uint64_t tk64 = (static_cast<uint64_t>(th0) << 32u) + th1;
         const uint64_t tprod = tk64 * 0x49631A45ULL;
@@ -8134,20 +7786,16 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<uint32_t*>(fake_unit + 0x740) = th0;
         *reinterpret_cast<uint32_t*>(fake_unit + 0x744) = th1;
         *reinterpret_cast<int64_t*>(fake_unit + 0x308)  = 50000LL;
-        // Case 1: cur=75000, max=100000 -> ratio=75000 -> 50000 * 75000 / 100000 = 37500
         *reinterpret_cast<int64_t*>(fake_target + 0x38)  = 75000LL;
         *reinterpret_cast<int64_t*>(fake_target + 0x150) = 100000LL;
         DetourE5UnitStrCap(fake_unit);
         const int64_t cap1 = *reinterpret_cast<int64_t*>(fake_unit + 0x700);
-        // Case 2: cur >= max -> fastpath cap_base (50000)
         *reinterpret_cast<int64_t*>(fake_target + 0x38)  = 120000LL;
         DetourE5UnitStrCap(fake_unit);
         const int64_t cap2 = *reinterpret_cast<int64_t*>(fake_unit + 0x700);
-        // Case 3: cur <= 0 -> 0
         *reinterpret_cast<int64_t*>(fake_target + 0x38)  = -5000LL;
         DetourE5UnitStrCap(fake_unit);
         const int64_t cap3 = *reinterpret_cast<int64_t*>(fake_unit + 0x700);
-        // Case 4: raw_cap < 100 -> floored to 100
         *reinterpret_cast<int64_t*>(fake_unit + 0x308)   = 50LL;
         *reinterpret_cast<int64_t*>(fake_target + 0x38)  = 100000LL;
         DetourE5UnitStrCap(fake_unit);
@@ -8165,9 +7813,8 @@ bool RunLateAccelUnitTests() {
             return false;
         }
 
-        // E5-3c: DetourE5AirBaseMetricVfunc
         const auto saved_abm_mul = g_e5_airbase_metric_mul;
-        static int64_t s_test_abm_mul = 25000LL; // 0.25
+        static int64_t s_test_abm_mul = 25000LL;
         g_e5_airbase_metric_mul = &s_test_abm_mul;
         static auto fake_v1b0 = +[](uint8_t*, int64_t* out) noexcept { *out = 400000LL; };
         void* fake_vt[64]{};
@@ -8180,15 +7827,12 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<uint8_t**>(abm_p + 0xB8) = abm_sub;
         *reinterpret_cast<uint8_t**>(abm_self + 0x1E0) = abm_p;
         int64_t out_v = -1LL, out_sc = -1LL;
-        // Flag bit 0 off -> 0
         DetourE5AirBaseMetricVfunc(abm_self, &out_v, &out_sc);
         const bool abm0 = (out_v == 0LL);
-        // Flag bit 0 on, byte[+0x23D]=1 -> 0 (inlined 0xC5B270!)
         abm_sub[0xD2] = 1u;
         abm_self[0x23D] = 1u;
         DetourE5AirBaseMetricVfunc(abm_self, &out_v, &out_sc);
         const bool abm1 = (out_v == 0LL);
-        // Both flags clear -> calls v1b0 -> 400000, scaled = 100000
         abm_self[0x23D] = 0u;
         DetourE5AirBaseMetricVfunc(abm_self, &out_v, &out_sc);
         const bool abm2 = (out_v == 400000LL && out_sc == 100000LL &&
@@ -8202,11 +7846,10 @@ bool RunLateAccelUnitTests() {
             return false;
         }
 
-        // E5-4a: DetourE5CalcAirScore (tooltip==null inline 3-insn wing stat + mult)
         const auto saved_air_fn   = g_fn_e5_get_air_data;
         const auto saved_air_mul  = g_e5_air_score_mult_slot;
         const auto saved_e5_tag   = g_fn_e5_tag_idx;
-        static int64_t s_air_mul  = 200000LL; // 2.0
+        static int64_t s_air_mul  = 200000LL;
         g_e5_air_score_mult_slot  = &s_air_mul;
         g_fn_e5_tag_idx = +[](const void* p) noexcept -> int32_t {
             return *reinterpret_cast<const int32_t*>(p);
@@ -8214,12 +7857,10 @@ bool RunLateAccelUnitTests() {
         auto* wing0 = new uint8_t[0xA00]{};
         auto* wing1 = new uint8_t[0xA00]{};
         auto* tbl0  = new uint8_t[0x500]{};
-        // wing0: mission_slot = 1 -> tbl0[1*0x278 + 0x33*8] = 50000, cnt = 10 -> 500000
         *reinterpret_cast<uint8_t**>(wing0 + 0x970) = tbl0;
         *reinterpret_cast<int8_t*>(wing0 + 0x988)   = 1;
         *reinterpret_cast<int64_t*>(tbl0 + 0x278 + 0x33 * 8) = 50000LL;
         *reinterpret_cast<int32_t*>(wing0 + 0x7C)   = 10;
-        // wing1: mission_slot = -1 -> fallback wing1[0x390 + 0x33*8] = 30000, cnt = 5 -> 150000
         *reinterpret_cast<int8_t*>(wing1 + 0x988)   = -1;
         *reinterpret_cast<int64_t*>(wing1 + 0x390 + 0x33 * 8) = 30000LL;
         *reinterpret_cast<int32_t*>(wing1 + 0x7C)   = 5;
@@ -8246,7 +7887,6 @@ bool RunLateAccelUnitTests() {
         *reinterpret_cast<uint32_t*>(fake_ctry + 8) = 1u;
         int64_t air_score = 0LL;
         DetourE5CalcAirScore(fake_ctry, &air_score, nullptr);
-        // total = 500000 + 150000 = 650000; * 200000 / 100000 = 1300000
         delete[] wing0;
         delete[] wing1;
         delete[] tbl0;
@@ -8259,7 +7899,6 @@ bool RunLateAccelUnitTests() {
             return false;
         }
 
-        // E5-4b: E5InsertUniqueSortedI32 (hoisted unique sorted set insert)
         struct TestAlloc { void* const* vt; };
         static auto t_alloc = +[](void*, size_t bytes, size_t) noexcept -> void* { return new uint8_t[bytes]; };
         static auto t_free  = +[](void*, void* p) noexcept { delete[] reinterpret_cast<uint8_t*>(p); };
@@ -8346,4 +7985,4 @@ bool VerifyWaveE3BindingsOffline(uintptr_t mapped_base,
     return ok_prod && ok_sfc && ok_arena;
 }
 
-} // namespace hoi4_sim
+}

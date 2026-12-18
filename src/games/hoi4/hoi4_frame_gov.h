@@ -140,4 +140,4 @@ double NowMs() noexcept;
 
 FrameGovStats GetFrameGovStats();
 
-} // namespace hoi4_frame
+}

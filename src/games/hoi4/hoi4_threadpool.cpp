@@ -22,8 +22,6 @@ namespace {
 ThreadPoolConfig g_cfg{};
 uint32_t         g_log_ch = eng::log::kInvalidChannel;
 
-// Full 64B cache-line isolated atomic wrapper preventing cross-core false sharing
-// and guaranteeing hot read-only globals never share a line with dirty atomic tails.
 template <typename T>
 struct alignas(64) PaddedAtomic {
     std::atomic<T> val;
@@ -35,7 +33,6 @@ struct alignas(64) PaddedAtomic {
 static_assert(sizeof(PaddedAtomic<uint64_t>) == 64u, "PaddedAtomic<uint64_t> must be 64B");
 static_assert(sizeof(PaddedAtomic<uint32_t>) == 64u, "PaddedAtomic<uint32_t> must be 64B");
 
-// Hot read-only globals (written once at init, kept isolated from dirty atomics)
 alignas(64) uint32_t g_off_task_impl               = 0u;
 uint32_t             g_off_task_state              = 0u;
 uint32_t             g_off_worker_prio             = 0u;
@@ -147,8 +144,6 @@ __forceinline void IncTlsBatched(uint32_t delta = 1u) noexcept {
     }
 }
 
-// Checks lane->slots[0..count-1] (stride 0xA0, state byte at +0x98) for any worker in state == 1 (SLEEPING).
-// Used before invoking WorkerWake(lane, 0) so we never trigger its fallback wake-all SRWLock storm when
 inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     const int32_t count = *reinterpret_cast<const volatile int32_t*>(lane + 0x18);
     if (count <= 0 || count > 256) return false;
@@ -163,10 +158,6 @@ inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     return false;
 }
 
-// Bounded mode==0 WorkerWake (wake 1) fixing vanilla 0x25620CA fallthrough-to-wake-all storm.
-// Pass 1 (0..W-1, P-core-first): wake at most 1 SLEEPING (state==1) slot and return immediately.
-// Pass 2 (only if no state==1 AND no state==2 NOTIFIED slot exists): wake at most 1 ACTIVE (state==0) slot.
-// NEVER falls through to wake all W slots! 100% deadlock-free under x86-64 TSO.
 int32_t WakeWorkerMode0Bounded(uint8_t* slots,
                                int32_t num_slots,
                                FnWorkerWakeSlot wake_fn) noexcept {
@@ -195,11 +186,6 @@ int32_t WakeWorkerMode0Bounded(uint8_t* slots,
     return 0;
 }
 
-// Demand-bounded single-pass cascade wake.
-// Scans slots[0..num_slots-1] ONCE (P-core-first), counting NOTIFIED (state==2) slots and
-// collecting up to 2 SLEEPING (state==1) slot pointers.
-// Computes need = rem - notified; wakes min(2, need) sleeping slots (0 if need <= 0).
-// 100% deadlock/starvation-free: when rem >= 1 and notified == 0, always wakes >= 1 sleeping worker.
 int32_t CascadeWakeDemandBounded(uint8_t* slots,
                                  int32_t num_slots,
                                  int32_t rem,
@@ -247,14 +233,6 @@ void __fastcall DetourWorkerWake(void* lane_ptr, int32_t mode) {
     (void)WakeWorkerMode0Bounded(slots, num_slots, g_fn_worker_wake_slot);
 }
 
-// Bounded O(W) P-core-first WorkerWakeN replacing vanilla's quadratic O(count * W) SRWLock storm.
-// Slot state machine (disassembly-verified from WorkerSlot::Sleep 0x2561ED0 & WorkerSlot::Wake 0x2562140):
-//   0 = ACTIVE, 1 = SLEEPING (blocked in _Cnd_wait), 2 = NOTIFIED (will consume 2->0 under mutex and re-poll).
-// Pass 1 (i = 0..W-1, P-core slots first): wake up to target slots with state == 1.
-// Pass 2 (only if woken < target): single bounded pass over 0..W-1 waking up to target - woken slots with
-// state != 2 (catching both ACTIVE(0) slots about to sleep AND any slot that raced 0->1 between Pass 1
-// and Pass 2, while skipping NOTIFIED(2) slots already guaranteed to re-poll before sleeping).
-// Total wake calls <= min(count, W), strictly O(W), 100% deadlock-free under x86-64 TSO.
 int32_t WakeWorkerSlotsBounded(uint8_t* slots,
                                int32_t num_slots,
                                int32_t count,
@@ -263,7 +241,6 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
     const int32_t target = (count >= num_slots) ? num_slots : count;
     int32_t woken = 0;
 
-    // Pass 1: wake sleeping workers (state == 1), P-core slots first (0..W-1)
     for (int32_t i = 0; i < num_slots && woken < target; ++i) {
         uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
         if (*reinterpret_cast<const volatile uint8_t*>(slot + 0x98u) == 1u) {
@@ -272,8 +249,6 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
         }
     }
 
-    // Pass 2: if fewer than target were sleeping, notify up to (target - woken) non-NOTIFIED (state != 2) slots
-    // so ACTIVE(0) slots about to enter Sleep and slots that transitioned 0->1 between Pass 1 and Pass 2 are woken.
     if (woken < target) {
         for (int32_t i = 0; i < num_slots && woken < target; ++i) {
             uint8_t* slot = slots + static_cast<size_t>(i) * 0xA0u;
@@ -286,10 +261,6 @@ int32_t WakeWorkerSlotsBounded(uint8_t* slots,
     return woken;
 }
 
-// Compute Main Thread immediate wake count for WorkerWakeN.
-// Wakes all P-core slots (min(count, max(perf_slots, 4))) immediately in 1 shot to eliminate
-// multi-hop cascade latency on short/medium ParallelFor batches, while letting workers
-// cascade-wake E-core slots on large batches.
 inline int32_t ComputeMainWakeCap(int32_t count,
                                   int32_t num_slots,
                                   uint32_t perf_slots,
@@ -312,15 +283,11 @@ void __fastcall DetourWorkerWakeN(void* lane_ptr, int32_t count) {
     if (!slots) return;
 
     IncTlsBatched<&g_worker_wake_n_fixed>();
-    // P-Core Immediate + E-Core Cascade Wake:
-    // Main Thread wakes up to max(g_perf_normal_slots, 4) slots immediately (zero multi-hop delay
-    // on short/medium batches); woken workers cascade-wake remaining sleeping E-core slots on large batches.
     const int32_t wake_count = ComputeMainWakeCap(
         count, num_slots, g_perf_normal_slots, g_cfg.worker_wake_cascade && g_scout_hooked);
     (void)WakeWorkerSlotsBounded(slots, num_slots, wake_count, g_fn_worker_wake_slot);
 }
 
-// Zero-lock Fast-Pop + bounded C0.2 WAITPKG UMWAIT spin-hold before SleepConditionVariableSRW.
 uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
     if (!worker_ctx || !out_task) {
         return g_orig_try_pop(worker_ctx, out_task);
@@ -418,7 +385,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                     deadline,
                     chunk_tsc,
                     g_has_waitpkg,
-                    0u /* C0.2 low-power */,
+                    0u  ,
                     [&]() noexcept {
                         return HasQueuedItems(loc_head, loc_tail) ||
                                (glob_head && HasQueuedItems(glob_head, glob_tail)) ||
@@ -454,7 +421,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
                     dl,
                     15ULL * g_tsc_per_us,
                     true,
-                    1u /* C0.1 fast wake */,
+                    1u  ,
                     [&]() noexcept {
                         return HasQueuedItems(loc_head, loc_tail) ||
                                (glob_head && HasQueuedItems(glob_head, glob_tail)) ||
@@ -502,7 +469,7 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
     const uint64_t chunk100 = 100ULL * tpu;
 
     if (eng::waitpkg::SpinHoldWithWaitpkg(
-            state_ptr, p1_end, chunk25, use_waitpkg, 1u /* C0.1 */,
+            state_ptr, p1_end, chunk25, use_waitpkg, 1u  ,
             [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
         IncTlsBatched<&g_wait_spin_hits>();
         return;
@@ -533,7 +500,7 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
         if (use_waitpkg) {
             _umonitor(const_cast<uint8_t*>(state_ptr));
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
-            (void)_umwait(0u /* C0.2 */, __rdtsc() + chunk100);
+            (void)_umwait(0u  , __rdtsc() + chunk100);
             if (static_cast<uint8_t>(*state_ptr - 2u) <= 1u) return;
             if ((++rounds & 3u) == 0u) {
                 IncTlsBatched<&g_wait_yield_loops>();
@@ -546,9 +513,6 @@ void WaitTaskStateSlow(const volatile uint8_t* state_ptr, bool active) noexcept 
     }
 }
 
-// Replacement for CTask::Wait — P-WCH v2.0 WAITPKG UMONITOR/UMWAIT + 3-phase adaptive backoff.
-// Workers write state in {2, 3} without signaling an OS primitive, so waits are strictly TSC-bounded
-// with SwitchToThread fallback (100% deadlock-free).
 void __fastcall DetourTaskWait(const void* task) {
     IncTlsBatched<&g_wait_calls>();
     if (!task) return;
@@ -567,8 +531,6 @@ void __fastcall DetourTaskWait(const void* task) {
     WaitTaskStateSlow(state_ptr, active);
 }
 
-// Bounded per-call WAITPKG barrier wait for CGameState::DoAIHourlyUpdates yield site (RBX = CTask*).
-// Bounded to ~400us (WAITPKG) / ~64us (PAUSE) before yielding so the host loop can still pump UI
 void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
     IncTlsBatched<&g_wait_calls>();
     if (!task) {
@@ -594,14 +556,14 @@ void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
         IncTlsBatched<&g_waitpkg_spins>();
         const uint64_t p1_end = t0 + 100ULL * tpu;
         if (eng::waitpkg::SpinHoldWithWaitpkg(
-                state_ptr, p1_end, 25ULL * tpu, true, 1u /* C0.1 */,
+                state_ptr, p1_end, 25ULL * tpu, true, 1u  ,
                 [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
             IncTlsBatched<&g_wait_spin_hits>();
             return;
         }
         const uint64_t p2_end = t0 + 400ULL * tpu;
         if (eng::waitpkg::SpinHoldWithWaitpkg(
-                state_ptr, p2_end, 75ULL * tpu, true, 0u /* C0.2 */,
+                state_ptr, p2_end, 75ULL * tpu, true, 0u  ,
                 [state_ptr]() noexcept { return static_cast<uint8_t>(*state_ptr - 2u) <= 1u; })) {
             IncTlsBatched<&g_wait_spin_hits>();
             return;
@@ -620,7 +582,6 @@ void __fastcall SafeHourlyWaitV2(const void* task) noexcept {
     SwitchToThread();
 }
 
-// Near-stub: `mov rcx, rbx; mov rax, &SafeHourlyWaitV2; jmp rax` (W^X sealed, preserves Win64 unwind frame).
 bool InstallHourlyWaitSpinStub(uintptr_t host_base,
                                uint32_t rva_yield_call,
                                uint32_t rva_switch_thunk,
@@ -644,7 +605,6 @@ bool InstallHourlyWaitSpinStub(uintptr_t host_base,
                 const int64_t new_rel = static_cast<int64_t>(stub_addr) - static_cast<int64_t>(site_addr + 5u);
                 if (new_rel >= -0x7FFF0000LL && new_rel <= 0x7FFF0000LL) {
                     const uint64_t helper_addr = reinterpret_cast<uintptr_t>(&SafeHourlyWaitV2);
-                    // mov rcx, rbx; mov rax, imm64; jmp rax
                     stub[0] = 0x48u; stub[1] = 0x89u; stub[2] = 0xD9u;
                     stub[3] = 0x48u; stub[4] = 0xB8u;
                     std::memcpy(stub + 5, &helper_addr, 8u);
@@ -673,7 +633,7 @@ bool InstallHourlyWaitSpinStub(uintptr_t host_base,
     spec.patch_len       = 5u;
     spec.pause_count     = eng::tamer::kDefaultHourlyStubPauseCount;
     spec.poll_task_state = true;
-    spec.base_reg_idx    = 3u; // RBX holds CTask* at WaitForParallelHourlyTick yield site
+    spec.base_reg_idx    = 3u;
     spec.off_impl        = static_cast<int32_t>(off_impl);
     spec.off_state       = off_state;
     spec.done_state_min  = 2u;
@@ -757,7 +717,7 @@ uint64_t __fastcall DetourWorkerEntry(void* worker_ctx) {
     return g_orig_worker_entry(worker_ctx);
 }
 
-} // namespace
+}
 
 bool IsCurrentThreadECoreWorker() noexcept {
     return t_is_ecore_worker;
@@ -772,7 +732,6 @@ void GetWorkerPoolSplit(uint32_t& out_p_slots, uint32_t& out_e_slots) noexcept {
     if (hybrid_split) {
         const uint32_t p_workers = std::min<uint32_t>(total_norm, std::max<uint32_t>(g_perf_normal_slots, 1u));
         const uint32_t e_workers = (total_norm > p_workers) ? (total_norm - p_workers) : 0u;
-        // Include +1 slot for main thread participating in ParallelFor (t_is_ecore_worker == false).
         out_p_slots = std::clamp<uint32_t>(p_workers + 1u, 1u, 32u);
         out_e_slots = std::min<uint32_t>(e_workers, 32u - out_p_slots);
     } else {
@@ -792,8 +751,8 @@ bool InitThreadPoolAccel(uintptr_t host_base, const ThreadPoolConfig& cfg, uint3
                                         ? std::clamp<uint64_t>(topo.tsc_khz / 1000ULL, 1000ULL, 10000ULL)
                                         : 3500ULL;
     g_has_waitpkg                 = eng::waitpkg::HasWaitpkg();
-    g_recent_work_window_tsc      = g_tsc_per_us * 2000ULL; // ~2ms activity-driven spin-hold window
-    g_last_work_update_stride_tsc = g_tsc_per_us * 100ULL;  // throttle shared atomic store to <=10kHz
+    g_recent_work_window_tsc      = g_tsc_per_us * 2000ULL;
+    g_last_work_update_stride_tsc = g_tsc_per_us * 100ULL;
     g_perf_normal_slots = static_cast<uint32_t>(
         std::max<int32_t>(eng::os::ComputeSafeNormalWorkerCap(topo), 2));
 
@@ -998,7 +957,6 @@ int32_t WakeWorkerSlotsBoundedForTest(uint8_t* slots,
 }
 
 bool RunThreadPoolUnitTests() {
-    // WorkerWakeN two-pass O(W) state machine & P-core-first ordering
     constexpr int32_t kW = 6;
     alignas(16) uint8_t slots_mem[kW * 0xA0u]{};
     static int32_t s_wake_order[16]{};
@@ -1018,11 +976,9 @@ bool RunThreadPoolUnitTests() {
         auto* p = reinterpret_cast<uint8_t*>(slot_ptr);
         const int32_t idx = static_cast<int32_t>((p - s_slots_base) / 0xA0);
         if (s_wake_cnt < 16) s_wake_order[s_wake_cnt++] = idx;
-        p[0x98u] = 2u; // exact WorkerSlot::Wake transition -> NOTIFIED
+        p[0x98u] = 2u;
     };
 
-    // Case 1: Mix of ACTIVE(0), SLEEPING(1), NOTIFIED(2); request count=3
-    // Expected: Pass 1 wakes SLEEPING P-core-first (1, 4), Pass 2 wakes ACTIVE (0), skips NOTIFIED (2, 3, 5).
     {
         const uint8_t init[kW] = { 0u, 1u, 2u, 2u, 1u, 0u };
         reset_slots(init);
@@ -1034,7 +990,6 @@ bool RunThreadPoolUnitTests() {
         }
     }
 
-    // Case 2: All slots NOTIFIED(2), request count=5 -> 0 redundant SRWLock calls (vs 5*6=30 in vanilla!)
     {
         const uint8_t init[kW] = { 2u, 2u, 2u, 2u, 2u, 2u };
         reset_slots(init);
@@ -1045,7 +1000,6 @@ bool RunThreadPoolUnitTests() {
         }
     }
 
-    // Case 3: count > W (wake-all) with mix -> wakes every state 1 then state 0 once, skips state 2
     {
         const uint8_t init[kW] = { 0u, 2u, 1u, 0u, 2u, 1u };
         reset_slots(init);
@@ -1058,7 +1012,6 @@ bool RunThreadPoolUnitTests() {
         }
     }
 
-    // Case 4: WorkerWake(mode=0) wakes at most 1 SLEEPING slot P-core-first
     {
         const uint8_t init[kW] = { 0u, 0u, 1u, 1u, 1u, 0u };
         reset_slots(init);
@@ -1069,7 +1022,6 @@ bool RunThreadPoolUnitTests() {
         }
     }
 
-    // Case 5: WorkerWake(mode=0) with 0 SLEEPING and >=1 NOTIFIED -> wakes 0 (kills wake-all storm!)
     {
         const uint8_t init[kW] = { 0u, 0u, 2u, 0u, 0u, 0u };
         reset_slots(init);
@@ -1080,7 +1032,6 @@ bool RunThreadPoolUnitTests() {
         }
     }
 
-    // Case 6: WorkerWake(mode=0) with all ACTIVE(0) -> wakes ONLY 1 (slot 0), NEVER all W!
     {
         const uint8_t init[kW] = { 0u, 0u, 0u, 0u, 0u, 0u };
         reset_slots(init);
@@ -1091,8 +1042,6 @@ bool RunThreadPoolUnitTests() {
         }
     }
 
-    // Case 7: Demand-bounded CascadeWakeDemandBounded
-    // 7a: rem=0 -> wakes 0
     {
         const uint8_t init[kW] = { 1u, 1u, 1u, 1u, 1u, 1u };
         reset_slots(init);
@@ -1102,7 +1051,6 @@ bool RunThreadPoolUnitTests() {
             return false;
         }
     }
-    // 7b: rem=1, notified=0 -> wakes ONLY 1 (not 2!) P-core-first
     {
         const uint8_t init[kW] = { 0u, 1u, 1u, 1u, 1u, 1u };
         reset_slots(init);
@@ -1112,7 +1060,6 @@ bool RunThreadPoolUnitTests() {
             return false;
         }
     }
-    // 7c: rem=1, notified=1 -> wakes 0!
     {
         const uint8_t init[kW] = { 0u, 1u, 2u, 1u, 1u, 1u };
         reset_slots(init);
@@ -1122,7 +1069,6 @@ bool RunThreadPoolUnitTests() {
             return false;
         }
     }
-    // 7d: rem=5, notified=2 -> need=3 -> wakes min(2, 3) = 2 P-core-first sleeping slots
     {
         const uint8_t init[kW] = { 0u, 1u, 2u, 1u, 2u, 1u };
         reset_slots(init);
@@ -1132,7 +1078,6 @@ bool RunThreadPoolUnitTests() {
             return false;
         }
     }
-    // 7e: rem=3, notified=4 -> need<=0 -> wakes 0!
     {
         const uint8_t init[kW] = { 2u, 1u, 2u, 2u, 2u, 1u };
         reset_slots(init);
@@ -1142,7 +1087,6 @@ bool RunThreadPoolUnitTests() {
             return false;
         }
     }
-    // 7f: rem=3, notified=2 -> need=1 -> wakes ONLY 1 P-core-first sleeping slot!
     {
         const uint8_t init[kW] = { 2u, 1u, 2u, 1u, 1u, 0u };
         reset_slots(init);
@@ -1153,7 +1097,6 @@ bool RunThreadPoolUnitTests() {
         }
     }
 
-    // Case 8: P-core immediate wake cap (min(count, max(perf_slots, 4)))
     {
         if (ComputeMainWakeCap(16, 16, 7u, true)  != 7 ||
             ComputeMainWakeCap(5,  16, 7u, true)  != 5 ||
@@ -1169,4 +1112,4 @@ bool RunThreadPoolUnitTests() {
     return true;
 }
 
-} // namespace hoi4_tp
+}

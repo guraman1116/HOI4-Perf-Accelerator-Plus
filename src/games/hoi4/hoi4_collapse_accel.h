@@ -18,11 +18,9 @@ bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx);
 
 void SetCollapseMainThreadId(uint32_t tid) noexcept;
 
-// Executes `body(ctx)` inside HOI4's native CTheatreManager::BeginBundle/EndBundle on the main
-// thread using an SEH __try/__finally scope so both C++ and Win32 SEH unwinds stay balanced.
 void RunWithCollapseTheatreBundle(void (*body)(void*), void* ctx);
 uint64_t RunWithCollapseTheatreBundleU64(uint64_t (*body)(void*), void* ctx);
 
 bool RunCollapseAccelUnitTests();
 
-} // namespace hoi4_sim
+}

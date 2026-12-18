@@ -185,7 +185,6 @@ void ConfigureDispatchersFromTopology() noexcept {
         if (eng::os::IsAsymmetricTopology()) {
             const uint32_t p_workers = std::min<uint32_t>(total_norm, perf_cap);
             const uint32_t e_workers = (total_norm > p_workers) ? (total_norm - p_workers) : 0u;
-            // Match actual non-E-core worker pool + 1 main thread slot so StaticShadowSteal never collides.
             p_cores = std::clamp<uint32_t>(p_workers + 1u, 1u, LptDispatcher::kMaxStaticWorkers);
             e_cores = std::min<uint32_t>(e_workers, LptDispatcher::kMaxStaticWorkers - p_cores);
         } else {
@@ -302,8 +301,6 @@ __forceinline uintptr_t MixPtrToken(const uint8_t* a, const uint8_t* b) noexcept
            (reinterpret_cast<uintptr_t>(b) * 0x9E3779B97F4A7C15ULL);
 }
 
-// Detects whether a resolved worker lambda expects direct `ctx*` in RCX (unwrapped past a 9-byte
-// `mov rcx,[rcx+8]; jmp` tail-call thunk) or `task_obj*` in RCX (loads `ctx = [rcx+8]` internally).
 bool DetectDirectCtxLambdaAbi(uintptr_t lambda_addr) noexcept {
     if (!lambda_addr) return false;
     uint8_t buf[0x60]{};
@@ -321,12 +318,12 @@ bool DetectDirectCtxLambdaAbi(uintptr_t lambda_addr) noexcept {
         if (ins.len == 4u &&
             (p[0] == 0x48u || p[0] == 0x4Cu) && p[1] == 0x8Bu &&
             (p[2] & 0xC7u) == 0x41u && p[3] == 0x08u) {
-            return false; // loads ctx from [rcx+8] => task_obj* ABI
+            return false;
         }
         if (p[0] == 0xF0u &&
             ((ins.len >= 3u && p[1] == 0x0Fu && p[2] == 0xC1u) ||
              (ins.len >= 4u && (p[1] & 0xF0u) == 0x40u && p[2] == 0x0Fu && p[3] == 0xC1u))) {
-            return true; // reaches lock xadd directly without [rcx+8] => direct-ctx ABI
+            return true;
         }
         m += ins.len;
     }
@@ -739,8 +736,6 @@ void __fastcall DetourLambdaTradeP2(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_trade_p2, g_orig_lambda_trade_p2, g_fb_trade_p2, false);
 }
 
-// TradeEligibleScan P1 (0x001CFCF0 / 0x0020D810 / 0x001DDE70)
-// StaticShadowSteal LPT over countries + worker-batched spinlock flush + L1 transposed ti_pos bitmatrix.
 void __fastcall DetourParForTradeP1(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     if (!range || range->start == range->end) {
@@ -832,7 +827,6 @@ void __fastcall DetourLambdaSupScore(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_score, g_orig_lambda_sup_score, g_fb_sup_score, true);
 }
 
-// Worker lambda ABI (direct-ctx vs task_obj*) is auto-detected at InstallLptPair time.
 void __fastcall DetourParForSupRail(
     ParallelRange* range, const void* capture, void* mgr, void* dep, const void* dbg) {
     uint32_t n = 0u;
@@ -863,7 +857,6 @@ void __fastcall DetourLambdaSupRail(void* arg) {
     RunLptFallbackWorker<kDirectCtx>(arg, g_disp_sup_rail, g_orig_lambda_sup_rail, g_fb_sup_rail, true);
 }
 
-// Dynamically extracts single-threaded range fallback `call rel32` from a ParallelFor wrapper.
 FnParForFallback ExtractFallbackFromParFor(uintptr_t pf_addr) noexcept {
     if (!pf_addr) return nullptr;
     uint8_t buf[0x90]{};
@@ -1092,7 +1085,6 @@ bool InstallLptPair(uintptr_t host_base,
     const size_t pf_abs = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(pf_addr), 24, 14);
     const size_t lm_abs = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(lm_addr), 24, 14);
 
-    // Install worker lambda first (pure pass-through while ready_ == false), then wrapper.
     if (!eng::patch::InstallInlineAuto(lm_name, lm_addr, lm_near, lm_abs ? lm_abs : 14u, lm_detour, lm_orig)) {
         return false;
     }
@@ -1106,7 +1098,7 @@ bool InstallLptPair(uintptr_t host_base,
     return true;
 }
 
-} // namespace
+}
 
 bool InitLptSched(uintptr_t host_base, const LptSchedContext& ctx) {
     g_lpt_ctx = ctx;
@@ -1546,7 +1538,6 @@ bool RunLptSchedUnitTests() {
             jctx.range   = *r;
             jctx.idx_arr = mc->idx_arr;
             jctx.sys     = mc->sys;
-            // Direct-ctx ABI: pass &jctx directly (no task_obj wrapper)
             std::thread t1([&]() { tl_ecore_rail = false; DetourLambdaSupRail<true>(&jctx); });
             std::thread t2([&]() { tl_ecore_rail = true;  DetourLambdaSupRail<true>(&jctx); });
             t1.join();
@@ -1577,22 +1568,21 @@ bool RunLptSchedUnitTests() {
         }
     }
 
-    // 4. Runtime ABI auto-detector verification (task_obj* vs direct-ctx, REX.W/REX.WR + REX lock xadd)
     {
         alignas(16) uint8_t code_task_obj_rexw[0x60];
         std::memset(code_task_obj_rexw, 0x90, sizeof(code_task_obj_rexw));
-        code_task_obj_rexw[0] = 0x48u; code_task_obj_rexw[1] = 0x8Bu; code_task_obj_rexw[2] = 0x79u; code_task_obj_rexw[3] = 0x08u; // mov rdi, [rcx+8]
-        code_task_obj_rexw[8] = 0xF0u; code_task_obj_rexw[9] = 0x0Fu; code_task_obj_rexw[10] = 0xC1u; code_task_obj_rexw[11] = 0x1Fu; // lock xadd [rdi], ebx
+        code_task_obj_rexw[0] = 0x48u; code_task_obj_rexw[1] = 0x8Bu; code_task_obj_rexw[2] = 0x79u; code_task_obj_rexw[3] = 0x08u;
+        code_task_obj_rexw[8] = 0xF0u; code_task_obj_rexw[9] = 0x0Fu; code_task_obj_rexw[10] = 0xC1u; code_task_obj_rexw[11] = 0x1Fu;
 
         alignas(16) uint8_t code_task_obj_rexwr[0x60];
         std::memset(code_task_obj_rexwr, 0x90, sizeof(code_task_obj_rexwr));
-        code_task_obj_rexwr[0] = 0x4Cu; code_task_obj_rexwr[1] = 0x8Bu; code_task_obj_rexwr[2] = 0x71u; code_task_obj_rexwr[3] = 0x08u; // mov r14, [rcx+8]
-        code_task_obj_rexwr[8] = 0xF0u; code_task_obj_rexwr[9] = 0x41u; code_task_obj_rexwr[10] = 0x0Fu; code_task_obj_rexwr[11] = 0xC1u; code_task_obj_rexwr[12] = 0x1Eu; // lock xadd [r14], ebx
+        code_task_obj_rexwr[0] = 0x4Cu; code_task_obj_rexwr[1] = 0x8Bu; code_task_obj_rexwr[2] = 0x71u; code_task_obj_rexwr[3] = 0x08u;
+        code_task_obj_rexwr[8] = 0xF0u; code_task_obj_rexwr[9] = 0x41u; code_task_obj_rexwr[10] = 0x0Fu; code_task_obj_rexwr[11] = 0xC1u; code_task_obj_rexwr[12] = 0x1Eu;
 
         alignas(16) uint8_t code_direct_ctx[0x60];
         std::memset(code_direct_ctx, 0x90, sizeof(code_direct_ctx));
-        code_direct_ctx[0] = 0x48u; code_direct_ctx[1] = 0x89u; code_direct_ctx[2] = 0xCBu; // mov rbx, rcx
-        code_direct_ctx[8] = 0xF0u; code_direct_ctx[9] = 0x41u; code_direct_ctx[10] = 0x0Fu; code_direct_ctx[11] = 0xC1u; code_direct_ctx[12] = 0x00u; // lock xadd [r8], eax
+        code_direct_ctx[0] = 0x48u; code_direct_ctx[1] = 0x89u; code_direct_ctx[2] = 0xCBu;
+        code_direct_ctx[8] = 0xF0u; code_direct_ctx[9] = 0x41u; code_direct_ctx[10] = 0x0Fu; code_direct_ctx[11] = 0xC1u; code_direct_ctx[12] = 0x00u;
 
         if (DetectDirectCtxLambdaAbi(reinterpret_cast<uintptr_t>(code_task_obj_rexw)) ||
             DetectDirectCtxLambdaAbi(reinterpret_cast<uintptr_t>(code_task_obj_rexwr)) ||
@@ -1671,7 +1661,6 @@ bool RunLptSchedUnitTests() {
             }
         }
 
-        // End-to-end production-mode StaticShadowSteal test via DetourParForCtryHourly + pool split refresh
         static std::atomic<uint32_t> s_ss_seen[32]{};
         static std::atomic<uint32_t> s_split_calls{0u};
         for (auto& x : s_ss_seen) x.store(0u);
@@ -1749,4 +1738,4 @@ bool RunLptSchedUnitTests() {
     return true;
 }
 
-} // namespace hoi4_sim
+}
