@@ -11,6 +11,7 @@
 #include "x64_len_dec.h"
 #include "exact_fixed_math.h"
 #include "amac_prefetch.h"
+#include "partitioned_memo.h"
 #include "robin_hood_flat.h"
 #include "script_var_fast.h"
 
@@ -19,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace hoi4_accel {
@@ -95,7 +97,6 @@ __forceinline void FlushLocalShadowBatches() noexcept {
 }
 
 alignas(64) std::atomic<uint32_t> g_session_epoch{1u};
-alignas(64) std::atomic<uint32_t> g_trade_canon_epoch{1u};
 
 struct ModEntry {
     uint32_t id;
@@ -1786,19 +1787,6 @@ using FnArr24Resize = void(__fastcall*)(uint8_t* arr, int32_t new_size);
 
 FnArr24Resize         g_fn_arr24_resize   = nullptr;
 
-constexpr uint32_t kTradeCanonSlots = 2048u;
-
-struct TradeCanonSlot {
-    std::atomic<uint64_t>    epoch_and_cnt{0ULL};
-    std::atomic<const void*> rels_ptr{nullptr};
-    std::atomic<const void*> dip_ptr{nullptr};
-    std::atomic<uint64_t>    rels_sig{0ULL};
-    std::atomic<uint32_t>    c_raw{0u};
-    std::atomic<uint32_t>    canon_meta{0u};
-};
-
-alignas(64) TradeCanonSlot g_trade_canon[kTradeCanonSlots]{};
-
 constexpr uint32_t kTradeBmMaxCountries = 2048u;
 constexpr uint32_t kTradeBmMaxWords     = kTradeBmMaxCountries / 64u;
 
@@ -1874,97 +1862,6 @@ void FlushTradeScanItems(void* ctx_raw,
         spinlock->store(0, std::memory_order_release);
         items.clear();
     }
-}
-
-struct TradeCanonInfo {
-    bool    dip_ok     = false;
-    bool    full_canon = false;
-    bool    skip_self  = false;
-    int32_t canon_lo   = 0;
-    int32_t canon_hi   = 0;
-};
-
-__forceinline TradeCanonInfo QueryTradeCountryCanon(int32_t c_idx,
-                                                    uint32_t c_raw,
-                                                    const uint8_t* dip,
-                                                    const uint8_t* const* rels,
-                                                    int32_t rel_cnt,
-                                                    const uint32_t* tag_to_idx,
-                                                    uint32_t cur_epoch) noexcept {
-    TradeCanonInfo info{};
-    if (static_cast<uint32_t>(c_idx) >= kTradeCanonSlots || !dip || !rels || rel_cnt <= 0) {
-        return info;
-    }
-    const int32_t scan_lim = (rel_cnt < 65535) ? rel_cnt : 65535;
-    uint64_t rels_sig = 0xCBF29CE484222325ULL;
-    for (int32_t k = 0; k < scan_lim; ++k) {
-        rels_sig = (rels_sig ^ reinterpret_cast<uintptr_t>(rels[k])) * 0x100000001B3ULL;
-    }
-    const uint64_t want_ec =
-        (static_cast<uint64_t>(cur_epoch) << 32u) | static_cast<uint32_t>(rel_cnt);
-    TradeCanonSlot& slot = g_trade_canon[static_cast<uint32_t>(c_idx)];
-    if (slot.epoch_and_cnt.load(std::memory_order_acquire) == want_ec &&
-        slot.rels_ptr.load(std::memory_order_relaxed) == rels &&
-        slot.dip_ptr.load(std::memory_order_relaxed) == dip &&
-        slot.rels_sig.load(std::memory_order_relaxed) == rels_sig &&
-        slot.c_raw.load(std::memory_order_relaxed) == c_raw) {
-        const uint32_t meta = slot.canon_meta.load(std::memory_order_relaxed);
-        info.dip_ok     = true;
-        info.canon_hi   = static_cast<int32_t>(meta & 0xFFFFu);
-        info.canon_lo   = static_cast<int32_t>((meta >> 16u) & 1u);
-        info.skip_self  = ((meta >> 17u) & 1u) != 0u;
-        info.full_canon = ((meta >> 18u) & 1u) != 0u;
-        return info;
-    }
-
-    const uint8_t* const dip_ctry = *reinterpret_cast<const uint8_t* const*>(dip + 0x2D0);
-    if (!dip_ctry) return info;
-    const uint32_t dip_raw = *reinterpret_cast<const uint32_t*>(dip_ctry + 8);
-    const int32_t  dip_idx = (dip_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[dip_raw]);
-    if (dip_idx != c_idx) return info;
-
-    auto is_k_canon_or_null = [&](int32_t k) noexcept -> bool {
-        const uint8_t* const rel = rels[k];
-        if (!rel) return true;
-        const uint32_t r_raw = *reinterpret_cast<const uint32_t*>(rel + 0x50);
-        const int32_t  r_idx = (r_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[r_raw]);
-        return (r_idx == k) && (*reinterpret_cast<const uint8_t* const*>(rel + 0x1F0) == dip);
-    };
-
-    const int32_t lo       = is_k_canon_or_null(0) ? 0 : 1;
-    bool skip_self         = false;
-    int32_t hi             = lo;
-    for (int32_t k = lo; k < scan_lim; ++k) {
-        if (is_k_canon_or_null(k)) {
-            hi = k + 1;
-        } else if (k == c_idx && !skip_self) {
-            skip_self = true;
-            hi = k + 1;
-        } else {
-            break;
-        }
-    }
-    const bool full_canon = (lo == 0 && hi == rel_cnt && !skip_self);
-    const uint32_t meta =
-        (static_cast<uint32_t>(hi) & 0xFFFFu) |
-        (static_cast<uint32_t>(lo & 1) << 16u) |
-        (skip_self ? (1u << 17u) : 0u) |
-        (full_canon ? (1u << 18u) : 0u);
-
-    slot.epoch_and_cnt.store(0ULL, std::memory_order_relaxed);
-    slot.rels_ptr.store(rels, std::memory_order_relaxed);
-    slot.dip_ptr.store(dip, std::memory_order_relaxed);
-    slot.rels_sig.store(rels_sig, std::memory_order_relaxed);
-    slot.c_raw.store(c_raw, std::memory_order_relaxed);
-    slot.canon_meta.store(meta, std::memory_order_relaxed);
-    slot.epoch_and_cnt.store(want_ec, std::memory_order_release);
-
-    info.dip_ok     = true;
-    info.full_canon = full_canon;
-    info.skip_self  = skip_self;
-    info.canon_lo   = lo;
-    info.canon_hi   = hi;
-    return info;
 }
 
 __forceinline uint8_t EvalCanTradeRelation(const uint8_t* rel,
@@ -2557,7 +2454,6 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
 
     const uint32_t* const tag_to_idx = *reinterpret_cast<const uint32_t* const*>(gs + g_off_gs_tag_to_idx);
     const uint8_t* const* const all_countries = *reinterpret_cast<const uint8_t* const* const*>(gs + g_off_gs_countries);
-    const uint32_t cur_epoch = g_trade_canon_epoch.load(std::memory_order_acquire);
 
     const bool bm_active =
         g_e4_trade_bitmatrix &&
@@ -2596,194 +2492,59 @@ bool TryFastTradeEligibleScan(void* ctx_raw, const int32_t* range) noexcept {
             const uint8_t* const* const rels = *reinterpret_cast<const uint8_t* const* const*>(dip + 8);
             const int32_t rel_cnt        = *reinterpret_cast<const int32_t*>(dip + 0x14);
 
-            const TradeCanonInfo canon = QueryTradeCountryCanon(
-                c_idx, c_raw, dip, rels, rel_cnt, tag_to_idx, cur_epoch);
-            const bool bm_row_ready = bm_active && (static_cast<uint32_t>(c_idx) < bm_n);
+            if (!rels || rel_cnt <= 0) continue;
             if (bm_active) {
                 IncStat(LocalStats().trade_bm_hits);
             }
 
-            if (canon.dip_ok && canon.canon_hi > canon.canon_lo) {
-                if (bm_row_ready && canon.full_canon &&
-                    bm_any[static_cast<uint32_t>(c_idx)] == 0u &&
-                    rel_cnt <= static_cast<int32_t>(bm_n)) {
+            // A relation's owner, target and tag mapping can change in place.
+            // Memoize only within this country's read-only scan. A remapped
+            // target may be eligible even when this country's TI row is empty.
+            const bool empty_row = bm_any && static_cast<uint32_t>(rel_cnt) <= bm_n &&
+                                   static_cast<uint32_t>(c_idx) < bm_n && !bm_any[c_idx];
+            const uint8_t* const dip_owner = empty_row
+                ? *reinterpret_cast<const uint8_t* const*>(dip + 0x2D0) : nullptr;
+            int32_t first = 0;
+            if (dip_owner && *reinterpret_cast<const uint32_t*>(dip_owner + 8) == c_raw) {
+                for (; first < rcnt; ++first) {
+                    const uint8_t* const route = routes[first];
+                    if (!route) continue;
+                    const uint32_t raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
+                    const uint32_t idx = raw ? tag_to_idx[raw] : 0u;
+                    if (idx >= static_cast<uint32_t>(rel_cnt)) continue;
+                    const uint8_t* const rel = rels[idx];
+                    if (rel && *reinterpret_cast<const uint8_t* const*>(rel + 0x1F0) != dip) break;
+                }
+                if (first == rcnt) continue;
+            }
+
+            algo::ScanPredicateMemo<kTradeBmMaxCountries> answers(static_cast<uint32_t>(rel_cnt));
+            for (int32_t k = first; k < rcnt; ++k) {
+                if (k + 8 < rcnt) {
+                    if (uint8_t* const r8 = routes[k + 8]) {
+                        _mm_prefetch(reinterpret_cast<const char*>(r8), _MM_HINT_T0);
+                    }
+                }
+                uint8_t* const route = routes[k];
+                if (!route) continue;
+                const uint32_t o_raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
+                const uint32_t o_idx = (o_raw == 0u) ? 0u : tag_to_idx[o_raw];
+                if (o_idx >= static_cast<uint32_t>(rel_cnt)) continue;
+
+                if (!answers.Test(o_idx, [&]() noexcept {
+                    return EvalCanTradeRelation(
+                        rels[o_idx], c_raw, c_idx, o_raw, static_cast<int32_t>(o_idx),
+                        tag_to_idx, all_countries, bm_pos, bm_n, bm_words);
+                })) continue;
+                ++total_matched;
+                if (route[0x78] == 0u) continue;
+
+                void* const other_ptr = ptr_tbl[o_idx];
+                if (!other_ptr) {
+                    route[0x78] = 0u;
                     continue;
                 }
-
-                const uint64_t* const row_ti = bm_row_ready
-                    ? (bm_pos + static_cast<size_t>(static_cast<uint32_t>(c_idx)) * bm_words)
-                    : nullptr;
-                uint64_t rel_seen[kTradeBmMaxWords];
-                uint64_t rel_ok[kTradeBmMaxWords];
-                const uint32_t rel_cap_n = (static_cast<uint32_t>(rel_cnt) < kTradeBmMaxCountries)
-                    ? static_cast<uint32_t>(rel_cnt)
-                    : kTradeBmMaxCountries;
-                const uint32_t rel_words = (rel_cap_n + 63u) >> 6u;
-                if (rel_words > 0u) {
-                    std::memset(rel_seen, 0, static_cast<size_t>(rel_words) * sizeof(uint64_t));
-                    std::memset(rel_ok,   0, static_cast<size_t>(rel_words) * sizeof(uint64_t));
-                }
-
-                struct TradeRouteStageState {
-                    uint8_t* route = nullptr;
-                    uint32_t o_raw = 0u;
-                    int32_t  o_idx = -1;
-                    bool     valid = false;
-                };
-                algo_core::GroupPrefetch8::RunMultiStage<TradeRouteStageState>(
-                    static_cast<size_t>(rcnt),
-                    3u,
-                    [&](size_t k, TradeRouteStageState& st) noexcept {
-                        st.route = routes[k];
-                        st.o_raw = 0u;
-                        st.o_idx = -1;
-                        st.valid = (st.route != nullptr);
-                        if (st.route) {
-                            algo_core::PrefetchT0(st.route);
-                        }
-                    },
-                    [&](size_t stage, TradeRouteStageState& st) {
-                        if (!st.valid) return;
-                        if (stage == 0u) {
-                            st.o_raw = *reinterpret_cast<const uint32_t*>(st.route + 0x34);
-                            st.o_idx = (st.o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[st.o_raw]);
-                            if (static_cast<uint32_t>(st.o_idx) >= static_cast<uint32_t>(rel_cnt)) {
-                                st.valid = false;
-                                return;
-                            }
-                            if (const uint8_t* const rel = rels[st.o_idx]) {
-                                algo_core::PrefetchT0(rel + 0x260);
-                                algo_core::PrefetchT0(rel + 0x2E8);
-                            }
-                            if (!row_ti || static_cast<uint32_t>(st.o_idx) >= bm_n) {
-                                if (const uint8_t* const oc = all_countries[st.o_idx]) {
-                                    algo_core::PrefetchT0(oc + 0xF0);
-                                }
-                            }
-                            return;
-                        }
-                        if (stage == 1u) {
-                            if (const uint8_t* const rel = rels[st.o_idx]) {
-                                if (const uint8_t* const war = *reinterpret_cast<const uint8_t* const*>(rel + 0x2E8)) {
-                                    algo_core::PrefetchT0(war + 0x40);
-                                }
-                            }
-                            return;
-                        }
-                        uint8_t* const route = st.route;
-                        const uint32_t o_raw = st.o_raw;
-                        const int32_t  o_idx = st.o_idx;
-
-                        const bool o_canon =
-                            (o_idx >= canon.canon_lo) &&
-                            (o_idx < canon.canon_hi) &&
-                            (!canon.skip_self || o_idx != c_idx);
-
-                        if (!o_canon) {
-                            if (!EvalCanTradeRelation(
-                                    rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, all_countries,
-                                    bm_pos, bm_n, bm_words)) {
-                                return;
-                            }
-                        } else {
-                            if (row_ti && static_cast<uint32_t>(o_idx) < bm_n) {
-                                const uint32_t w   = static_cast<uint32_t>(o_idx) >> 6u;
-                                const uint64_t bit = 1ULL << (static_cast<uint32_t>(o_idx) & 63u);
-                                if ((row_ti[w] & bit) == 0ULL) return;
-                            } else {
-                                const uint8_t* const other_ctry = all_countries[o_idx];
-                                if (!other_ctry) return;
-                                const int32_t o_ti_cnt = *reinterpret_cast<const int32_t*>(other_ctry + 0xFC);
-                                if (static_cast<uint32_t>(c_idx) >= static_cast<uint32_t>(o_ti_cnt)) return;
-                                const int64_t* const o_ti_arr = *reinterpret_cast<const int64_t* const*>(other_ctry + 0xF0);
-                                if (!o_ti_arr || o_ti_arr[c_idx] <= 0LL) return;
-                            }
-
-                            bool rel_pass = false;
-                            if (static_cast<uint32_t>(o_idx) < rel_cap_n) {
-                                const uint32_t rw   = static_cast<uint32_t>(o_idx) >> 6u;
-                                const uint64_t rbit = 1ULL << (static_cast<uint32_t>(o_idx) & 63u);
-                                if ((rel_seen[rw] & rbit) != 0ULL) {
-                                    rel_pass = ((rel_ok[rw] & rbit) != 0ULL);
-                                } else {
-                                    rel_seen[rw] |= rbit;
-                                    const uint8_t* const rel = rels[o_idx];
-                                    if (rel) {
-                                        const uint64_t block_flags =
-                                            *reinterpret_cast<const uint64_t*>(rel + 0x2F8) |
-                                            *reinterpret_cast<const uint64_t*>(rel + 0x260) |
-                                            *reinterpret_cast<const uint64_t*>(rel + 0x268);
-                                        if (block_flags == 0ULL) {
-                                            const uint8_t* const war = *reinterpret_cast<const uint8_t* const*>(rel + 0x2E8);
-                                            if (!war || war[0x49] != 0u) {
-                                                rel_pass = true;
-                                                rel_ok[rw] |= rbit;
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                const uint8_t* const rel = rels[o_idx];
-                                if (rel) {
-                                    const uint64_t block_flags =
-                                        *reinterpret_cast<const uint64_t*>(rel + 0x2F8) |
-                                        *reinterpret_cast<const uint64_t*>(rel + 0x260) |
-                                        *reinterpret_cast<const uint64_t*>(rel + 0x268);
-                                    if (block_flags == 0ULL) {
-                                        const uint8_t* const war = *reinterpret_cast<const uint8_t* const*>(rel + 0x2E8);
-                                        rel_pass = (!war || war[0x49] != 0u);
-                                    }
-                                }
-                            }
-                            if (!rel_pass) return;
-                        }
-
-                        ++total_matched;
-                        if (route[0x78] == 0u) return;
-
-                        void* const other_ptr = ptr_tbl[o_idx];
-                        if (!other_ptr) {
-                            route[0x78] = 0u;
-                            return;
-                        }
-                        tls.local_items.push_back(TradePairItem24{ other_ptr, self_ptr, route });
-                    });
-            } else {
-                const int32_t p8_lim = (rcnt < 8) ? rcnt : 8;
-                for (int32_t p = 0; p < p8_lim; ++p) {
-                    if (uint8_t* const rp = routes[p]) {
-                        _mm_prefetch(reinterpret_cast<const char*>(rp), _MM_HINT_T0);
-                    }
-                }
-                for (int32_t k = 0; k < rcnt; ++k) {
-                    if (k + 8 < rcnt) {
-                        if (uint8_t* const r8 = routes[k + 8]) {
-                            _mm_prefetch(reinterpret_cast<const char*>(r8), _MM_HINT_T0);
-                        }
-                    }
-
-                    uint8_t* const route = routes[k];
-                    if (!route) continue;
-                    const uint32_t o_raw = *reinterpret_cast<const uint32_t*>(route + 0x34);
-                    const int32_t  o_idx = (o_raw == 0u) ? 0 : static_cast<int32_t>(tag_to_idx[o_raw]);
-
-                    if (!rels || static_cast<uint32_t>(o_idx) >= static_cast<uint32_t>(rel_cnt) ||
-                        !EvalCanTradeRelation(
-                            rels[o_idx], c_raw, c_idx, o_raw, o_idx, tag_to_idx, all_countries,
-                            bm_pos, bm_n, bm_words)) {
-                        continue;
-                    }
-
-                    ++total_matched;
-                    if (route[0x78] == 0u) continue;
-
-                    void* const other_ptr = ptr_tbl[o_idx];
-                    if (!other_ptr) {
-                        route[0x78] = 0u;
-                        continue;
-                    }
-                    tls.local_items.push_back(TradePairItem24{ other_ptr, self_ptr, route });
-                }
+                tls.local_items.push_back(TradePairItem24{other_ptr, self_ptr, route});
             }
         }
     } catch (...) {
@@ -2829,28 +2590,7 @@ void EndTradeScanWorkerBatch(void* ctx_raw) noexcept {
     FlushTradeScanItems(ctx_raw, matched, tls.local_items);
 }
 
-__forceinline uint32_t Pack4Int64PosSse2(const int64_t* p, const __m128i zero) noexcept {
-    const __m128i a   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-    const __m128i b   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2));
-    const __m128i los = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _MM_SHUFFLE(2, 0, 2, 0)));
-    const __m128i his = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _MM_SHUFFLE(3, 1, 3, 1)));
-    const __m128i gt_hi  = _mm_cmpgt_epi32(his, zero);
-    const __m128i eq_hi  = _mm_cmpeq_epi32(his, zero);
-    const __m128i eq_lo  = _mm_cmpeq_epi32(los, zero);
-    const __m128i pos_lo = _mm_andnot_si128(eq_lo, eq_hi);
-    const __m128i pos    = _mm_or_si128(gt_hi, pos_lo);
-    return static_cast<uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(pos)));
-}
-
-__forceinline uint64_t Transpose8x8Bits(uint64_t x) noexcept {
-    uint64_t t = (x ^ (x >> 7u)) & 0x00AA00AA00AA00AAULL;
-    x = x ^ t ^ (t << 7u);
-    t = (x ^ (x >> 14u)) & 0x0000CCCC0000CCCCULL;
-    x = x ^ t ^ (t << 14u);
-    t = (x ^ (x >> 28u)) & 0x00000000F0F0F0F0ULL;
-    x = x ^ t ^ (t << 28u);
-    return x;
-}
+using algo::Pack4Int64PosSse2;
 
 void BuildTradeTiBitmatrixFast(const uint8_t* const* all_countries,
                                uint32_t n,
@@ -2890,92 +2630,10 @@ void BuildTradeTiBitmatrixFast(const uint8_t* const* all_countries,
         const uint32_t lim = (static_cast<uint32_t>(o_ti_cnt) < n) ? static_cast<uint32_t>(o_ti_cnt) : n;
         uint64_t* const dst_row = row_major + static_cast<size_t>(o) * static_cast<size_t>(words);
 
-        uint32_t c = 0u;
-        uint32_t w = 0u;
-        for (; c + 64u <= lim; c += 64u, ++w) {
-            const int64_t* const p = o_ti_arr + c;
-            uint64_t word = 0ULL;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p +  0u, zero)) <<  0u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p +  4u, zero)) <<  4u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p +  8u, zero)) <<  8u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 12u, zero)) << 12u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 16u, zero)) << 16u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 20u, zero)) << 20u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 24u, zero)) << 24u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 28u, zero)) << 28u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 32u, zero)) << 32u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 36u, zero)) << 36u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 40u, zero)) << 40u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 44u, zero)) << 44u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 48u, zero)) << 48u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 52u, zero)) << 52u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 56u, zero)) << 56u;
-            word |= static_cast<uint64_t>(Pack4Int64PosSse2(p + 60u, zero)) << 60u;
-            dst_row[w] = word;
-        }
-        if (c < lim) {
-            uint64_t word = 0ULL;
-            uint32_t shift = 0u;
-            for (; c + 4u <= lim; c += 4u, shift += 4u) {
-                word |= static_cast<uint64_t>(Pack4Int64PosSse2(o_ti_arr + c, zero)) << shift;
-            }
-            for (; c < lim; ++c, ++shift) {
-                if (o_ti_arr[c] > 0LL) {
-                    word |= (1ULL << shift);
-                }
-            }
-            dst_row[w] = word;
-        }
+        algo::PackPositiveInt64RowSse2(dst_row, o_ti_arr, lim, zero);
     }
 
-    const size_t row_bytes = static_cast<size_t>(words) * 8u;
-    const uint32_t num_bytes = (n + 7u) >> 3u;
-    const auto* const rm_bytes  = reinterpret_cast<const uint8_t*>(row_major);
-    auto* const       dst_bytes = reinterpret_cast<uint8_t*>(ti_pos);
-
-    for (uint32_t cb = 0u; cb < num_bytes; ++cb) {
-        const uint32_t c0 = cb << 3u;
-        const uint32_t c_rem = n - c0;
-        const uint32_t c_cnt = (c_rem < 8u) ? c_rem : 8u;
-        uint64_t any_acc = 0ULL;
-
-        for (uint32_t ob = 0u; ob < num_bytes; ++ob) {
-            const size_t base_off = static_cast<size_t>(ob << 3u) * row_bytes + cb;
-            const uint64_t x =
-                (static_cast<uint64_t>(rm_bytes[base_off + 0u * row_bytes]) <<  0u) |
-                (static_cast<uint64_t>(rm_bytes[base_off + 1u * row_bytes]) <<  8u) |
-                (static_cast<uint64_t>(rm_bytes[base_off + 2u * row_bytes]) << 16u) |
-                (static_cast<uint64_t>(rm_bytes[base_off + 3u * row_bytes]) << 24u) |
-                (static_cast<uint64_t>(rm_bytes[base_off + 4u * row_bytes]) << 32u) |
-                (static_cast<uint64_t>(rm_bytes[base_off + 5u * row_bytes]) << 40u) |
-                (static_cast<uint64_t>(rm_bytes[base_off + 6u * row_bytes]) << 48u) |
-                (static_cast<uint64_t>(rm_bytes[base_off + 7u * row_bytes]) << 56u);
-            if (x == 0ULL) continue;
-
-            const uint64_t y = Transpose8x8Bits(x);
-            any_acc |= y;
-
-            uint8_t* const d0 = dst_bytes + static_cast<size_t>(c0) * row_bytes + ob;
-            if (c_cnt == 8u) {
-                d0[0u * row_bytes] = static_cast<uint8_t>(y >>  0u);
-                d0[1u * row_bytes] = static_cast<uint8_t>(y >>  8u);
-                d0[2u * row_bytes] = static_cast<uint8_t>(y >> 16u);
-                d0[3u * row_bytes] = static_cast<uint8_t>(y >> 24u);
-                d0[4u * row_bytes] = static_cast<uint8_t>(y >> 32u);
-                d0[5u * row_bytes] = static_cast<uint8_t>(y >> 40u);
-                d0[6u * row_bytes] = static_cast<uint8_t>(y >> 48u);
-                d0[7u * row_bytes] = static_cast<uint8_t>(y >> 56u);
-            } else {
-                for (uint32_t j = 0u; j < c_cnt; ++j) {
-                    d0[static_cast<size_t>(j) * row_bytes] = static_cast<uint8_t>(y >> (j * 8u));
-                }
-            }
-        }
-
-        for (uint32_t j = 0u; j < c_cnt; ++j) {
-            ti_any[c0 + j] = (((any_acc >> (j * 8u)) & 0xFFULL) != 0ULL) ? 1u : 0u;
-        }
-    }
+    algo::TransposeBitMatrixWithAny(row_major, ti_pos, ti_any, n, words);
 }
 
 bool BeginTradeTiBitmatrix() noexcept {
@@ -3195,10 +2853,6 @@ void OnJzmcSessionReset() noexcept {
     }
     g_dyn_map_lock.clear(std::memory_order_release);
 
-    for (uint32_t i = 0u; i < kTradeCanonSlots; ++i) {
-        g_trade_canon[i].epoch_and_cnt.store(0ULL, std::memory_order_relaxed);
-    }
-    g_trade_canon_epoch.fetch_add(1u, std::memory_order_acq_rel);
     g_session_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
@@ -3220,10 +2874,6 @@ void RefreshJzmcModFlagsIfNeeded() noexcept {
         }
         g_mod_flags_reset_lock.clear(std::memory_order_release);
     }
-}
-
-void BumpTradeCanonEpoch() noexcept {
-    g_trade_canon_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void GetJzmcAccelStats(JzmcAccelStats& out) noexcept {
@@ -3604,6 +3254,86 @@ bool RunJzmcAccelUnitTests() noexcept {
             std::atomic<int32_t>* lock_ptr;
         } ctx{ &src_hdr, &out_arr, &r13_obj, &spin };
         const int32_t rng[2]{ 0, 1 };
+
+        // Hold the hour fixed and compare in-place changes with pointer replacements.
+        // Only TI[owner=2][target=1] is positive unless changed explicitly.
+        {
+            int failures = 0;
+            int scans = 0;
+            auto scan = [&](const char* label, bool matrix, uint32_t expected) {
+                ++scans;
+                out_arr = FakeArr24{};
+                s_out_vec.clear();
+                total_atom.store(0);
+                const bool owned = matrix && BeginTradeTiBitmatrix();
+                bool handled = false;
+                {
+                    ScopedTradeScanWorkerBatch worker(&ctx);
+                    handled = TryFastTradeEligibleScan(&ctx, rng);
+                }
+                EndTradeTiBitmatrix(owned);
+                const int count = int(expected & 1u) + int((expected >> 1) & 1u);
+                if (!handled || owned != matrix || total_atom.load() != count ||
+                    out_arr.size != count ||
+                    ((expected & 1u) && s_out_vec[0].route != route_to_2) ||
+                    ((expected & 2u) && s_out_vec[count - 1].route != route_to_3)) {
+                    ++failures;
+                    std::printf("[FAIL] Trade %s matrix=%d expected_mask=%u got=%d first=%d\n",
+                                label, matrix, expected, total_atom.load(),
+                                s_out_vec.empty() ? 0 : s_out_vec[0].route == route_to_2 ? 2 : 3);
+                }
+            };
+            alignas(16) uint8_t dip3[0x2E0]{};
+            *reinterpret_cast<uint8_t**>(dip3 + 0x2D0) = ctry3;
+            for (const bool matrix : {false, true}) {
+                OnJzmcSessionReset();
+                scan("warm", matrix, 1u);
+                *reinterpret_cast<uint32_t*>(rel2 + 0x50) = 3u;
+                scan("owner-deny", matrix, 0u);
+                *reinterpret_cast<uint32_t*>(rel3 + 0x50) = 2u;
+                scan("owner-allow", matrix, 2u);
+                init_rel(rel2, 2u);
+                init_rel(rel3, 3u);
+                scan("restore", matrix, 1u);
+                *reinterpret_cast<uint8_t**>(rel2 + 0x1F0) = dip3;
+                scan("redirect-deny", matrix, 0u);
+                ti2[1] = 0;
+                ti2[3] = 500;
+                scan("redirect-allow-empty-row", matrix, 1u);
+                init_rel(rel2, 2u);
+                *reinterpret_cast<uint8_t**>(rel3 + 0x1F0) = dip3;
+                ti3[3] = 500;
+                scan("redirect-after-empty-prefix", matrix, 2u);
+                ti3[3] = 0;
+                init_rel(rel3, 3u);
+                *reinterpret_cast<uint8_t**>(dip1 + 0x2D0) = ctry3;
+                scan("target-tag", matrix, 1u);
+                *reinterpret_cast<uint8_t**>(dip1 + 0x2D0) = ctry1;
+                ti2[1] = 500;
+                ti2[3] = 0;
+                rels1[2] = rel3;
+                scan("replace", matrix, 0u);
+                rels1[2] = nullptr;
+                scan("remove", matrix, 0u);
+                rels1[2] = rel2;
+                scan("reinsert", matrix, 1u);
+                tag_to_idx[4] = 2u;
+                init_rel(rel2, 4u);
+                scan("alias", matrix, 1u);
+                tag_to_idx[4] = 3u;
+                std::thread worker([&] { scan("alias-remap", matrix, 0u); });
+                worker.join();
+                tag_to_idx[4] = 0u;
+                init_rel(rel2, 2u);
+                OnJzmcSessionReset();
+                scan("session", matrix, 1u);
+            }
+            std::printf("[INFO] Trade same-hour scans=%d failed=%d\n", scans, failures);
+            if (failures) return false;
+            total_atom.store(0);
+            s_out_vec.clear();
+            out_arr = FakeArr24{};
+        }
 
         if (!TryFastTradeEligibleScan(&ctx, rng)) return false;
         if (total_atom.load() != 1 || out_arr.size != 1 || s_out_vec[0].route != route_to_2) return false;
@@ -4276,48 +4006,6 @@ bool RunJzmcAccelUnitTests() noexcept {
                 }
             }
             if (fast_pos != ref_pos || fast_any != ref_any) {
-                return false;
-            }
-        }
-
-        {
-            uint32_t t2i[4]{ 0u, 1u, 2u, 3u };
-            alignas(16) uint8_t c1[0x20]{};
-            *reinterpret_cast<uint32_t*>(c1 + 8) = 1u;
-            alignas(16) uint8_t dip[0x2E0]{};
-            *reinterpret_cast<uint8_t**>(dip + 0x2D0) = c1;
-            alignas(16) uint8_t r2[0x200]{}, r3[0x200]{};
-            *reinterpret_cast<uint32_t*>(r2 + 0x50) = 2u; *reinterpret_cast<uint8_t**>(r2 + 0x1F0) = dip;
-            *reinterpret_cast<uint32_t*>(r3 + 0x50) = 3u; *reinterpret_cast<uint8_t**>(r3 + 0x1F0) = dip;
-            const uint8_t* rels[4]{ nullptr, nullptr, r2, r3 };
-            OnJzmcSessionReset();
-            const TradeCanonInfo ci = QueryTradeCountryCanon(
-                1, 1u, dip, rels, 4, t2i, g_session_epoch.load(std::memory_order_acquire));
-            if (!ci.dip_ok || !ci.full_canon || ci.canon_lo != 0 || ci.canon_hi != 4 || ci.skip_self) {
-                return false;
-            }
-            *reinterpret_cast<uint32_t*>(r3 + 0x50) = 2u;
-            OnJzmcSessionReset();
-            const TradeCanonInfo ci_bad = QueryTradeCountryCanon(
-                1, 1u, dip, rels, 4, t2i, g_session_epoch.load(std::memory_order_acquire));
-            if (!ci_bad.dip_ok || ci_bad.full_canon || ci_bad.canon_hi != 3) {
-                return false;
-            }
-            *reinterpret_cast<uint32_t*>(r3 + 0x50) = 3u;
-            OnJzmcSessionReset();
-            const uint32_t ep_same = g_trade_canon_epoch.load(std::memory_order_acquire);
-            const TradeCanonInfo ci_init = QueryTradeCountryCanon(
-                1, 1u, dip, rels, 4, t2i, ep_same);
-            if (!ci_init.dip_ok || !ci_init.full_canon || ci_init.canon_hi != 4) {
-                return false;
-            }
-            alignas(16) uint8_t r0_bad[0x200]{};
-            *reinterpret_cast<uint32_t*>(r0_bad + 0x50) = 2u;
-            *reinterpret_cast<uint8_t**>(r0_bad + 0x1F0) = dip;
-            rels[0] = r0_bad;
-            const TradeCanonInfo ci_live = QueryTradeCountryCanon(
-                1, 1u, dip, rels, 4, t2i, ep_same);
-            if (!ci_live.dip_ok || ci_live.full_canon || ci_live.canon_lo != 1 || ci_live.canon_hi != 4) {
                 return false;
             }
         }

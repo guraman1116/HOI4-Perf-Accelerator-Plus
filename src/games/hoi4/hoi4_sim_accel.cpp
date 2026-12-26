@@ -9945,7 +9945,6 @@ void PollCurrentGameWorldLifecycle() noexcept {
 
 void NotifyHourlyTickSimCaches() noexcept {
     g_naval_hour_epoch.fetch_add(1u, std::memory_order_release);
-    hoi4_accel::BumpTradeCanonEpoch();
 }
 
 void RefreshModifierShadowIfNeeded() noexcept {
