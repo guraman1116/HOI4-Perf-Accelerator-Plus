@@ -2873,7 +2873,25 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer max_retransmit_rounds cap failed\n");
             return 9;
         }
-        ctrl.OnAckProgress(k1, 200, 200, 36.0, done);
+        ctrl.OnAckProgress(k1, 5, 200, 36.0, done);
+        for (int i = 0; i < 4; ++i) {
+            if (ctrl.OnAckProgress(k1, 5, 200, 42.0 + i, done) != 8u || done) {
+                printf("[FAIL] MpTransfer duplicate ACK changed the window\n");
+                return 9;
+            }
+        }
+        if (ctrl.CheckStallRetransmit(k1, 0, 9, 5, 200, 45.9) != 0u ||
+            ctrl.CheckStallRetransmit(k1, 0, 9, 5, 200, 46.0) != 8u ||
+            ctrl.CheckStallRetransmit(k1, 0, 9, 5, 200, 56.0) != 8u) {
+            printf("[FAIL] MpTransfer retry budget or progress deadline mismatch\n");
+            return 9;
+        }
+        ctrl.OnAckProgress(k1, 5, 200, 57.0, done);
+        if (ctrl.CheckStallRetransmit(k1, 0, 9, 5, 200, 68.0) != 0u) {
+            printf("[FAIL] MpTransfer duplicate ACK reset the retry budget\n");
+            return 9;
+        }
+        ctrl.OnAckProgress(k1, 200, 200, 69.0, done);
         if (!done || ctrl.ActiveCount() != 0u) {
             printf("[FAIL] MpTransfer completion cleanup failed\n");
             return 9;

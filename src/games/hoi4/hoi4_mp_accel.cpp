@@ -119,18 +119,18 @@ uint32_t TransferWindowController::OnAckProgress(uintptr_t key,
     if (key == 0u) return init_window_;
     const int idx = AcquireSlot(key, total_chunks, now_sec);
     Slot& s = slots_[idx];
+    if (acked_total <= s.last_acked_total) return s.target_window;
     const int32_t delta_acked = acked_total - s.last_acked_total;
-    if (delta_acked > 0) {
-        const double ack_dt = now_sec - s.last_ack_sec;
-        if (ack_dt >= 0.005) {
-            const double inst_cps = static_cast<double>(delta_acked) / ack_dt;
-            s.btl_bw_cps = (s.btl_bw_cps > 0.0)
-                               ? (std::max)(s.btl_bw_cps * 0.92, inst_cps)
-                               : inst_cps;
-            s.last_ack_sec = now_sec;
-        }
-        s.last_acked_total = acked_total;
+    const double ack_dt = now_sec - s.last_ack_sec;
+    if (ack_dt >= 0.005) {
+        const double inst_cps = static_cast<double>(delta_acked) / ack_dt;
+        s.btl_bw_cps = (s.btl_bw_cps > 0.0)
+                           ? (std::max)(s.btl_bw_cps * 0.92, inst_cps)
+                           : inst_cps;
+        s.last_ack_sec = now_sec;
     }
+    s.last_acked_total = acked_total;
+    s.retransmit_rounds = 0u;
     double rtt = 0.0;
     if (acked_chunk_idx >= 0) {
         const size_t ring_pos = static_cast<size_t>(acked_chunk_idx) & kRttRingMask;
@@ -510,14 +510,16 @@ void __fastcall DetourSendPendingChunks(void* self) {
 }
 
 void __fastcall DetourOnChunkReceived(void* self, int32_t chunk_idx) {
+    const auto* base = reinterpret_cast<const uint8_t*>(self);
+    const int32_t before = base ? *reinterpret_cast<const int32_t*>(base + kOffAckedTotal) : 0;
     g_orig_on_chunk_rx(self, chunk_idx);
     if (!self) return;
 
+    const int32_t acked_total = *reinterpret_cast<const int32_t*>(base + kOffAckedTotal);
+    if (acked_total <= before) return;
     NotifyMpActivity();
 
-    const auto* base = reinterpret_cast<const uint8_t*>(self);
     const int32_t total_chunks = *reinterpret_cast<const int32_t*>(base + kOffTotalChunks);
-    const int32_t acked_total  = *reinterpret_cast<const int32_t*>(base + kOffAckedTotal);
     const int32_t pend_cnt     = *reinterpret_cast<const int32_t*>(base + kOffPendingCount);
     const int32_t in_flight    = *reinterpret_cast<const int32_t*>(base + kOffInFlight);
 

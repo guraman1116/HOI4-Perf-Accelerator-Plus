@@ -103,10 +103,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           $title = "HOI4 Performance Accelerator $tag"
-          $assets = @("dist/HOI4-Perf-Accelerator-win64.zip", "dist/SHA256SUMS.txt")
-          if (Test-Path "dist/HOI4-Perf-Accelerator-pdb-win64.zip") {
-            $assets += "dist/HOI4-Perf-Accelerator-pdb-win64.zip"
-          }
+          $assets = @("dist/HOI4-Perf-Accelerator-win64.zip")
           $notesFile = ".github/RELEASE_NOTES.md"
           $hasNotes = Test-Path $notesFile
           $prevEap = $ErrorActionPreference
