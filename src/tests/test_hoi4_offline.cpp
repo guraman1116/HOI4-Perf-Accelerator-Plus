@@ -3103,6 +3103,36 @@ int main(int argc, char** argv) {
         return 8;
     }
     printf("[PASS] ValidateAndBind verified CrtMemcmp/SupRouteMinVals/UnitStrCap/AirBaseMetric/CalcAirScore/CollectWings on hoi4.exe\n");
+    {
+        hoi4_sim::ScriptedWindowRemoveGuardSpec sw{};
+        const auto mapped = reinterpret_cast<uintptr_t>(img.data());
+        if (!hoi4_sim::ResolveScriptedWindowRemoveGuard(mapped, false, sw) ||
+            sw.fn_remove_window_rva != 0xBDE730u ||
+            sw.fn_remove_child_by_ptr_rva != 0x2349930u ||
+            sw.fn_remove_child_by_name_rva != 0x2349880u ||
+            sw.off_dirty_flag != 0xBFAu ||
+            sw.off_window != 0xF8u ||
+            sw.off_parent != 0x100u ||
+            sw.near_len < 5u) {
+            printf("[FAIL] ScriptedWindowRemoveGuard 0-RVA resolve mismatch (rm=0x%X ptr=0x%X name=0x%X dirty=0x%X win=0x%X par=0x%X near=%u)\n",
+                   sw.fn_remove_window_rva, sw.fn_remove_child_by_ptr_rva, sw.fn_remove_child_by_name_rva,
+                   sw.off_dirty_flag, sw.off_window, sw.off_parent, sw.near_len);
+            return 8;
+        }
+        const uint32_t mut_pos = sw.fn_remove_window_rva + 0x35u;
+        if (mut_pos < img.size()) {
+            img[mut_pos] ^= 0xFFu;
+            hoi4_sim::ScriptedWindowRemoveGuardSpec drift{};
+            const bool accepted = hoi4_sim::ResolveScriptedWindowRemoveGuard(mapped, false, drift);
+            img[mut_pos] ^= 0xFFu;
+            if (accepted || drift.fn_remove_window_rva != 0u) {
+                printf("[FAIL] ScriptedWindowRemoveGuard accepted drifted body\n");
+                return 8;
+            }
+        }
+        printf("[PASS] ScriptedWindowRemoveGuard (0-RVA resolve + drift sleep, rm=0x%X ptr=0x%X near=%u)\n",
+               sw.fn_remove_window_rva, sw.fn_remove_child_by_ptr_rva, sw.near_len);
+    }
     printf("[INFO] ModBreakdown/CopyScaled 0-RVA: create_bd=0x%X(near=%u) str_assign=0x%X(near=%u) push_child=0x%X(near=%u) copy_scaled=0x%X(near=%u) ch_resize=0x%X\n",
            cold.rva_mod_create_breakdown, cold.near_mod_create_breakdown,
            cold.rva_std_str_assign, cold.near_std_str_assign,

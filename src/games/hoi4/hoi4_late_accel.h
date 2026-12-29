@@ -74,7 +74,22 @@ struct LateAccelStats {
     uint64_t e5_airbase_metric_fast = 0u;
     uint64_t e5_calc_air_score_fast = 0u;
     uint64_t e5_collect_wings_fast  = 0u;
+    uint64_t sw_remove_guarded      = 0u;
 };
+
+struct ScriptedWindowRemoveGuardSpec {
+    uint32_t fn_remove_window_rva        = 0u;
+    uint32_t fn_remove_child_by_ptr_rva  = 0u;
+    uint32_t fn_remove_child_by_name_rva = 0u;
+    uint32_t off_dirty_flag              = 0u;
+    uint32_t off_window                  = 0u;
+    uint32_t off_parent                  = 0u;
+    uint8_t  near_len                    = 0u;
+};
+
+bool ResolveScriptedWindowRemoveGuard(uintptr_t mapped_base,
+                                      bool live,
+                                      ScriptedWindowRemoveGuardSpec& out) noexcept;
 
 bool TryFormatDynamicVarPrefix(const uint8_t* prefix_sv,
                                void* scope_ctx,

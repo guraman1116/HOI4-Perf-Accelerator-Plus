@@ -7,6 +7,7 @@
 #include "hoi4_late_accel.h"
 #include "hoi4_kswi_jit.h"
 #include "hoi4_sigs.h"
+#include "sig_engine.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
 #include "robin_hood_flat.h"
@@ -31,6 +32,9 @@ using FnIsInArrayTrig    = uint8_t(__fastcall*)(const uint8_t* self, void* scope
 using FnEffectExecute    = void(__fastcall*)(const uint8_t* eff, void* scope);
 using FnEffectCheckScope = uint8_t(__fastcall*)(const uint8_t* eff, void* scope);
 using FnCGuiPostCleanup  = void(__fastcall*)(void* sub_obj);
+using FnRemoveChildByPtr = uint8_t(__fastcall*)(void* parent, void* child);
+using FnContainerDelete  = void(__fastcall*)(void* child);
+using FnScriptedRemove   = void(__fastcall*)(void* self);
 using FnRWLockOp         = void(__fastcall*)(void* lock_ptr);
 using FnOrderUpdateCache = void(__fastcall*)(void* order_obj);
 using FnTechSharingV16   = int32_t(__fastcall*)(const uint8_t* self, const uint8_t* tech);
@@ -312,6 +316,15 @@ uint32_t                g_erms_patches          = 0u;
 uint32_t                g_wx_micro_stubs        = 0u;
 
 alignas(64) std::atomic<uint64_t> g_cgui_null_rescued{0u};
+alignas(64) std::atomic<uint64_t> g_sw_remove_guarded{0u};
+
+struct ScriptedWindowRemoveGuardRuntime {
+    ScriptedWindowRemoveGuardSpec spec{};
+    FnRemoveChildByPtr            fn_remove_by_ptr = nullptr;
+    FnScriptedRemove              orig_remove      = nullptr;
+    bool                          ready            = false;
+};
+ScriptedWindowRemoveGuardRuntime g_sw_rem_guard{};
 alignas(64) std::atomic<uint64_t> g_sup_l6_batches{0u};
 alignas(64) std::atomic<uint64_t> g_sup_l4_batches{0u};
 alignas(64) std::atomic<uint64_t> g_sup_lrst_batches{0u};
@@ -619,6 +632,32 @@ constexpr ckit::gui::GuiCleanupLayout kHoi4GuiLayout{
 
 void __fastcall DetourCleanupDeletedGuiObjects(uint8_t* gui) {
     ckit::gui::CleanupDeletedGuiObjectsSafe(gui, kHoi4GuiLayout, g_fn_cgui_post_cleanup, g_cgui_null_rescued);
+}
+
+void __fastcall DetourScriptedWindowRemoveWindow(void* self) {
+    if (!self || !g_sw_rem_guard.ready) {
+        if (g_sw_rem_guard.orig_remove) g_sw_rem_guard.orig_remove(self);
+        return;
+    }
+    auto* const sw = reinterpret_cast<uint8_t*>(self);
+    sw[g_sw_rem_guard.spec.off_dirty_flag] = 1u;
+
+    auto* const win_slot = reinterpret_cast<void**>(sw + g_sw_rem_guard.spec.off_window);
+    void* const child = *win_slot;
+    if (!child) return;
+
+    void* const parent = *reinterpret_cast<void* const*>(sw + g_sw_rem_guard.spec.off_parent);
+    bool removed_by_ptr = false;
+    if (parent && g_sw_rem_guard.fn_remove_by_ptr) {
+        removed_by_ptr = (g_sw_rem_guard.fn_remove_by_ptr(parent, child) != 0u);
+    }
+    if (!removed_by_ptr) {
+        const auto* const vt = *reinterpret_cast<const void* const* const*>(child);
+        reinterpret_cast<FnContainerDelete>(vt[0xC8u / 8u])(child);
+    } else {
+        g_sw_remove_guarded.fetch_add(1u, std::memory_order_relaxed);
+    }
+    *win_slot = nullptr;
 }
 
 void* __fastcall DetourOrderGetRootGroup(uint8_t* order) noexcept {
@@ -5319,6 +5358,22 @@ bool InitLateAccel(uintptr_t host_base, const LateAccelContext& ctx) {
                   reinterpret_cast<void*>(&DetourCleanupDeletedGuiObjects), nullptr);
     }
 
+    {
+        ScriptedWindowRemoveGuardSpec sw_spec{};
+        if (ResolveScriptedWindowRemoveGuard(host_base, true, sw_spec)) {
+            g_sw_rem_guard.spec             = sw_spec;
+            g_sw_rem_guard.fn_remove_by_ptr = reinterpret_cast<FnRemoveChildByPtr>(
+                host_base + sw_spec.fn_remove_child_by_ptr_rva);
+            g_sw_rem_guard.orig_remove      = nullptr;
+            g_sw_rem_guard.ready            = true;
+            if (!hook_late("HOI4_ScriptedWindowRemoveGuard", sw_spec.fn_remove_window_rva, sw_spec.near_len,
+                           reinterpret_cast<void*>(&DetourScriptedWindowRemoveWindow),
+                           reinterpret_cast<void**>(&g_sw_rem_guard.orig_remove))) {
+                g_sw_rem_guard.ready = false;
+            }
+        }
+    }
+
     if (s.rva_order_get_root && s.near_order_get_root >= 5u &&
         s.rva_order_get_parent && s.near_order_get_parent >= 5u &&
         s.rva_order_update_cache && s.rva_rwlock_wlock && s.rva_rwlock_wunlock) {
@@ -5733,6 +5788,7 @@ LateAccelStats GetLateAccelStats() noexcept {
     st.e5_airbase_metric_fast = g_e5_airbase_metric_fast.load(std::memory_order_relaxed);
     st.e5_calc_air_score_fast = g_e5_calc_air_score_fast.load(std::memory_order_relaxed);
     st.e5_collect_wings_fast  = g_e5_collect_wings_fast.load(std::memory_order_relaxed);
+    st.sw_remove_guarded      = g_sw_remove_guarded.load(std::memory_order_relaxed);
     return st;
 }
 
@@ -5938,6 +5994,79 @@ bool RunLateAccelUnitTests() {
         delete[] w_keep; delete[] w_del; delete[] fake_gui;
         if (!gui_ok) {
             printf("[FAIL] LateAccel CGui NULL shield mismatch\n");
+            return false;
+        }
+    }
+
+    {
+        static uint32_t s_rem_ptr_cnt = 0u, s_child_del_cnt = 0u;
+        static void* s_last_parent = nullptr;
+        static void* s_last_child  = nullptr;
+        static uint8_t s_rem_ret   = 1u;
+        s_rem_ptr_cnt = 0u; s_child_del_cnt = 0u;
+        s_last_parent = nullptr; s_last_child = nullptr; s_rem_ret = 1u;
+
+        static auto fake_rem_ptr = +[](void* p, void* c) noexcept -> uint8_t {
+            ++s_rem_ptr_cnt;
+            s_last_parent = p;
+            s_last_child  = c;
+            return s_rem_ret;
+        };
+        static auto fake_child_del = +[](void*) noexcept { ++s_child_del_cnt; };
+        static const void* fake_child_vt[0x20]{};
+        fake_child_vt[0xC8u / 8u] = reinterpret_cast<const void*>(fake_child_del);
+
+        const auto saved_rt = g_sw_rem_guard;
+        const uint64_t guarded_before = g_sw_remove_guarded.load(std::memory_order_relaxed);
+        g_sw_rem_guard = {};
+        g_sw_rem_guard.spec.off_dirty_flag = 0xBFAu;
+        g_sw_rem_guard.spec.off_window     = 0xF8u;
+        g_sw_rem_guard.spec.off_parent     = 0x100u;
+        g_sw_rem_guard.fn_remove_by_ptr    = fake_rem_ptr;
+        g_sw_rem_guard.ready               = true;
+
+        std::vector<uint8_t> sw(0xC20u, 0u);
+        std::vector<uint8_t> child(0x40u, 0u);
+        std::vector<uint8_t> parent(0x40u, 0u);
+        *reinterpret_cast<const void**>(child.data()) = fake_child_vt;
+
+        *reinterpret_cast<void**>(sw.data() + 0xF8u)  = child.data();
+        *reinterpret_cast<void**>(sw.data() + 0x100u) = parent.data();
+        DetourScriptedWindowRemoveWindow(sw.data());
+        const bool case1 =
+            sw[0xBFAu] == 1u &&
+            *reinterpret_cast<void**>(sw.data() + 0xF8u) == nullptr &&
+            s_rem_ptr_cnt == 1u && s_child_del_cnt == 0u &&
+            s_last_parent == parent.data() && s_last_child == child.data() &&
+            (g_sw_remove_guarded.load(std::memory_order_relaxed) - guarded_before) == 1u;
+
+        sw[0xBFAu] = 0u;
+        s_rem_ret = 0u;
+        *reinterpret_cast<void**>(sw.data() + 0xF8u)  = child.data();
+        *reinterpret_cast<void**>(sw.data() + 0x100u) = parent.data();
+        DetourScriptedWindowRemoveWindow(sw.data());
+        const bool case2 =
+            sw[0xBFAu] == 1u &&
+            *reinterpret_cast<void**>(sw.data() + 0xF8u) == nullptr &&
+            s_rem_ptr_cnt == 2u && s_child_del_cnt == 1u;
+
+        sw[0xBFAu] = 0u;
+        *reinterpret_cast<void**>(sw.data() + 0xF8u)  = child.data();
+        *reinterpret_cast<void**>(sw.data() + 0x100u) = nullptr;
+        DetourScriptedWindowRemoveWindow(sw.data());
+        const bool case3 =
+            sw[0xBFAu] == 1u &&
+            *reinterpret_cast<void**>(sw.data() + 0xF8u) == nullptr &&
+            s_rem_ptr_cnt == 2u && s_child_del_cnt == 2u;
+
+        sw[0xBFAu] = 0u;
+        DetourScriptedWindowRemoveWindow(sw.data());
+        const bool case4 = (sw[0xBFAu] == 1u && s_rem_ptr_cnt == 2u && s_child_del_cnt == 2u);
+
+        g_sw_rem_guard = saved_rt;
+        if (!case1 || !case2 || !case3 || !case4) {
+            printf("[FAIL] LateAccel ScriptedWindowRemoveGuard unit test mismatch (%d/%d/%d/%d)\n",
+                   case1 ? 1 : 0, case2 ? 1 : 0, case3 ? 1 : 0, case4 ? 1 : 0);
             return false;
         }
     }
@@ -7971,6 +8100,216 @@ bool VerifyWaveE3BindingsOffline(uintptr_t mapped_base,
     const bool ok_sfc   = ValidateAndBindSupplyFlowCollect(mapped_base, s);
     const bool ok_arena = ValidateAndBindArenaAlloc40Zero(mapped_base, s);
     return ok_prod && ok_sfc && ok_arena;
+}
+
+bool ResolveScriptedWindowRemoveGuard(uintptr_t mapped_base,
+                                      bool live,
+                                      ScriptedWindowRemoveGuardSpec& out) noexcept {
+    out = {};
+    if (!mapped_base) return false;
+
+    sig_engine::PeView pe;
+    if (!pe.InitFromMappedImage(mapped_base, live)) return false;
+
+    static constexpr char kAssertStr[] = "0 <= index && index < _ContainerWindows.GetSize()";
+    const uint32_t str_rva = pe.FindUniqueStringRdata(kAssertStr, sizeof(kAssertStr));
+    if (!str_rva || !pe.text.ptr || pe.text.SpanSize() < 0x100u) return false;
+
+    const uint8_t* const text_p = pe.text.ptr;
+    const uint32_t text_va      = pe.text.va;
+    const uint32_t text_sz      = pe.text.SpanSize();
+
+    uint32_t fn_remove_by_ptr = 0u;
+    uint32_t fn_remove_by_idx = 0u;
+    uint32_t by_ptr_hits      = 0u;
+    uint32_t by_idx_hits      = 0u;
+
+    for (uint32_t i = 0u; i + 7u <= text_sz; ++i) {
+        if (text_p[i] != 0x48u || text_p[i + 1u] != 0x8Du || text_p[i + 2u] != 0x0Du) continue;
+        int32_t disp = 0;
+        std::memcpy(&disp, text_p + i + 3u, sizeof(disp));
+        const int64_t tgt64 = static_cast<int64_t>(text_va + i + 7u) + static_cast<int64_t>(disp);
+        if (tgt64 != static_cast<int64_t>(str_rva)) continue;
+
+        uint32_t primary_beg = 0u, chunk_beg = 0u, chunk_end = 0u;
+        if (!pe.LookupPrimaryFunction(text_va + i, primary_beg, chunk_beg, chunk_end) || !primary_beg) continue;
+
+        const uint8_t* const fp = pe.RvaToPtr(primary_beg, 0x160u);
+        if (!fp) continue;
+
+        uint32_t off_cnt = 0u;
+        uint32_t off_arr = 0u;
+        bool saw_ptr_cmp = false;
+        for (uint32_t k = 0u; k < 0x50u; ) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + k, 0x50u - k);
+            if (ins.len == 0u) break;
+            if (!off_cnt && ins.len == 7u &&
+                fp[k] == 0x4Cu && fp[k + 1u] == 0x63u && fp[k + 2u] == 0x89u) {
+                std::memcpy(&off_cnt, fp + k + 3u, sizeof(off_cnt));
+            }
+            if (!off_arr && ins.len == 7u &&
+                fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x81u) {
+                std::memcpy(&off_arr, fp + k + 3u, sizeof(off_arr));
+            }
+            if (ins.len == 3u && fp[k] == 0x48u && fp[k + 1u] == 0x39u && fp[k + 2u] == 0x10u) {
+                saw_ptr_cmp = true;
+            }
+            k += ins.len;
+        }
+
+        if (off_arr >= 0x100u && off_cnt == off_arr + 0x0Cu && saw_ptr_cmp) {
+            bool saw_d0 = false, saw_c8 = false;
+            for (uint32_t k = 0u; k + 6u <= 0x160u; ++k) {
+                if (fp[k] == 0xFFu && fp[k + 1u] == 0x90u &&
+                    fp[k + 3u] == 0x00u && fp[k + 4u] == 0x00u && fp[k + 5u] == 0x00u) {
+                    if (fp[k + 2u] == 0xD0u) saw_d0 = true;
+                    if (fp[k + 2u] == 0xC8u) saw_c8 = true;
+                }
+            }
+            if (saw_d0 && saw_c8 && fn_remove_by_ptr != primary_beg) {
+                fn_remove_by_ptr = primary_beg;
+                ++by_ptr_hits;
+            }
+        } else {
+            if (fn_remove_by_idx != primary_beg) {
+                fn_remove_by_idx = primary_beg;
+                ++by_idx_hits;
+            }
+        }
+    }
+
+    if (by_ptr_hits != 1u || by_idx_hits != 1u || fn_remove_by_ptr == fn_remove_by_idx) {
+        return false;
+    }
+
+    auto calls_remove_by_idx = [&](uint32_t callee_rva) -> bool {
+        if (!pe.IsTextRva(callee_rva, 0x20u)) return false;
+        const uint32_t avail = text_sz - (callee_rva - text_va);
+        const uint32_t lim   = avail < 0xC0u ? avail : 0xC0u;
+        const uint8_t* const cp = pe.RvaToPtr(callee_rva, lim);
+        if (!cp) return false;
+        for (uint32_t k = 0u; k < lim; ) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(cp + k, lim - k);
+            if (ins.len == 0u) break;
+            if (ins.is_direct_call_rel32) {
+                const int64_t t64 = static_cast<int64_t>(callee_rva + k + ins.len) + static_cast<int64_t>(ins.rel32);
+                if (t64 == static_cast<int64_t>(fn_remove_by_idx)) return true;
+            }
+            if (cp[k] == 0xCCu) break;
+            k += ins.len;
+        }
+        return false;
+    };
+
+    static constexpr uint8_t kCoreSeq[16] = {
+        0x48u, 0x83u, 0xC1u, 0x30u,
+        0xFFu, 0x90u, 0xA8u, 0x00u, 0x00u, 0x00u,
+        0x48u, 0x8Bu, 0xD0u,
+        0x48u, 0x8Bu, 0xCFu
+    };
+
+    ScriptedWindowRemoveGuardSpec found{};
+    uint32_t match_count = 0u;
+
+    for (uint32_t i = 0u; i + 21u <= text_sz; ++i) {
+        if (text_p[i] != 0x48u || text_p[i + 16u] != 0xE8u) continue;
+        if (std::memcmp(text_p + i, kCoreSeq, sizeof(kCoreSeq)) != 0) continue;
+
+        int32_t rel = 0;
+        std::memcpy(&rel, text_p + i + 17u, sizeof(rel));
+        const uint32_t hit_rva = text_va + i;
+        const int64_t callee64 = static_cast<int64_t>(hit_rva + 21u) + static_cast<int64_t>(rel);
+        if (callee64 <= 0 || !pe.IsTextRva(static_cast<uint32_t>(callee64))) continue;
+        const uint32_t callee_rva = static_cast<uint32_t>(callee64);
+        if (!calls_remove_by_idx(callee_rva)) continue;
+
+        uint32_t fn_beg = 0u, chunk_beg = 0u, chunk_end = 0u;
+        if (!pe.LookupPrimaryFunction(hit_rva, fn_beg, chunk_beg, chunk_end) ||
+            fn_beg == 0u || fn_beg >= hit_rva || (hit_rva - fn_beg) > 0x60u) {
+            continue;
+        }
+
+        const uint32_t fn_avail = text_sz - (fn_beg - text_va);
+        const uint32_t fn_lim   = fn_avail < 0x90u ? fn_avail : 0x90u;
+        const uint8_t* const fp = pe.RvaToPtr(fn_beg, fn_lim);
+        if (!fp) continue;
+
+        const size_t near_len = sig_x64::AutoComputeNearLen(fp, fn_lim < 24u ? fn_lim : 24u, 5u);
+        if (near_len < 5u || near_len > 15u) continue;
+
+        uint32_t off_dirty       = 0u;
+        uint32_t off_window_pre  = 0u;
+        uint32_t off_parent      = 0u;
+        uint32_t off_window_post = 0u;
+        uint32_t off_window_clr  = 0u;
+        bool saw_del_call        = false;
+        const uint32_t rel_hit   = hit_rva - fn_beg;
+
+        for (uint32_t k = 0u; k < fn_lim; ) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(fp + k, fn_lim - k);
+            if (ins.len == 0u) break;
+            if (k < rel_hit) {
+                if (!off_dirty && ins.len == 7u &&
+                    fp[k] == 0xC6u && fp[k + 1u] == 0x81u && fp[k + 6u] == 0x01u) {
+                    uint32_t d = 0u;
+                    std::memcpy(&d, fp + k + 2u, sizeof(d));
+                    if (d >= 0x100u && d < 0x4000u) off_dirty = d;
+                }
+                if (!off_window_pre && ins.len == 7u &&
+                    fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x89u) {
+                    uint32_t d = 0u;
+                    std::memcpy(&d, fp + k + 3u, sizeof(d));
+                    if (d >= 0x40u && d < 0x1000u) off_window_pre = d;
+                }
+                if (!off_parent && ins.len == 7u &&
+                    fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0xBBu) {
+                    uint32_t d = 0u;
+                    std::memcpy(&d, fp + k + 3u, sizeof(d));
+                    if (d >= 0x40u && d < 0x1000u) off_parent = d;
+                }
+            } else if (k >= rel_hit + 21u) {
+                if (!off_window_post && ins.len == 7u &&
+                    fp[k] == 0x48u && fp[k + 1u] == 0x8Bu && fp[k + 2u] == 0x8Bu) {
+                    uint32_t d = 0u;
+                    std::memcpy(&d, fp + k + 3u, sizeof(d));
+                    if (d >= 0x40u && d < 0x1000u) off_window_post = d;
+                }
+                if (ins.len == 6u &&
+                    fp[k] == 0xFFu && fp[k + 1u] == 0x90u && fp[k + 2u] == 0xC8u &&
+                    fp[k + 3u] == 0x00u && fp[k + 4u] == 0x00u && fp[k + 5u] == 0x00u) {
+                    saw_del_call = true;
+                }
+                if (!off_window_clr && ins.len == 11u &&
+                    fp[k] == 0x48u && fp[k + 1u] == 0xC7u && fp[k + 2u] == 0x83u &&
+                    fp[k + 7u] == 0x00u && fp[k + 8u] == 0x00u &&
+                    fp[k + 9u] == 0x00u && fp[k + 10u] == 0x00u) {
+                    uint32_t d = 0u;
+                    std::memcpy(&d, fp + k + 3u, sizeof(d));
+                    if (d >= 0x40u && d < 0x1000u) off_window_clr = d;
+                }
+                if (fp[k] == 0xC3u || fp[k] == 0xCCu) break;
+            }
+            k += ins.len;
+        }
+
+        if (off_dirty != 0u && off_parent != 0u && off_window_pre != 0u &&
+            off_window_post == off_window_pre && off_window_clr == off_window_pre && saw_del_call) {
+            if (match_count == 0u || found.fn_remove_window_rva != fn_beg) {
+                ++match_count;
+                found.fn_remove_window_rva        = fn_beg;
+                found.fn_remove_child_by_ptr_rva  = fn_remove_by_ptr;
+                found.fn_remove_child_by_name_rva = callee_rva;
+                found.off_dirty_flag              = off_dirty;
+                found.off_window                  = off_window_pre;
+                found.off_parent                  = off_parent;
+                found.near_len                    = static_cast<uint8_t>(near_len);
+            }
+        }
+    }
+
+    if (match_count != 1u) return false;
+    out = found;
+    return true;
 }
 
 }
