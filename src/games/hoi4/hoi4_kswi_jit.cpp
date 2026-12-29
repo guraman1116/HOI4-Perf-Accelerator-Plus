@@ -9,7 +9,9 @@
 #include "bool_dag_fold.h"
 #include "correlated_predicate_opt.h"
 #include "flag_container_index.h"
+#include "fast_primitives.h"
 #include "hook_util.h"
+#include "telemetry.h"
 #include "sig_engine.h"
 #include "x64_len_dec.h"
 #include "x64_trigger_asm.h"
@@ -97,16 +99,7 @@ bool g_flag_mutators_hooked      = false;
 bool g_trade_coalesce_active     = false;
 bool g_meta_eval_guards_installed = false;
 
-template <typename T>
-struct alignas(64) PaddedAtomic {
-    std::atomic<T> val;
-    constexpr explicit PaddedAtomic(T init = T{}) noexcept : val(init) {}
-    T load(std::memory_order mo = std::memory_order_seq_cst) const noexcept { return val.load(mo); }
-    void store(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { val.store(x, mo); }
-    T fetch_add(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_add(x, mo); }
-};
-static_assert(sizeof(PaddedAtomic<uint64_t>) == 64u, "PaddedAtomic<uint64_t> must occupy a full 64B cache line");
-static_assert(sizeof(PaddedAtomic<uint32_t>) == 64u, "PaddedAtomic<uint32_t> must occupy a full 64B cache line");
+using eng::telemetry::PaddedAtomic;
 
 PaddedAtomic<uint32_t> g_session_epoch{1u};
 PaddedAtomic<uint64_t> g_flag_epoch{1u};
@@ -124,35 +117,17 @@ PaddedAtomic<uint64_t> g_stat_meta_scope_bypasses{0u};
 
 __forceinline void IncL2JitHits256() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_stat_l2_jit_hits.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 257u) {
-        g_stat_l2_jit_hits.fetch_add(256u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<256u>(g_stat_l2_jit_hits, t_cnt);
 }
 
 __forceinline void IncTradeCoalesceFlushes() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_stat_trade_coalesce_flushes.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_stat_trade_coalesce_flushes.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<64u>(g_stat_trade_coalesce_flushes, t_cnt);
 }
 
 __forceinline void IncTradeCoalesceSaved() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_stat_trade_coalesce_saved.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_stat_trade_coalesce_saved.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<64u>(g_stat_trade_coalesce_saved, t_cnt);
 }
 
 __forceinline void IncMetaScopeBypasses() noexcept {
@@ -221,31 +196,7 @@ __forceinline const uint8_t* InlineResolveCountry(const uint8_t* gs, int32_t raw
 }
 
 uint8_t __fastcall ScanPtrArraySse2U8(const void* const* arr, int32_t count, const void* target) noexcept {
-    if (!arr || count <= 0) return 0u;
-    const uint64_t key = reinterpret_cast<uint64_t>(target);
-    const __m128i needle = _mm_set1_epi64x(static_cast<long long>(key));
-    int32_t i = 0;
-    for (; i + 4 <= count; i += 4) {
-        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
-        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i + 2));
-        const int m0 = _mm_movemask_epi8(_mm_cmpeq_epi32(v0, needle));
-        const int m1 = _mm_movemask_epi8(_mm_cmpeq_epi32(v1, needle));
-        if ((m0 & 0x00FF) == 0x00FF || (m0 & 0xFF00) == 0xFF00 ||
-            (m1 & 0x00FF) == 0x00FF || (m1 & 0xFF00) == 0xFF00) {
-            return 1u;
-        }
-    }
-    for (; i + 2 <= count; i += 2) {
-        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(arr + i));
-        const int m = _mm_movemask_epi8(_mm_cmpeq_epi32(v, needle));
-        if ((m & 0x00FF) == 0x00FF || (m & 0xFF00) == 0xFF00) {
-            return 1u;
-        }
-    }
-    if (i < count && arr[i] == target) {
-        return 1u;
-    }
-    return 0u;
+    return eng::algo::ScanPtrArraySse2U8(arr, count, target);
 }
 
 bool InstallOneHook(uintptr_t base,
@@ -2523,7 +2474,6 @@ bool RunKswiJitUnitTests() {
         const uint8_t or_true  = EvalBoolTriggerL2Jit(root, nullptr, 2u, nullptr);
         const uint8_t nor_false = EvalBoolTriggerL2Jit(root, nullptr, 1u, nullptr);
 
-        // Verify W^X RX protection on allocated slab
         const bool wx_ok = g_l2_slab_pool.VerifyCurrentSlabRxProtection();
 
         OnKswiJitSessionReset();

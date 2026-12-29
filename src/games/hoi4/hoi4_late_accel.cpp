@@ -9,10 +9,13 @@
 #include "hoi4_sigs.h"
 #include "sig_engine.h"
 #include "hook_util.h"
+#include "telemetry.h"
 #include "x64_len_dec.h"
 #include "robin_hood_flat.h"
 #include "script_var_fast.h"
 #include "exact_fixed_math.h"
+#include "fast_primitives.h"
+#include "flat_dary_heap.h"
 #include "gui_null_shield.h"
 #include "rwlock_cached_ptr.h"
 
@@ -218,40 +221,21 @@ const float*            g_sfc_grow_factor            = nullptr;
 FnArenaAlloc40Zero      g_orig_arena_alloc40_zero    = nullptr;
 const uint8_t*          g_arena_assert_enabled       = nullptr;
 
-template <typename T>
-struct alignas(64) PaddedAtomicLate {
-    std::atomic<T> val;
-    constexpr explicit PaddedAtomicLate(T init = T{}) noexcept : val(init) {}
-    T load(std::memory_order mo = std::memory_order_seq_cst) const noexcept { return val.load(mo); }
-    T fetch_add(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_add(x, mo); }
-};
-static_assert(sizeof(PaddedAtomicLate<uint64_t>) == 64u, "PaddedAtomicLate must be 64B");
+using eng::telemetry::PaddedAtomic;
 
-PaddedAtomicLate<uint64_t> g_e3_prod_memo_hits{0u};
-PaddedAtomicLate<uint64_t> g_e3_prod_vtc_hits{0u};
-PaddedAtomicLate<uint64_t> g_e3_supply_flow_fast{0u};
-PaddedAtomicLate<uint64_t> g_e3_arena_zero_fast{0u};
+PaddedAtomic<uint64_t> g_e3_prod_memo_hits{0u};
+PaddedAtomic<uint64_t> g_e3_prod_vtc_hits{0u};
+PaddedAtomic<uint64_t> g_e3_supply_flow_fast{0u};
+PaddedAtomic<uint64_t> g_e3_arena_zero_fast{0u};
 
 __forceinline void IncE3SupplyFlowFast() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_e3_supply_flow_fast.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_e3_supply_flow_fast.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<64u>(g_e3_supply_flow_fast, t_cnt);
 }
 
 __forceinline void IncE3ArenaZeroFast() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_e3_arena_zero_fast.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_e3_arena_zero_fast.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<64u>(g_e3_arena_zero_fast, t_cnt);
 }
 
 using FnSupLambdaDeref       = uint8_t*(__fastcall*)(uint8_t* const* slot);
@@ -868,6 +852,12 @@ struct RailHeapEntry16 {
 };
 static_assert(sizeof(RailHeapEntry16) == 16);
 
+template<class Item>
+__forceinline bool LowerPathCost(const Item& a, const Item& b) noexcept {
+    return a.f < b.f;
+}
+using RailCostHeap = eng::algo::RightTieBinaryHeap<RailHeapEntry16, LowerPathCost<RailHeapEntry16>, int32_t>;
+
 struct RailPathTls {
     RailPathNode40*  nodes    = nullptr;
     uint32_t*        node_gen = nullptr;
@@ -1023,14 +1013,7 @@ uint8_t __fastcall DetourRailwayAStar(
         int32_t cur = heap_sz++;
         h[cur].f  = 0LL;
         h[cur].id = sid;
-        while (cur > 0) {
-            const int32_t par = (cur - 1) >> 1;
-            if (h[par].f < h[cur].f) break;
-            const RailHeapEntry16 tmp = h[cur];
-            h[cur] = h[par];
-            h[par] = tmp;
-            cur = par;
-        }
+        RailCostHeap::SiftUpSwap(h, cur);
     }
 
     constexpr int64_t kInfCost = 0x53E2D620FB40LL;
@@ -1040,27 +1023,7 @@ uint8_t __fastcall DetourRailwayAStar(
         --heap_sz;
         if (heap_sz > 0) {
             const RailHeapEntry16 hole = h[heap_sz];
-            const int64_t hf = hole.f;
-            int32_t p = 0;
-            for (;;) {
-                const int32_t l = (p << 1) + 1;
-                if (l >= heap_sz) break;
-                const int32_t r = l + 1;
-                const int64_t lf = h[l].f;
-                if (r < heap_sz) {
-                    const int64_t rf = h[r].f;
-                    if (hf < lf && hf < rf) break;
-                    const int32_t best = (lf < rf) ? l : r;
-                    h[p] = h[best];
-                    p = best;
-                } else {
-                    if (hf < lf) break;
-                    h[p] = h[l];
-                    p = l;
-                    break;
-                }
-            }
-            h[p] = hole;
+            RailCostHeap::SiftDownHole(h, heap_sz, hole);
         }
 
         RailPathNode40* const cur_node = &nodes[cur_id];
@@ -1132,14 +1095,7 @@ uint8_t __fastcall DetourRailwayAStar(
             int32_t cur = heap_sz++;
             hp[cur].f  = vn->f;
             hp[cur].id = vid;
-            while (cur > 0) {
-                const int32_t par = (cur - 1) >> 1;
-                if (hp[par].f < hp[cur].f) break;
-                const RailHeapEntry16 tmp = hp[cur];
-                hp[cur] = hp[par];
-                hp[par] = tmp;
-                cur = par;
-            }
+            RailCostHeap::SiftUpSwap(hp, cur);
         }
     }
     return 0u;
@@ -1383,34 +1339,7 @@ uint8_t* __fastcall DetourFindTargetEntryByCountryTag(uint8_t* self, const uint3
     return nullptr;
 }
 
-__forceinline bool AsciiCaseInsensitiveEqNulStop(const char* a, const char* b, size_t n) noexcept {
-    size_t i = 0u;
-    while (i + 8u <= n) {
-        uint64_t w1 = 0ULL;
-        uint64_t w2 = 0ULL;
-        std::memcpy(&w1, a + i, 8u);
-        std::memcpy(&w2, b + i, 8u);
-        const bool has_nul = (((w1 - 0x0101010101010101ULL) & ~w1 & 0x8080808080808080ULL) != 0ULL);
-        const uint64_t diff = w1 ^ w2;
-        if (diff == 0ULL && !has_nul) {
-            i += 8u;
-            continue;
-        }
-        if ((diff & ~0x2020202020202020ULL) != 0ULL && !has_nul) {
-            return false;
-        }
-        break;
-    }
-    for (; i < n; ++i) {
-        uint32_t c1 = static_cast<uint8_t>(a[i]);
-        uint32_t c2 = static_cast<uint8_t>(b[i]);
-        if (static_cast<uint32_t>(c1 - 0x41u) <= 0x19u) c1 += 0x20u;
-        if (static_cast<uint32_t>(c2 - 0x41u) <= 0x19u) c2 += 0x20u;
-        if (c1 != c2) return false;
-        if (c1 == 0u) return true;
-    }
-    return true;
-}
+using eng::algo::AsciiCaseInsensitiveEqNulStop;
 
 uint8_t** __fastcall DetourCaseInsensitiveRHLookup(
     const uint8_t* table, uint8_t** out_iter, const uint8_t* key_view) noexcept {
@@ -2320,54 +2249,14 @@ struct LandMode5Arr {
     void*   alloc;
 };
 
+using LandCostHeap = eng::algo::RightTieBinaryHeap<LandHeapItem16, LowerPathCost<LandHeapItem16>, int32_t>;
+
 __forceinline void LandHeapPush(std::vector<LandHeapItem16>& h, int64_t f, uint32_t pid) {
-    int32_t idx = static_cast<int32_t>(h.size());
-    h.push_back(LandHeapItem16{ f, pid, 0u });
-    LandHeapItem16* const d = h.data();
-    while (idx > 0) {
-        const int32_t par = (idx - 1) >> 1;
-        if (d[par].f < d[idx].f) break;
-        const LandHeapItem16 tmp = d[par];
-        d[par] = d[idx];
-        d[idx] = tmp;
-        idx = par;
-    }
+    LandCostHeap::PushSwap(h, LandHeapItem16{ f, pid, 0u });
 }
 
 __forceinline LandHeapItem16 LandHeapPop(std::vector<LandHeapItem16>& h) noexcept {
-    LandHeapItem16* const d = h.data();
-    const LandHeapItem16 top = d[0];
-    const int32_t sz = static_cast<int32_t>(h.size()) - 1;
-    if (sz <= 0) {
-        h.clear();
-        return top;
-    }
-    d[0] = d[sz];
-    h.pop_back();
-    int32_t cur = 0;
-    for (;;) {
-        const int32_t l = cur * 2 + 1;
-        if (l >= sz) break;
-        const int32_t r = l + 1;
-        if (r < sz) {
-            const int64_t pf = d[cur].f;
-            const int64_t lf = d[l].f;
-            const int64_t rf = d[r].f;
-            if (pf < lf && pf < rf) break;
-            const int32_t pick = (lf < rf) ? l : r;
-            const LandHeapItem16 tmp = d[cur];
-            d[cur] = d[pick];
-            d[pick] = tmp;
-            cur = pick;
-        } else {
-            if (d[cur].f < d[l].f) break;
-            const LandHeapItem16 tmp = d[cur];
-            d[cur] = d[l];
-            d[l] = tmp;
-            break;
-        }
-    }
-    return top;
+    return LandCostHeap::PopSwap(h);
 }
 
 uint8_t __fastcall DetourLandAStar(void* pathfinder, void* out_path, const uint8_t* query) {
@@ -3171,13 +3060,7 @@ __forceinline int64_t ComputeSupCtry2RatioExact(
 }
 
 __forceinline int64_t MulDiv100kMagicExact(int64_t a, int64_t b) noexcept {
-    if (a == kE2FixedOne && b >= -kE2SafeMulLimit && b <= kE2SafeMulLimit) {
-        return b;
-    }
-    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
-    const int64_t hi   = __mulh(prod, 0x29F16B11C6D1E109LL);
-    const int64_t s    = hi >> 14;
-    return s + static_cast<int64_t>(static_cast<uint64_t>(s) >> 63);
+    return algo::Mul1e5Wrapped<algo::Mul1e5Policy::IdentityMagic>(a, b);
 }
 
 __forceinline int64_t CanonicalTagKey64(uint32_t raw_tag, const int32_t* tag_to_idx) noexcept {

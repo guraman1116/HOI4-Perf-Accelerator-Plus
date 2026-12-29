@@ -1,13 +1,10 @@
 #pragma once
 #include <cstdint>
+#include "physfs_async_save_spool.h"
 
 namespace hoi4_save {
 
-struct SaveAccelConfig {
-    bool   async_save_spool            = true;
-    bool   skip_set_buffer_hook        = false;
-    bool (*is_mp_active_fn)() noexcept = nullptr;
-};
+using SaveAccelConfig = ckit::save::LocalSaveOptions;
 
 struct SaveAccelStats {
     bool     active              = false;
@@ -19,6 +16,9 @@ struct SaveAccelStats {
     uint64_t last_raw_bytes      = 0u;
     uint64_t last_handoff_us     = 0u;
     uint64_t last_disk_commit_us = 0u;
+    uint64_t last_failure_id     = 0u;
+    uint32_t last_error          = 0u;
+    uint32_t unresolved_paths    = 0u;
 };
 
 bool IsLocalHoi4SavePath(const char* fname) noexcept;
@@ -27,7 +27,7 @@ bool IsSpoolHandle(const void* file) noexcept;
 
 bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg);
 
-void FlushSaveSpoolBarrier() noexcept;
+bool FlushSaveSpoolBarrier() noexcept;
 
 void ShutdownSaveAccel(bool process_terminating) noexcept;
 

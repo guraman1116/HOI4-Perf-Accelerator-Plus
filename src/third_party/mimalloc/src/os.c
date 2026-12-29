@@ -165,29 +165,27 @@ static void mi_os_prim_free(void* addr, size_t size, size_t commit_size) {
 
 void _mi_os_free_ex(void* addr, size_t size, bool still_committed, mi_memid_t memid) {
   if (mi_memkind_is_os(memid.memkind)) {
-    size_t csize = memid.mem.os.size;
-    if (csize==0) { _mi_os_good_alloc_size(size); }
-    size_t commit_size = (still_committed ? csize : 0);
-    void* base = addr;
-    // different base? (due to alignment)
-    if (memid.mem.os.base != base) {
-      mi_assert(memid.mem.os.base <= addr);      
-      base = memid.mem.os.base;
-      const size_t diff = (uint8_t*)addr - (uint8_t*)memid.mem.os.base;
-      if (memid.mem.os.size==0) { 
-        csize += diff;
-      }
-      if (still_committed) {
-        commit_size -= diff;  // the (addr-base) part was already un-committed
-      }
-    }
-    // free it
+    void* const base = memid.mem.os.base;
+    const size_t csize = memid.mem.os.size;
     if (memid.memkind == MI_MEM_OS_HUGE) {
       mi_assert(memid.is_pinned);
       mi_os_free_huge_os_pages(base, csize);
     }
     else {
-      mi_os_prim_free(base, csize, (still_committed ? commit_size : 0));
+      // Only release the original reservation. The alignment fallback
+      // reserves an extra alignment unit without committing it. A separate
+      // offset prefix may have been decommitted by the offset allocator.
+      if (base==NULL || addr==NULL || csize==0 || memid.os_overalloc_shift >= MI_SIZE_BITS) return;
+      const size_t extra = (memid.os_overalloc_shift==0 ? 0 : ((size_t)1 << memid.os_overalloc_shift));
+      const uintptr_t start = (extra==0 ? (uintptr_t)base : (uintptr_t)mi_align_up_ptr(base, extra));
+      if (extra >= csize || (uintptr_t)addr < start) return;
+      const size_t prefix = (uintptr_t)addr - start;
+      if (prefix > csize - extra || size > csize - extra - prefix) return;
+      size_t commit_size = (still_committed ? csize - extra : 0);
+      if (still_committed && memid.initially_committed && prefix > _mi_os_page_size()) {
+        commit_size -= prefix;
+      }
+      mi_os_prim_free(base, csize, commit_size);
     }
   }
   else {
@@ -245,12 +243,13 @@ static void* mi_os_prim_alloc(size_t size, size_t try_alignment, bool commit, bo
 
 // Primitive aligned allocation from the OS.
 // This function guarantees the allocated memory is aligned.
-static void* mi_os_prim_alloc_aligned(size_t size, size_t alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero, void** base) {
+static void* mi_os_prim_alloc_aligned(size_t size, size_t alignment, bool commit, bool allow_large, bool* is_large, bool* is_zero, void** base, bool* overallocated) {
   mi_assert_internal(alignment >= _mi_os_page_size() && ((alignment & (alignment - 1)) == 0));
   mi_assert_internal(size > 0 && (size % _mi_os_page_size()) == 0);
   mi_assert_internal(is_large != NULL);
   mi_assert_internal(is_zero != NULL);
   mi_assert_internal(base != NULL);
+  *overallocated = false;
   if (!commit) allow_large = false;
   if (!(alignment >= _mi_os_page_size() && ((alignment & (alignment - 1)) == 0))) return NULL;
   size = _mi_align_up(size, _mi_os_page_size());
@@ -281,11 +280,14 @@ static void* mi_os_prim_alloc_aligned(size_t size, size_t alignment, bool commit
       // note: this is dangerous on Windows as VirtualFree needs the actual base pointer
       // this is handled though by having the `base` field in the memid's
       *base = p; // remember the base
+      *overallocated = true;
       p = mi_align_up_ptr(p, alignment);
 
       // explicitly commit only the aligned part
-      if (commit) {
-        _mi_os_commit(p, size, NULL);
+      if (commit && !_mi_os_commit(p, size, NULL)) {
+        // _mi_os_commit charged size before attempting to commit.
+        mi_os_prim_free(*base, over_size, size);
+        return NULL;
       }
     }
     else  { // mmap can free inside an allocation
@@ -325,6 +327,8 @@ void* _mi_os_alloc(size_t size, mi_memid_t* memid) {
   void* p = mi_os_prim_alloc(size, 0, true, false, &os_is_large, &os_is_zero);
   if (p != NULL) {
     *memid = _mi_memid_create_os(true, os_is_zero, os_is_large);
+    memid->mem.os.base = p;
+    memid->mem.os.size = size;
   }
   return p;
 }
@@ -340,12 +344,13 @@ void* _mi_os_alloc_aligned(size_t size, size_t alignment, bool commit, bool allo
   bool os_is_large = false;
   bool os_is_zero  = false;
   void* os_base = NULL;
-  void* p = mi_os_prim_alloc_aligned(size, alignment, commit, allow_large, &os_is_large, &os_is_zero, &os_base );
+  bool overallocated = false;
+  void* p = mi_os_prim_alloc_aligned(size, alignment, commit, allow_large, &os_is_large, &os_is_zero, &os_base, &overallocated);
   if (p != NULL) {
     *memid = _mi_memid_create_os(commit, os_is_zero, os_is_large);
     memid->mem.os.base = os_base;
-    // memid->mem.os.alignment = alignment;
-    memid->mem.os.size += ((uint8_t*)p - (uint8_t*)os_base);  // todo: return from prim_alloc_aligned
+    memid->mem.os.size = size + (overallocated ? alignment : 0);
+    memid->os_overalloc_shift = (overallocated ? (uint8_t)mi_ctz(alignment) : 0);
   }
   return p;
 }
@@ -371,6 +376,7 @@ void* _mi_os_alloc_aligned_at_offset(size_t size, size_t alignment, size_t offse
   else {
     // overallocate to align at an offset
     const size_t extra = _mi_align_up(offset, alignment) - offset;
+    if (size > SIZE_MAX - extra) return NULL;
     const size_t oversize = size + extra;
     void* const start = _mi_os_alloc_aligned(oversize, alignment, commit, allow_large, memid);
     if (start == NULL) return NULL;
@@ -617,7 +623,6 @@ void* _mi_os_alloc_huge_os_pages(size_t pages, int numa_node, mi_msecs_t max_mse
     void* addr = start + (page * MI_HUGE_OS_PAGE_SIZE);
     void* p = NULL;
     int err = _mi_prim_alloc_huge_os_pages(addr, MI_HUGE_OS_PAGE_SIZE, numa_node, &is_zero, &p);
-    if (!is_zero) { all_zero = false;  }
     if (err != 0) {
       _mi_warning_message("unable to allocate huge OS page (error: %d (0x%x), address: %p, size: %zx bytes)\n", err, err, addr, MI_HUGE_OS_PAGE_SIZE);
       break;
@@ -628,12 +633,17 @@ void* _mi_os_alloc_huge_os_pages(size_t pages, int numa_node, mi_msecs_t max_mse
       // no success, issue a warning and break
       if (p != NULL) {
         _mi_warning_message("could not allocate contiguous huge OS page %zu at %p\n", page, addr);
-        mi_os_prim_free(p, MI_HUGE_OS_PAGE_SIZE, MI_HUGE_OS_PAGE_SIZE);
+        // This page was never counted in committed or reserved.
+        const int free_err = _mi_prim_free(p, MI_HUGE_OS_PAGE_SIZE);
+        if (free_err != 0) {
+          _mi_warning_message("unable to free non-contiguous huge page (error: %d)\n", free_err);
+        }
       }
       break;
     }
 
-    // success, record it
+    // Only pages that joined the contiguous run contribute to its properties.
+    if (!is_zero) { all_zero = false; }
     page++;  // increase before timeout check (see issue #711)
     mi_os_stat_increase(committed, MI_HUGE_OS_PAGE_SIZE);
     mi_os_stat_increase(reserved, MI_HUGE_OS_PAGE_SIZE);
@@ -660,9 +670,11 @@ void* _mi_os_alloc_huge_os_pages(size_t pages, int numa_node, mi_msecs_t max_mse
     mi_assert(start != NULL);
     *memid = _mi_memid_create_os(true /* is committed */, all_zero, true /* is_large */);
     memid->memkind = MI_MEM_OS_HUGE;
+    memid->mem.os.base = start;
+    memid->mem.os.size = page * MI_HUGE_OS_PAGE_SIZE;
     mi_assert(memid->is_pinned);
     #ifdef MI_TRACK_ASAN
-    if (all_zero) { mi_track_mem_defined(start,size); }
+    if (all_zero) { mi_track_mem_defined(start,memid->mem.os.size); }
     #endif
   }
   return (page == 0 ? NULL : start);

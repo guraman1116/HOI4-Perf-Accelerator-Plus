@@ -48,6 +48,25 @@ add_subdirectory("${SIG_ENGINE_DIR}"     "${CMAKE_BINARY_DIR}/sig_engine")
 add_subdirectory("${ENGINE_CORE_DIR}"    "${CMAKE_BINARY_DIR}/engine_core")
 add_subdirectory("${CLAUSEWITZ_KIT_DIR}" "${CMAKE_BINARY_DIR}/clausewitz_kit")
 
+# The packaged game must exercise the exact SDK sources in this checkout.
+option(PDX_SDK_TESTS "Build all four SDK regression suites before packaging" OFF)
+if(PDX_SDK_TESTS)
+    enable_testing()
+    function(pdx_sdk_case module suite)
+        set(target "pdx_test_${suite}")
+        add_executable(${target} "sdk/${module}/tests/test_${suite}.cpp")
+        target_link_libraries(${target} PRIVATE ${module} perf_baseline_opts)
+        set(test_name "sdk_${module}${ARGV2}")
+        add_test(NAME "${test_name}" COMMAND ${target})
+        set_tests_properties("${test_name}" PROPERTIES TIMEOUT 90)
+    endfunction()
+    pdx_sdk_case(algo_core algo_core)
+    pdx_sdk_case(engine_core config_ini)
+    pdx_sdk_case(engine_core text_codec _text_codec)
+    pdx_sdk_case(sig_engine override_config)
+    pdx_sdk_case(clausewitz_kit session_lifecycle)
+endif()
+
 # ==============================================================================
 # HOI4 Thin Game Plugin -> src/build/hoi4_perf_accel.dll
 # ==============================================================================

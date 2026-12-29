@@ -5,7 +5,7 @@
 #include <windows.h>
 
 #include "hoi4_save_accel.h"
-#include "physfs_async_save_spool.h"
+#include "async_log.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
 
@@ -17,10 +17,6 @@ namespace hoi4_save {
 namespace {
 
 ckit::save::PhysfsAsyncSaveSpool g_spool{8u};
-
-inline char ToLowerAscii(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c;
-}
 
 bool WideToUtf8(const wchar_t* src, std::string& out) {
     out.clear();
@@ -81,41 +77,7 @@ void* ResolveHostExportByNameOrPrefix(uintptr_t host_base,
 }
 
 bool IsLocalHoi4SavePath(const char* fname) noexcept {
-    if (!fname || !fname[0]) return false;
-    while (*fname == '/' || *fname == '\\') ++fname;
-
-    static constexpr char kPrefix[] = "save games/";
-    constexpr size_t kPrefixLen = sizeof(kPrefix) - 1u;
-    size_t len = 0u;
-    bool at_seg_start = true;
-    for (const char* p = fname; *p; ++p) {
-        if (*p == ':' || *p == '*' || *p == '?') return false;
-        if (at_seg_start && p[0] == '.' && p[1] == '.' &&
-            (p[2] == '\0' || p[2] == '/' || p[2] == '\\')) {
-            return false;
-        }
-        at_seg_start = (*p == '/' || *p == '\\');
-        ++len;
-        if (len > 512u) return false;
-    }
-    if (len < kPrefixLen + 5u) return false;
-
-    for (size_t i = 0u; i < kPrefixLen; ++i) {
-        char c = ToLowerAscii(fname[i]);
-        if (c == '\\') c = '/';
-        if (c != kPrefix[i]) return false;
-    }
-
-    auto ends_ci = [&](const char* suffix) noexcept -> bool {
-        const size_t slen = std::strlen(suffix);
-        if (len < kPrefixLen + slen + 1u) return false;
-        const char* tail = fname + (len - slen);
-        for (size_t i = 0u; i < slen; ++i) {
-            if (ToLowerAscii(tail[i]) != suffix[i]) return false;
-        }
-        return true;
-    };
-    return ends_ci(".hoi4") || ends_ci(".tmp");
+    return ckit::save::IsLocalSavePath<512, false>(fname, ".hoi4", ".tmp");
 }
 
 bool IsSpoolHandle(const void* file) noexcept {
@@ -125,22 +87,18 @@ bool IsSpoolHandle(const void* file) noexcept {
 bool InitSaveAccel(uintptr_t host_base, const SaveAccelConfig& cfg) {
     if (!cfg.async_save_spool || !host_base) return false;
 
-    ckit::save::PhysfsAsyncSaveSpoolConfig sp_cfg{};
-    sp_cfg.max_queue_depth              = 8u;
-    sp_cfg.max_spool_bytes              = 512u * 1024u * 1024u;
-    sp_cfg.initial_reserve_bytes        = 4u * 1024u * 1024u;
-    sp_cfg.hook_win32_file_barriers     = true;
-    sp_cfg.install_exit_process_barrier = true;
-    sp_cfg.register_vfs_save_barrier    = true;
-    sp_cfg.flush_before_open_write      = false;
-    sp_cfg.skip_set_buffer_hook         = cfg.skip_set_buffer_hook;
-    sp_cfg.should_spool_path            = &IsLocalHoi4SavePath;
-    sp_cfg.is_bypass_active             = cfg.is_mp_active_fn;
-    return g_spool.InstallHooks(host_base, sp_cfg);
+#ifndef CKIT_SAVE_COMMIT_RESULTS_VERSION
+    if (cfg.log_channel != eng::log::kInvalidChannel)
+        eng::log::AppendLine(cfg.log_channel, "[SAVE] Native saves retained: SDK lacks async commit error handling.");
+    return false;
+#else
+    return g_spool.InstallHooks(host_base, ckit::save::LocalSpoolConfig(
+        cfg, &IsLocalHoi4SavePath, 512u * 1024u * 1024u, false));
+#endif
 }
 
-void FlushSaveSpoolBarrier() noexcept {
-    g_spool.FlushBarrier();
+bool FlushSaveSpoolBarrier() noexcept {
+    return g_spool.FlushBarrierTimeout(UINT32_MAX);
 }
 
 void ShutdownSaveAccel(bool process_terminating) noexcept {
@@ -155,6 +113,11 @@ SaveAccelStats GetSaveAccelStats() noexcept {
     out.commits_submitted   = st.commits_submitted;
     out.commits_completed   = st.commits_completed;
     out.commits_failed      = st.commits_failed;
+#ifdef CKIT_SAVE_COMMIT_RESULTS_VERSION
+    out.last_failure_id     = st.last_failure_id;
+    out.last_error          = st.last_error;
+    out.unresolved_paths    = st.unresolved_paths;
+#endif
     out.barrier_flushes     = st.barrier_flushes;
     out.last_raw_bytes      = st.last_raw_bytes;
     out.last_handoff_us     = st.last_handoff_us;
@@ -225,7 +188,7 @@ bool RunSaveSpoolBarrierUnitTest() {
         (st_mid.pending_commits >= 1u && st_mid.pending_commits < 0x80000000u) ||
         (st_mid.commits_completed >= st0.commits_completed + 1u);
 
-    FlushSaveSpoolBarrier();
+    const bool saved = FlushSaveSpoolBarrier();
 
     const auto st_end = g_spool.Stats();
     const bool pending_zero = !g_spool.HasPendingCommits() && (st_end.pending_commits == 0u);
@@ -244,9 +207,31 @@ bool RunSaveSpoolBarrierUnitTest() {
         }
         CloseHandle(hf);
     }
+#ifdef CKIT_SAVE_COMMIT_RESULTS_VERSION
+    bool recovered = false;
+    HANDLE lock = CreateFileW(target_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (lock != INVALID_HANDLE_VALUE) {
+        const auto submit = [&] {
+            void* file = g_spool.OpenSpoolHandle(tmp_dir_utf8.c_str(), rel_name.c_str());
+            return file && g_spool.WriteBytes(file, kExpected, kExpectedLen) == static_cast<int64_t>(kExpectedLen) &&
+                   g_spool.CloseSpoolHandle(file) == 1;
+        };
+        const bool rejected = submit() && !FlushSaveSpoolBarrier() && !g_spool.HasPendingCommits();
+        const auto failed = GetSaveAccelStats();
+        const auto recovery = g_spool.LastFailure();
+        CloseHandle(lock);
+        if (rejected && recovery.sequence == failed.last_failure_id && !recovery.recovery_path.empty())
+            DeleteFileW(recovery.recovery_path.c_str());
+        recovered = rejected && failed.unresolved_paths == 1u && failed.last_error && failed.last_failure_id &&
+                    submit() && FlushSaveSpoolBarrier() && GetSaveAccelStats().unresolved_paths == 0u;
+    }
+#else
+    constexpr bool recovered = true;
+#endif
     DeleteFileW(target_path.c_str());
 
-    return accounting_ok &&
+    return saved && recovered && accounting_ok &&
            pending_zero &&
            st_end.sync_fallbacks == st0.sync_fallbacks &&
            stats_after.commits_submitted >= stats_before.commits_submitted + 1u &&

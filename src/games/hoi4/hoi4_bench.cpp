@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "hoi4_bench.h"
+#include "telemetry.h"
 #include "hoi4_sigs.h"
 #include "hoi4_startup.h"
 #include "hoi4_save_accel.h"
@@ -114,18 +115,14 @@ void __fastcall DetourHourlyTick(void* game_state) {
     }
 
     if (g_auto_exit_hours > 0 && hrs >= g_auto_exit_hours) {
+        const bool saved = hoi4_save::FlushSaveSpoolBarrier();
         WriteSummaryReport(g_dll_dir, "auto_exit_hours reached");
         eng::log::FlushAll();
-        ExitProcess(0);
+        ExitProcess(saved ? ERROR_SUCCESS : ERROR_WRITE_FAULT);
     }
 }
 
-double Percentile(std::vector<double> vals, double p) {
-    if (vals.empty()) return 0.0;
-    std::sort(vals.begin(), vals.end());
-    const size_t idx = static_cast<size_t>(p * static_cast<double>(vals.size() - 1));
-    return vals[std::min(idx, vals.size() - 1)];
-}
+using eng::telemetry::Percentile;
 
 }
 
@@ -205,9 +202,11 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
                 Percentile(g_day_work_samples, 0.50),
                 Percentile(g_day_work_samples, 0.95));
     }
-    fprintf(fp, "Slab/mi   : active=%d peak_commit=%lluMB\n",
+    char free_stats[64];
+    fprintf(fp, "Slab/mi   : active=%d peak_commit=%lluMB %s\n",
             slab.active ? 1 : 0,
-            static_cast<unsigned long long>(slab.peak_commit_mb));
+            static_cast<unsigned long long>(slab.peak_commit_mb),
+            eng::slab::FormatFreeDiagnostics(slab, free_stats));
     fprintf(fp, "ThreadPool: wait_hook=%d init_hook=%d worker_hook=%d scout_hook=%d hw_stub=%d | normal %d->%d low %d->%d | pin(P=%u E=%u)\n",
             tp.task_wait_hooked ? 1 : 0,
             tp.task_init_hooked ? 1 : 0,
@@ -265,7 +264,7 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<unsigned long long>(st.prefetch_files_warmed),
             static_cast<double>(st.prefetch_bytes_warmed) / (1024.0 * 1024.0),
             static_cast<double>(st.prefetch_elapsed_us) / 1000.0);
-    fprintf(fp, "SaveSpool : active=%d hooks=%u | commits=%llu ok=%llu fail=%llu | last(raw=%.1fMB handoff=%.2fms disk=%.1fms) | barriers=%llu\n",
+    fprintf(fp, "SaveSpool : active=%d hooks=%u | commits=%llu ok=%llu fail=%llu | last(raw=%.1fMB handoff=%.2fms disk=%.1fms) | barriers=%llu unresolved=%u last_failure=%llu error=%u\n",
             sv.active ? 1 : 0,
             sv.hooks_installed,
             static_cast<unsigned long long>(sv.commits_submitted),
@@ -274,7 +273,8 @@ void WriteSummaryReport(const char* dll_dir, const char* pe_summary) {
             static_cast<double>(sv.last_raw_bytes) / (1024.0 * 1024.0),
             static_cast<double>(sv.last_handoff_us) / 1000.0,
             static_cast<double>(sv.last_disk_commit_us) / 1000.0,
-            static_cast<unsigned long long>(sv.barrier_flushes));
+            static_cast<unsigned long long>(sv.barrier_flushes), sv.unresolved_paths,
+            static_cast<unsigned long long>(sv.last_failure_id), sv.last_error);
     fprintf(fp, "MpTransfer: active=%d hooks=%u max_win=%u | xfers(start=%llu done=%llu) | chunks=%llu ack_refill=%llu retx=%llu bp=%llu pace=%llu steam_pkt=%llu\n",
             mp.active ? 1 : 0,
             mp.hooks_installed,

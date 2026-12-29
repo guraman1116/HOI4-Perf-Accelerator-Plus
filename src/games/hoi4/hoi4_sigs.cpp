@@ -28,7 +28,7 @@ constexpr uint32_t kOffSlotCount = 30u;
 constexpr uint32_t kExtraBytes   = 336u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v55_utd_mio_sp_20261224";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v56_utd_mio_sp_scoped_trigger";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -39,20 +39,15 @@ void ApplyBodyContracts(const sig_engine::PeView& pe,
     out.body_contracts_slept   = 0u;
     out.body_contract_slept_names[0] = '\0';
     if (mode_raw == 0u) return;
-    const auto mode = (mode_raw >= 2u) ? sig_engine::BodyContractMode::kStrictBody
-                                       : sig_engine::BodyContractMode::kStructDispSafe;
-    size_t name_pos = 0u;
+    const auto mode = sig_engine::ContractModeFromByte(mode_raw);
+    sig_engine::ContractCoverage coverage;
     auto check_slot = [&](const char* name, uint32_t rva, uint8_t& near_len,
                           uint64_t dh1, uint64_t dh2, uint64_t bh1, uint64_t bh2) noexcept {
-        if (!rva || near_len < 5u || (dh1 == 0ULL && bh1 == 0ULL)) return;
-        ++out.body_contracts_checked;
-        sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
-        if (!sig_engine::VerifyBodyContract(pe, rva, spec, mode)) {
-            near_len = 0u;
-            ++out.body_contracts_slept;
-            sig_engine::AppendSleptContractName(
-                out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
-        }
+        const sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
+        const auto result = sig_engine::CheckInstallContract(pe, rva, near_len >= 5u,
+            spec, mode, sig_engine::ContractHashPolicy::RequirePrimary);
+        coverage.Record(out, result, name);
+        if (result == sig_engine::ContractResult::Mismatch) near_len = 0u;
     };
 #define HOI4_CHECK_CONTRACT(nm, rf, nf, dh1, dh2, bh1, bh2) \
     check_slot(nm, out.rf, out.nf, dh1, dh2, bh1, bh2);
@@ -70,8 +65,7 @@ using sig_engine::FastFindUniqueRaw;
 using sig_engine::ParallelRawAobCache;
 
 bool IsDataVirtualRva(const sig_engine::PeView& pe, int64_t rva, uint32_t sz = 8) {
-    return rva >= static_cast<int64_t>(pe.data.va) &&
-           rva + sz <= static_cast<int64_t>(pe.data.va) + static_cast<int64_t>(pe.data.vsize);
+    return pe.IsDataVirtualRva(rva, sz);
 }
 
 template <typename Fn>
@@ -3983,37 +3977,24 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
 
         if (m_w25_tiv && !d_w25_tiv) {
             out.rva_trigger_is_valid = m_w25_tiv;
-            const uint8_t* p = pe.RvaToPtr(m_w25_tiv, 0x80u);
-            if (p) {
-                if (p[0x3Fu] == 0xE8u) {
-                    int32_t rel = 0; std::memcpy(&rel, p + 0x40u, 4u);
-                    const int64_t dst = static_cast<int64_t>(m_w25_tiv + 0x44u) + rel;
-                    if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x30u)) {
-                        const uint32_t prof_rva = static_cast<uint32_t>(dst);
-                        const uint8_t* pp = pe.RvaToPtr(prof_rva, 0x30u);
-                        if (pp && pp[0x23u] == 0x80u && pp[0x24u] == 0x3Du && pp[0x29u] == 0x00u) {
-                            int32_t prel = 0; std::memcpy(&prel, pp + 0x25u, 4u);
-                            const int64_t pdst = static_cast<int64_t>(prof_rva + 0x2Au) + prel;
-                            if (pdst > 0 && pdst < static_cast<int64_t>(pe.size_of_image)) {
-                                out.rva_prof_enabled_flag = static_cast<uint32_t>(pdst);
-                            }
-                        }
-                    }
-                }
-                if (p[0x4Bu] == 0xE8u) {
-                    int32_t rel = 0; std::memcpy(&rel, p + 0x4Cu, 4u);
-                    const int64_t dst = static_cast<int64_t>(m_w25_tiv + 0x50u) + rel;
-                    if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x40u)) {
-                        out.rva_check_scope_valid = static_cast<uint32_t>(dst);
-                    }
-                }
-                if (p[0x68u] == 0x80u && p[0x69u] == 0x3Du && p[0x6Eu] == 0x00u) {
-                    int32_t rel = 0; std::memcpy(&rel, p + 0x6Au, 4u);
-                    const int64_t dst = static_cast<int64_t>(m_w25_tiv + 0x6Fu) + rel;
-                    if (dst > 0 && dst < static_cast<int64_t>(pe.size_of_image)) {
-                        out.rva_trig_log_flag = static_cast<uint32_t>(dst);
-                    }
-                }
+            using sig_engine::ResolveScopedRel32;
+            const uint32_t profile = ResolveScopedRel32(pe, m_w25_tiv,
+                {0x45,0x33,0xC0,0x48,0x8B,0xD1,0x48,0x8D,0x4D,0x10}, {0xE8}, {0x90});
+            if (profile && pe.IsTextRva(profile, 0x30u))
+                out.rva_prof_enabled_flag = ResolveScopedRel32(pe, profile,
+                    {0x48,0xC7,0x41,0x08,0xFF,0xFF,0xFF,0xFF}, {0x80,0x3D}, {0x00});
+            const uint32_t scope = ResolveScopedRel32(pe, m_w25_tiv,
+                {0x90,0x48,0x8B,0xD7,0x48,0x8B,0xCB}, {0xE8}, {0x84,0xC0});
+            if (scope && pe.IsTextRva(scope, 0x40u))
+                out.rva_check_scope_valid = scope;
+
+            uint32_t log_call = 0;
+            if (ResolveScopedRel32(pe, m_w25_tiv,
+                    {0x45,0x33,0xC0,0x48,0x8B,0xD7,0x48,0x8D,0x4D,0x20},
+                    {0xE8}, {0x90,0x80,0x3D}, &log_call)) {
+                uint32_t flag_site = 0;
+                const uint32_t flag = ResolveScopedRel32(pe, m_w25_tiv, {0x90}, {0x80,0x3D}, {0x00,0x74}, &flag_site);
+                if (flag_site == log_call + 6u) out.rva_trig_log_flag = flag;
             }
         }
         if (m_w25_aq && !d_w25_aq) {

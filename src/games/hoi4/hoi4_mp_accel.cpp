@@ -4,6 +4,7 @@
 #include "hoi4_mp_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
+#include "mp_transfer.h"
 #include "x64_len_dec.h"
 #include <algorithm>
 #include <atomic>
@@ -338,12 +339,6 @@ struct SrwExGuard {
     SrwExGuard& operator=(const SrwExGuard&) = delete;
 };
 
-inline double NowSec() noexcept {
-    LARGE_INTEGER q{};
-    QueryPerformanceCounter(&q);
-    return static_cast<double>(q.QuadPart) * g_qpc_to_sec;
-}
-
 inline void NotifyMpActivity() noexcept {
     if (g_cfg.mp_activity_cb) {
         g_cfg.mp_activity_cb();
@@ -387,7 +382,7 @@ void PumpPendingChunks(void* self) {
         *in_flight_ptr = 0;
     }
 
-    const double now = NowSec();
+    const double now = ckit::mp::NowSec(g_qpc_to_sec);
     const uintptr_t key = reinterpret_cast<uintptr_t>(self);
 
     uint32_t requeue_budget = 0u;
@@ -481,7 +476,7 @@ void PumpPendingChunks(void* self) {
         ++dispatched_this_pump;
         {
             SrwExGuard g(&g_ctrl_lock);
-            g_ctrl.OnChunkDispatched(key, chunk_idx, NowSec());
+            g_ctrl.OnChunkDispatched(key, chunk_idx, ckit::mp::NowSec(g_qpc_to_sec));
         }
         t_send_backpressure = false;
         g_fn_post_command(session, constructed, 0u);
@@ -528,7 +523,7 @@ void __fastcall DetourOnChunkReceived(void* self, int32_t chunk_idx) {
     {
         SrwExGuard g(&g_ctrl_lock);
         target_win = g_ctrl.OnAckProgress(
-            reinterpret_cast<uintptr_t>(self), acked_total, total_chunks, NowSec(), completed, chunk_idx);
+            reinterpret_cast<uintptr_t>(self), acked_total, total_chunks, ckit::mp::NowSec(g_qpc_to_sec), completed, chunk_idx);
         g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
     }
     if (completed) {
@@ -551,7 +546,7 @@ void __fastcall DetourStartTransfer(void* self, const void* data_arr, uint8_t fl
     if (total_chunks > 0) {
         {
             SrwExGuard g(&g_ctrl_lock);
-            g_ctrl.OnStart(reinterpret_cast<uintptr_t>(self), total_chunks, NowSec());
+            g_ctrl.OnStart(reinterpret_cast<uintptr_t>(self), total_chunks, ckit::mp::NowSec(g_qpc_to_sec));
             g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
         }
         g_transfers_started.fetch_add(1u, std::memory_order_relaxed);
@@ -592,9 +587,7 @@ bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg) {
     g_hooks_installed = 0u;
     if (!cfg.enabled || !host_base) return false;
 
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    g_qpc_to_sec = (freq.QuadPart > 0) ? (1.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    g_qpc_to_sec = ckit::mp::QpcSecondsPerTick();
 
     {
         SrwExGuard g(&g_ctrl_lock);

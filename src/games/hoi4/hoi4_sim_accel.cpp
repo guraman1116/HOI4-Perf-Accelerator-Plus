@@ -15,14 +15,17 @@
 #include "hoi4_save_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
+#include "telemetry.h"
 #include "x64_len_dec.h"
 #include "jit_x64.h"
+#include "jit_formula_cache.h"
 #include "dbsp_zero_alloc.h"
 #include "zlib_ng_bridge.h"
 #include "pdx_crypto_fast.h"
 #include "pdx_seqlock_table.h"
 #include "batch_coalescer.h"
 #include "fast_primitives.h"
+#include "flat_dary_heap.h"
 #include "tls_verified_cache.h"
 #include "exact_fixed_math.h"
 #include "radix_sort16.h"
@@ -39,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <memory>
 
 namespace hoi4_sim {
 
@@ -324,36 +328,10 @@ __forceinline uint32_t Fnv1a32Exact(const char* p, int32_t len) noexcept {
     return (len > 0) ? algo::Fnv1a32(p, static_cast<size_t>(len)) : 0x811c9dc5u;
 }
 
-__forceinline bool FastMemEq(const char* a, const char* b, size_t len) noexcept {
-    return algo::SwarStrEq(a, b, len);
-}
-
 __forceinline uint8_t* VarMapProbeWithHash(
     const RobinHoodMap* map, const char* key_ptr, uint64_t key_len64, uint32_t h) noexcept {
-    if (!map || !map->buckets || map->mask < 0) return nullptr;
-    const int64_t mask = static_cast<int64_t>(map->mask);
-    const int64_t idx  = mask & static_cast<int64_t>(static_cast<int32_t>(h));
-    uint8_t* b = map->buckets + idx * 0x30;
-
-    uint32_t psl = 1u;
-    if (static_cast<uint32_t>(b[4]) >= psl && b[4] != 0xFFu) {
-        do {
-            const uint64_t blen = *reinterpret_cast<const uint64_t*>(b + 0x18);
-            if (blen == key_len64) {
-                if (key_len64 == 0) return b;
-                const uint64_t bcap = *reinterpret_cast<const uint64_t*>(b + 0x20);
-                const char* bptr = (bcap > 0xFu)
-                    ? *reinterpret_cast<const char* const*>(b + 0x08)
-                    : reinterpret_cast<const char*>(b + 0x08);
-                if (FastMemEq(key_ptr, bptr, static_cast<size_t>(key_len64))) {
-                    return b;
-                }
-            }
-            b += 0x30;
-            ++psl;
-        } while (psl <= static_cast<uint32_t>(b[4]) && b[4] != 0xFFu);
-    }
-    return nullptr;
+    if (!map) return nullptr;
+    return algo::RobinHoodProbeSso<0x30, 4, 8>(map->buckets, map->mask, h, key_ptr, key_len64);
 }
 
 __forceinline uint8_t* VarMapProbeInline(const RobinHoodMap* map, const char* key_ptr, uint64_t key_len64) noexcept {
@@ -750,33 +728,6 @@ FnVarMapGetOrIns   g_orig_varmap_get_or_ins  = nullptr;
 bool g_varmap_emp_hooked = false;
 bool g_varmap_ins_hooked = false;
 
-__forceinline uint8_t* RobinHoodProbeExisting(
-    const RobinHoodMap* map, uint32_t h, const char* key_ptr, uint64_t key_len64) noexcept {
-    if (!map || !map->buckets || map->mask < 0) return nullptr;
-    const int64_t mask = static_cast<int64_t>(map->mask);
-    const int64_t idx  = mask & static_cast<int64_t>(static_cast<int32_t>(h));
-    uint8_t* b = map->buckets + idx * 0x30;
-    uint32_t psl = 1u;
-    if (static_cast<uint32_t>(b[4]) >= psl && b[4] != 0xFFu) {
-        do {
-            const uint64_t blen = *reinterpret_cast<const uint64_t*>(b + 0x18);
-            if (blen == key_len64) {
-                if (key_len64 == 0) return b;
-                const uint64_t bcap = *reinterpret_cast<const uint64_t*>(b + 0x20);
-                const char* bptr = (bcap > 0xFu)
-                    ? *reinterpret_cast<const char* const*>(b + 0x08)
-                    : reinterpret_cast<const char*>(b + 0x08);
-                if (FastMemEq(key_ptr, bptr, static_cast<size_t>(key_len64))) {
-                    return b;
-                }
-            }
-            b += 0x30;
-            ++psl;
-        } while (psl <= static_cast<uint32_t>(b[4]) && b[4] != 0xFFu);
-    }
-    return nullptr;
-}
-
 struct TlsTempVarDirty {
     static constexpr uint32_t kMaxSlots = 64u;
     uint8_t* map_vmap   = nullptr;
@@ -807,7 +758,7 @@ __forceinline void RecordTempVarMapInsert(const RobinHoodMap* map, const uint8_t
 TryEmplaceResult* __fastcall DetourVarMapTryEmplace(
     RobinHoodMap* map, TryEmplaceResult* out_res, uint32_t hash,
     const StringViewArg* key, const int64_t* default_val) noexcept {
-    uint8_t* const hit = RobinHoodProbeExisting(map, hash, key->ptr, key->len);
+    uint8_t* const hit = VarMapProbeWithHash(map, key->ptr, key->len, hash);
     if (hit) {
         out_res->bucket   = hit;
         out_res->inserted = 0;
@@ -844,7 +795,7 @@ int64_t* __fastcall DetourVarMapGetOrIns(
     const int32_t hash_len    = static_cast<int32_t>(key_len64);
     const uint32_t h = (hash_len > 0) ? Fnv1a32Exact(key_ptr, hash_len) : 0x811c9dc5u;
 
-    uint8_t* const hit = RobinHoodProbeExisting(map, h, key_ptr, key_len64);
+    uint8_t* const hit = VarMapProbeWithHash(map, key_ptr, key_len64, h);
     if (hit) {
         return reinterpret_cast<int64_t*>(hit + 0x28);
     }
@@ -1613,9 +1564,10 @@ __declspec(noinline) TryEmplaceResult* RH24MultiHopSlow(
     return out_res;
 }
 
-TryEmplaceResult* __fastcall DetourRH24TryEmplace(
+template <bool Trace>
+__forceinline TryEmplaceResult* RH24Insert(
     RobinHoodMap24* map, TryEmplaceResult* out_res, uint32_t hash,
-    const int32_t* key_ptr, const uint64_t* default_val) noexcept {
+    const int32_t* key_ptr, const uint64_t* default_val, hoi4_accel::DijkWitnessCapture* capture) noexcept {
     if (!map || !map->buckets || map->mask < 0) {
         return g_orig_rh24_try_emplace(map, out_res, hash, key_ptr, default_val);
     }
@@ -1652,6 +1604,7 @@ TryEmplaceResult* __fastcall DetourRH24TryEmplace(
                 return out_res;
             }
             if (cur_psl != 0xFFu && static_cast<uint32_t>(cur_psl) < static_cast<uint32_t>(map->max_psl)) {
+                if constexpr (Trace) capture->NoteRH24Displacement(map->buckets, b, map->max_psl);
                 if (b[0x1C] == 0u) {
                     *reinterpret_cast<uint32_t*>(b + 0x18) = *reinterpret_cast<const uint32_t*>(b);
                     b[0x1C] = static_cast<uint8_t>(cur_psl + 1u);
@@ -1673,6 +1626,12 @@ TryEmplaceResult* __fastcall DetourRH24TryEmplace(
     }
 
     return g_orig_rh24_try_emplace(map, out_res, hash, key_ptr, default_val);
+}
+
+TryEmplaceResult* __fastcall DetourRH24TryEmplace(
+    RobinHoodMap24* map, TryEmplaceResult* out_res, uint32_t hash,
+    const int32_t* key_ptr, const uint64_t* default_val) noexcept {
+    return RH24Insert<false>(map, out_res, hash, key_ptr, default_val, nullptr);
 }
 
 struct PdxArray4 {
@@ -1764,13 +1723,7 @@ alignas(64) std::atomic<uint64_t> g_e4_t48_empty_hits{0};
 
 __forceinline void IncTree48EmptyFast() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_e4_t48_empty_hits.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 257u) {
-        g_e4_t48_empty_hits.fetch_add(256u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<256u>(g_e4_t48_empty_hits, t_cnt);
 }
 
 void __fastcall DetourTree48Clear(Tree48* tree) noexcept {
@@ -2461,75 +2414,64 @@ FnRH12TryEmplace      g_dijk_rh12_emplace     = nullptr;
 FnRH24TryEmplace      g_dijk_rh24_fn          = nullptr;
 FnArr4PushBack        g_dijk_arr4_push_fn     = nullptr;
 
-struct alignas(16) HeapItem16 {
-    uint64_t hi;
-    uint64_t lo;
-};
-static_assert(sizeof(HeapItem16) == 16, "HeapItem16 must be 16 bytes (4 children = 64B cache line)");
-
 struct NavalEntry {
     int64_t  dst_cap;
     int64_t  nhub_48;
-    int32_t  dst_row;
+    hoi4_accel::DijkSeaTable::Port port;
     uint16_t v;
     int16_t  dz_raw;
-    int16_t  dst_sea;
-    uint16_t reg;
+    uint16_t region_slot;
 };
 static_assert(sizeof(NavalEntry) == 32, "NavalEntry must be 32 bytes (2 entries per 64B cache line)");
 
-constexpr int64_t  kDijkVal0Bias = 1LL << 60;
-constexpr uint64_t kDijkVal0Max  = (1ULL << 61) - 1ULL;
-constexpr int64_t  kDijkVal8Bias = 1LL << 38;
-constexpr uint64_t kDijkVal8Max  = (1ULL << 40) - 1ULL;
+struct SupplyHeapRef {
+    uint64_t rank;
+    const SupplyNode* node;
+};
+static_assert(sizeof(SupplyHeapRef) == 16);
 
-__forceinline uint64_t PackHeapKeyLo(int64_t val8, uint8_t b1c, uint16_t node_id) noexcept {
-    uint64_t u8 = static_cast<uint64_t>(val8 + kDijkVal8Bias);
-    if (u8 > kDijkVal8Max) {
-        u8 = (val8 < 0) ? 0ULL : kDijkVal8Max;
-    }
-    return (u8 << 24) | (static_cast<uint64_t>(b1c) << 16) | static_cast<uint64_t>(node_id);
+__forceinline bool SupplyRankIsExact(uint64_t rank) noexcept {
+    return ((rank >> 24) & 7u) == 1u;
 }
 
 template <bool IsMode2>
-__forceinline HeapItem16 PackHeapKey(
-    int64_t val0, int64_t val8, uint8_t b1c, uint8_t b1d, uint8_t b1e, uint16_t node_id) noexcept {
-    uint64_t u0 = static_cast<uint64_t>(val0 + kDijkVal0Bias);
-    if (u0 > kDijkVal0Max) {
-        u0 = (val0 < 0) ? 0ULL : kDijkVal0Max;
+__forceinline uint64_t SupplyRank(const SupplyNode& n) noexcept {
+    const int64_t val0 = *reinterpret_cast<const int64_t*>(n.raw);
+    const int64_t val8 = *reinterpret_cast<const int64_t*>(n.raw + 8);
+    const uint64_t e = static_cast<uint64_t>(n.raw[0x1E] & 1u) << 63;
+    const uint64_t b7 = static_cast<uint64_t>(n.raw[0x1D] >> 7) << (IsMode2 ? 62 : 28);
+    const uint64_t b5 = static_cast<uint64_t>(!(n.raw[0x1D] & 32u)) << 27;
+    constexpr uint64_t range = 1ULL << 34;
+    const uint64_t cost = range / 2 - static_cast<uint64_t>(val0);
+    if (cost == 0 || cost >= range - 1) {
+        const uint64_t high = e | (IsMode2 ? b7 : 0);
+        constexpr uint64_t low_mask = (1ULL << (IsMode2 ? 62 : 63)) - 1;
+        return high | (val0 < 0 ? low_mask : 0);
     }
-    const uint64_t u0_inv = kDijkVal0Max - u0;
-    const uint64_t e0     = static_cast<uint64_t>(b1e & 1u);
-    const uint64_t d7     = static_cast<uint64_t>(b1d >> 7);
-    const uint64_t d5_inv = static_cast<uint64_t>(((b1d >> 5) & 1u) ^ 1u);
-
-    uint64_t hi;
-    if constexpr (IsMode2) {
-        hi = (e0 << 63) | (d7 << 62) | (u0_inv << 1) | d5_inv;
-    } else {
-        hi = (e0 << 63) | (u0_inv << 2) | (d7 << 1) | d5_inv;
+    uint32_t detail = 0;
+    if (val8 == 0) {
+        detail = (1u << 24) | (n.raw[0x1C] << 16) | *reinterpret_cast<const uint16_t*>(n.raw + 0x18);
+    } else if (val8 > 0) {
+        detail = (1u << 25) + static_cast<uint32_t>(std::min<int64_t>(val8 >> 14, (1 << 25) - 1));
     }
-
-    return HeapItem16{hi, PackHeapKeyLo(val8, b1c, node_id)};
+    return e | b7 | (cost << (IsMode2 ? 28 : 29)) | b5 | detail;
 }
 
-__forceinline bool Better16(const HeapItem16& a, const HeapItem16& b) noexcept {
-    return (a.hi != b.hi) ? (a.hi < b.hi) : (a.lo < b.lo);
-}
-
-struct HubSlot8 {
+struct SupplySlot8 {
     uint32_t stamp;
     int32_t  slot;
 };
-static_assert(sizeof(HubSlot8) == 8);
+static_assert(sizeof(SupplySlot8) == 8);
 
 struct SupplyDijkstraScratch {
     uint16_t*   stamp     = nullptr;
-    SupplyNode* best      = nullptr;
-    HeapItem16* best_key  = nullptr;
-    uint16_t*   heap_pos  = nullptr;
-    HeapItem16* heap      = nullptr;
-    HubSlot8*   hub_tbl   = nullptr;
+    SupplySlot8* rail     = nullptr;
+    uint32_t    rail_gen  = 0;
+    SupplyHeapRef* best   = nullptr;
+    SupplyHeapRef* heap   = nullptr;
+    SupplyNode* entries   = nullptr;
+    int32_t     heap_cap  = 0;
+    SupplySlot8*   hub_tbl   = nullptr;
     int32_t     prov_cap  = 0;
     uint16_t    gen       = 0u;
     uint32_t    hub_gen   = 0u;
@@ -2538,51 +2480,44 @@ struct SupplyDijkstraScratch {
     NavalEntry* nav_csr   = nullptr;
     int32_t     nav_cap   = 0;
 
-    uint32_t*   reg_stamp  = nullptr;
-    uint32_t*   reg_count  = nullptr;
-    uint32_t*   reg_begin  = nullptr;
-    uint32_t*   reg_end    = nullptr;
-    uint16_t*   used_regs  = nullptr;
-    int32_t     reg_cap    = 0;
-    uint32_t    reg_gen    = 0;
+    struct NavalRegion {
+        uint32_t begin, end;
+        uint16_t id;
+    };
+    uint16_t* region_index = nullptr;
+    NavalRegion* regions = nullptr;
+    uint32_t region_count = 0;
 
     ~SupplyDijkstraScratch() noexcept {
         std::free(stamp);
+        std::free(rail);
         std::free(best);
-        std::free(best_key);
-        std::free(heap_pos);
+        std::free(entries);
         std::free(heap);
         std::free(hub_tbl);
         std::free(nav_tmp);
         std::free(nav_csr);
-        std::free(reg_stamp);
-        std::free(reg_count);
-        std::free(reg_begin);
-        std::free(reg_end);
-        std::free(used_regs);
+        std::free(region_index);
+        std::free(regions);
     }
 
     __declspec(noinline) bool GrowProvs(int32_t need) noexcept {
         int32_t cap = (prov_cap > 0) ? prov_cap : 16384;
         while (cap < need) cap *= 2;
         auto* ns  = static_cast<uint16_t*>(std::calloc(static_cast<size_t>(cap), sizeof(uint16_t)));
-        auto* nb  = static_cast<SupplyNode*>(std::malloc(static_cast<size_t>(cap) * sizeof(SupplyNode)));
-        auto* nbk = static_cast<HeapItem16*>(std::malloc(static_cast<size_t>(cap) * sizeof(HeapItem16)));
-        auto* nhp = static_cast<uint16_t*>(std::malloc(static_cast<size_t>(cap) * sizeof(uint16_t)));
-        auto* nh  = static_cast<HeapItem16*>(std::malloc(static_cast<size_t>(cap) * sizeof(HeapItem16)));
-        auto* nht = static_cast<HubSlot8*>(std::calloc(static_cast<size_t>(cap), sizeof(HubSlot8)));
-        if (!ns || !nb || !nbk || !nhp || !nh || !nht) {
-            std::free(ns); std::free(nb); std::free(nbk); std::free(nhp);
-            std::free(nh); std::free(nht);
+        auto* nb  = static_cast<SupplyHeapRef*>(std::malloc(static_cast<size_t>(cap) * sizeof(SupplyHeapRef)));
+        auto* nht = static_cast<SupplySlot8*>(std::calloc(static_cast<size_t>(cap), sizeof(SupplySlot8)));
+        auto* nr = static_cast<SupplySlot8*>(std::calloc(static_cast<size_t>(cap), sizeof(SupplySlot8)));
+        if (!ns || !nb || !nht || !nr) {
+            std::free(nr);
+            std::free(ns); std::free(nb); std::free(nht);
             return false;
         }
-        std::free(stamp); std::free(best); std::free(best_key); std::free(heap_pos);
-        std::free(heap); std::free(hub_tbl);
+        std::free(stamp); std::free(best); std::free(hub_tbl);
+        std::free(rail);
+        rail = nr;
         stamp     = ns;
         best      = nb;
-        best_key  = nbk;
-        heap_pos  = nhp;
-        heap      = nh;
         hub_tbl   = nht;
         prov_cap  = cap;
         gen       = 0u;
@@ -2590,47 +2525,86 @@ struct SupplyDijkstraScratch {
         return true;
     }
 
-    __declspec(noinline) bool EnsureNaval(int32_t need) noexcept {
-        if (need <= nav_cap) return true;
-        int32_t cap = (nav_cap > 0) ? nav_cap : 512;
+    static constexpr int32_t kMaxEntries = 1 << 20;
+
+    bool PrepareFrontier(const uint8_t* graph, int32_t hubs, int32_t naval, int32_t n,
+                         const hoi4_accel::DijkWitnessCapture& capture) noexcept {
+        if (++rail_gen == 0) {
+            std::memset(rail, 0, static_cast<size_t>(prov_cap) * sizeof(*rail));
+            rail_gen = 1;
+        }
+        int64_t need = 1 + static_cast<int64_t>(hubs) * naval;
+        const uint8_t* b = *reinterpret_cast<const uint8_t* const*>(graph + 0xF0);
+        const int32_t mask = *reinterpret_cast<const int32_t*>(graph + 0xFC);
+        if (b && mask >= 0) {
+            const int64_t size = static_cast<int64_t>(mask) + 1 + graph[0x100];
+            if (size > INT32_MAX) return false;
+            for (int64_t i = 0; i < size; ++i, b += 0x30) {
+                if (b[4] == 0 || b[4] == 0xFF) continue;
+                const uint32_t v = *reinterpret_cast<const uint32_t*>(b + 8);
+                if (v >= static_cast<uint32_t>(n)) continue;
+                if (rail[v].stamp == rail_gen) return false;
+                rail[v] = {rail_gen, static_cast<int32_t>(i)};
+                need += static_cast<int64_t>(*reinterpret_cast<const int32_t*>(b + 0x24)) + 1 + b[0x28];
+            }
+        }
+        if (need <= heap_cap) return true;
+        if (need > kMaxEntries) {
+            const int64_t pairs = static_cast<int64_t>(hubs) * naval;
+            if (need - pairs > kMaxEntries) return false;
+            need = need - pairs + capture.NavalPushBound(pairs);
+            if (need > kMaxEntries) return false;
+            if (need <= heap_cap) return true;
+        }
+        int32_t cap = 1024;
         while (cap < need) cap *= 2;
+        auto* p = static_cast<SupplyHeapRef*>(std::malloc(static_cast<size_t>(cap + 1) * sizeof(SupplyHeapRef)));
+        auto* items = static_cast<SupplyNode*>(std::malloc(static_cast<size_t>(cap) * sizeof(SupplyNode)));
+        if (!p || !items) { std::free(p); std::free(items); return false; }
+        std::free(entries);
+        entries = items;
+        std::free(heap);
+        heap = p;
+        heap_cap = cap;
+        return true;
+    }
+
+    __declspec(noinline) bool EnsureNaval(int32_t need) noexcept {
+        region_count = 0;
+        if (need <= nav_cap) return true;
+        int32_t cap = nav_cap > 0 ? nav_cap : 512;
+        while (cap < need) cap *= 2;
+        constexpr int32_t ids = 1 << 16;
+        if (!region_index) region_index = static_cast<uint16_t*>(std::calloc(ids, sizeof(uint16_t)));
+        if (!region_index) return false;
+        auto* nr = static_cast<NavalRegion*>(std::malloc(static_cast<size_t>(std::min(cap, ids)) * sizeof(NavalRegion)));
         auto* nt = static_cast<NavalEntry*>(std::malloc(static_cast<size_t>(cap) * sizeof(NavalEntry)));
         auto* nc = static_cast<NavalEntry*>(std::malloc(static_cast<size_t>(cap) * sizeof(NavalEntry)));
-        if (!nt || !nc) {
-            std::free(nt); std::free(nc);
+        if (!nr || !nt || !nc) {
+            std::free(nr); std::free(nt); std::free(nc);
             return false;
         }
-        std::free(nav_tmp); std::free(nav_csr);
+        std::free(regions); std::free(nav_tmp); std::free(nav_csr);
+        regions = nr;
         nav_tmp = nt;
         nav_csr = nc;
         nav_cap = cap;
         return true;
     }
 
-    __declspec(noinline) bool EnsureRegs(int32_t need) noexcept {
-        if (need <= reg_cap) return true;
-        const int32_t old_cap = reg_cap;
-        int32_t cap = (old_cap > 0) ? old_cap : 1024;
-        while (cap < need) cap *= 2;
-        if (cap > 65536) cap = 65536;
-        auto* rs = static_cast<uint32_t*>(std::realloc(reg_stamp, static_cast<size_t>(cap) * sizeof(uint32_t)));
-        if (!rs) return false;
-        reg_stamp = rs;
-        std::memset(reg_stamp + old_cap, 0, static_cast<size_t>(cap - old_cap) * sizeof(uint32_t));
-        auto* rc = static_cast<uint32_t*>(std::realloc(reg_count, static_cast<size_t>(cap) * sizeof(uint32_t)));
-        if (!rc) return false;
-        reg_count = rc;
-        auto* rb = static_cast<uint32_t*>(std::realloc(reg_begin, static_cast<size_t>(cap) * sizeof(uint32_t)));
-        if (!rb) return false;
-        reg_begin = rb;
-        auto* re = static_cast<uint32_t*>(std::realloc(reg_end, static_cast<size_t>(cap) * sizeof(uint32_t)));
-        if (!re) return false;
-        reg_end = re;
-        auto* ur = static_cast<uint16_t*>(std::realloc(used_regs, static_cast<size_t>(cap) * sizeof(uint16_t)));
-        if (!ur) return false;
-        used_regs = ur;
-        reg_cap   = cap;
-        return true;
+    const NavalRegion* FindRegion(uint16_t id) const noexcept {
+        const uint16_t slot = region_index[id];
+        return slot < region_count && regions[slot].id == id ? &regions[slot] : nullptr;
+    }
+
+    uint16_t CountDestination(uint16_t id) noexcept {
+        if (!FindRegion(id)) {
+            region_index[id] = static_cast<uint16_t>(region_count);
+            regions[region_count++] = {0, 0, id};
+        }
+        const uint16_t slot = region_index[id];
+        ++regions[slot].end;
+        return slot;
     }
 };
 
@@ -2695,18 +2669,11 @@ template <bool IsMode2>
 void RunSupplyDijkstra(
     uint8_t* r14_out, const uint8_t* r8_graph, const uint8_t* r12_sys,
     const uint8_t* r9_start, int32_t num_provs) noexcept {
-    if (num_provs <= 0 || num_provs > 65530 || !r14_out || !r8_graph || !r12_sys || !r9_start) {
-        if constexpr (IsMode2) g_orig_dijkstra2(r14_out, r8_graph, r12_sys, r9_start, num_provs);
-        else                   g_orig_dijkstra1(r14_out, r8_graph, r12_sys, r9_start, num_provs);
-        return;
-    }
-
-    const uint16_t start_id = *reinterpret_cast<const uint16_t*>(r9_start + 0x18);
-    if (static_cast<int32_t>(start_id) >= num_provs) {
-        if constexpr (IsMode2) g_orig_dijkstra2(r14_out, r8_graph, r12_sys, r9_start, num_provs);
-        else                   g_orig_dijkstra1(r14_out, r8_graph, r12_sys, r9_start, num_provs);
-        return;
-    }
+    auto original = [&] {
+        (IsMode2 ? g_orig_dijkstra2 : g_orig_dijkstra1)(r14_out, r8_graph, r12_sys, r9_start, num_provs);
+    };
+    if (num_provs <= 0 || num_provs > 65530 || !r14_out || !r8_graph || !r12_sys || !r9_start ||
+        *reinterpret_cast<const uint16_t*>(r9_start + 0x18) >= num_provs) return original();
 
     if (hoi4_accel::TryReplaySupplyDijkstraWitness(IsMode2, r14_out, r8_graph, r12_sys, r9_start, num_provs)) {
         return;
@@ -2715,14 +2682,15 @@ void RunSupplyDijkstra(
     const bool pwc_rec = pwc_cap.Begin(IsMode2, r14_out, r8_graph, r12_sys, r9_start, num_provs);
 
     SupplyDijkstraScratch& sc = t_dijk_scratch;
-    const int32_t pre_total_nav =
-        *reinterpret_cast<const int32_t*>(r14_out + 0x2FC) +
-        *reinterpret_cast<const int32_t*>(r14_out + 0x284);
-    if ((num_provs > sc.prov_cap && !sc.GrowProvs(num_provs)) ||
-        (pre_total_nav > 0 && (!sc.EnsureNaval(pre_total_nav) || !sc.EnsureRegs(1024)))) {
-        if constexpr (IsMode2) g_orig_dijkstra2(r14_out, r8_graph, r12_sys, r9_start, num_provs);
-        else                   g_orig_dijkstra1(r14_out, r8_graph, r12_sys, r9_start, num_provs);
-        return;
+    const int32_t hub_cnt = *reinterpret_cast<const int32_t*>(r14_out + 0x2CC);
+    const int32_t nav_cnt1 = *reinterpret_cast<const int32_t*>(r14_out + 0x2FC);
+    const int32_t nav_cnt2 = *reinterpret_cast<const int32_t*>(r14_out + 0x284);
+    const int64_t pre_total_nav = static_cast<int64_t>(nav_cnt1) + nav_cnt2;
+    if (hub_cnt < 0 || nav_cnt1 < 0 || nav_cnt2 < 0 || pre_total_nav > SupplyDijkstraScratch::kMaxEntries ||
+        (num_provs > sc.prov_cap && !sc.GrowProvs(num_provs)) ||
+        !sc.PrepareFrontier(r8_graph, std::min(hub_cnt, num_provs), static_cast<int32_t>(pre_total_nav), num_provs, pwc_cap) ||
+        (pre_total_nav > 0 && !sc.EnsureNaval(static_cast<int32_t>(pre_total_nav)))) {
+        return original();
     }
 
     uint16_t gen = static_cast<uint16_t>(sc.gen + 4u);
@@ -2736,27 +2704,25 @@ void RunSupplyDijkstra(
 
     uint32_t hgen = sc.hub_gen + 1u;
     if (hgen == 0u) {
-        std::memset(sc.hub_tbl, 0, static_cast<size_t>(sc.prov_cap) * sizeof(HubSlot8));
+        std::memset(sc.hub_tbl, 0, static_cast<size_t>(sc.prov_cap) * sizeof(SupplySlot8));
         hgen = 1u;
     }
     sc.hub_gen = hgen;
 
     uint16_t* const   stamp    = sc.stamp;
-    SupplyNode* const best     = sc.best;
-    HeapItem16* const best_key = sc.best_key;
-    uint16_t* const   heap_pos = sc.heap_pos;
-    HeapItem16* const heap     = sc.heap;
-    HubSlot8* const   hub_tbl  = sc.hub_tbl;
+    SupplyHeapRef* const best = sc.best;
+    SupplyHeapRef* const heap = sc.heap;
+    SupplyNode* const entries = sc.entries;
+    SupplySlot8* const   hub_tbl  = sc.hub_tbl;
 
     struct PairI32 { int32_t first; int32_t second; };
-    const int32_t hub_cnt = *reinterpret_cast<const int32_t*>(r14_out + 0x2CC);
     if (hub_cnt > 0) {
         const auto* const hmap = *reinterpret_cast<const PairI32* const*>(r14_out + 0x2C0);
         if (hmap) {
             for (int32_t i = hub_cnt - 1; i >= 0; --i) {
                 const int32_t k = hmap[i].first;
                 if (static_cast<uint32_t>(k) < static_cast<uint32_t>(num_provs)) {
-                    hub_tbl[k] = HubSlot8{ hgen, hmap[i].second };
+                    hub_tbl[k] = SupplySlot8{ hgen, hmap[i].second };
                 }
             }
         }
@@ -2765,17 +2731,11 @@ void RunSupplyDijkstra(
     SupplyNode start_node;
     CopySupplyNode32(&start_node, reinterpret_cast<const SupplyNode*>(r9_start));
     start_node.raw[0x1E] &= 0xFEu;
-    const HeapItem16 start_key = PackHeapKey<IsMode2>(
-        *reinterpret_cast<const int64_t*>(start_node.raw + 0x00),
-        *reinterpret_cast<const int64_t*>(start_node.raw + 0x08),
-        start_node.raw[0x1C], start_node.raw[0x1D], start_node.raw[0x1E], start_id);
-
-    stamp[start_id]    = tag_best;
-    CopySupplyNode32(&best[start_id], &start_node);
-    best_key[start_id] = start_key;
-    heap[0]            = start_key;
-    heap_pos[start_id] = 0u;
-    int32_t heap_sz    = 1;
+    entries[0] = start_node;
+    heap[1] = {0, entries};
+    uint32_t entry_count = 1;
+    int32_t heap_sz = 1;
+    int32_t live = 1;
 
     *reinterpret_cast<int32_t*>(r14_out + 0x154) = 0;
     *reinterpret_cast<int32_t*>(r14_out + 0x144) = 0;
@@ -2786,19 +2746,12 @@ void RunSupplyDijkstra(
     const int16_t* const arr248      = *reinterpret_cast<const int16_t* const*>(r14_out + 0x248);
     const uint16_t* const arr260     = *reinterpret_cast<const uint16_t* const*>(r14_out + 0x260);
     const PairI32* const nav_list1   = *reinterpret_cast<const PairI32* const*>(r14_out + 0x2F0);
-    const int32_t        nav_cnt1    = *reinterpret_cast<const int32_t*>(r14_out + 0x2FC);
     const int32_t* const nav_list2   = *reinterpret_cast<const int32_t* const*>(r14_out + 0x278);
-    const int32_t        nav_cnt2    = *reinterpret_cast<const int32_t*>(r14_out + 0x284);
     const int32_t* const sys_arr160  = *reinterpret_cast<const int32_t* const*>(r12_sys + 0x160);
     const int32_t        sys_cnt160  = *reinterpret_cast<const int32_t*>(r12_sys + 0x16C);
     const uint8_t* const g_buckets   = *reinterpret_cast<const uint8_t* const*>(r8_graph + 0xF0);
     const int32_t        g_mask      = *reinterpret_cast<const int32_t*>(r8_graph + 0xFC);
-    const uint8_t        g_max_psl   = r8_graph[0x100];
-    const uint8_t* const g_end       = g_buckets + (static_cast<int64_t>(g_mask) + 1 + static_cast<int64_t>(g_max_psl)) * 0x30;
-    const uint8_t* const sea_obj     = *g_dijk_sea_dist_ptr;
-    const int16_t* const sea_p2i     = sea_obj ? *reinterpret_cast<const int16_t* const*>(sea_obj + 0x2C0) : nullptr;
-    const int32_t        sea_width   = sea_obj ? *reinterpret_cast<const int32_t*>(sea_obj + 0x2A0) : 0;
-    const uint16_t* const sea_mat    = sea_obj ? *reinterpret_cast<const uint16_t* const*>(sea_obj + 0x2A8) : nullptr;
+    const hoi4_accel::DijkSeaTable sea(*g_dijk_sea_dist_ptr);
     const int64_t        hub_cost_a  = *g_dijk_hub_cost_a;
     const int64_t        hub_cost_b  = *g_dijk_hub_cost_b;
     const int64_t        naval_mul   = *g_dijk_naval_mul;
@@ -2806,63 +2759,93 @@ void RunSupplyDijkstra(
     const int64_t        naval_min   = *g_dijk_naval_min;
 
     bool     naval_csr_ready = false;
-    uint32_t rgen            = 0;
+    bool     mixed_priority = false;
     int32_t  settled_count   = 0;
 
-    auto heap_push_or_decrease = [&](uint16_t v, const HeapItem16& key, bool already_in_heap) noexcept {
-        int32_t pos;
-        if (already_in_heap) {
-            pos = static_cast<int32_t>(heap_pos[v]);
-        } else {
-            stamp[v] = tag_best;
-            pos = heap_sz++;
+    auto better = [](const SupplyNode& a, const SupplyNode& b) noexcept {
+        if constexpr (IsMode2) return SupplyNodePrior2(&a, &b);
+        else                   return SupplyNodePrior(&a, &b);
+    };
+    auto prior = [&](const SupplyHeapRef& x, const SupplyHeapRef& y) noexcept {
+        if (x.rank == y.rank && !SupplyRankIsExact(x.rank)) [[unlikely]] {
+            return better(*x.node, *y.node);
         }
-        while (pos > 0) {
-            const int32_t parent = (pos - 1) >> 2;
-            if (Better16(heap[parent], key)) {
-                break;
-            }
-            heap[pos] = heap[parent];
-            heap_pos[static_cast<uint16_t>(heap[pos].lo)] = static_cast<uint16_t>(pos);
-            pos = parent;
-        }
-        heap[pos]   = key;
-        heap_pos[v] = static_cast<uint16_t>(pos);
+        return x.rank < y.rank;
     };
 
-    while (heap_sz > 0) {
-        const uint16_t u = static_cast<uint16_t>(heap[0].lo);
-        --heap_sz;
-        if (heap_sz > 0) {
-            const HeapItem16 hole = heap[heap_sz];
-            int32_t ci = 0;
-            for (;;) {
-                const int32_t c0 = (ci << 2) + 1;
-                if (c0 >= heap_sz) break;
-                int32_t bi;
-                if (c0 + 3 < heap_sz) {
-                    const int32_t b01 = Better16(heap[c0],     heap[c0 + 1]) ? c0       : (c0 + 1);
-                    const int32_t b23 = Better16(heap[c0 + 2], heap[c0 + 3]) ? (c0 + 2) : (c0 + 3);
-                    bi = Better16(heap[b01], heap[b23]) ? b01 : b23;
-                } else {
-                    bi = c0;
-                    if (c0 + 1 < heap_sz && Better16(heap[c0 + 1], heap[bi])) bi = c0 + 1;
-                    if (c0 + 2 < heap_sz && Better16(heap[c0 + 2], heap[bi])) bi = c0 + 2;
-                }
-                if (Better16(hole, heap[bi])) {
-                    break;
-                }
-                heap[ci] = heap[bi];
-                heap_pos[static_cast<uint16_t>(heap[ci].lo)] = static_cast<uint16_t>(ci);
-                ci = bi;
+    bool exact = true;
+    while (live > 0) {
+        const SupplyHeapRef root = heap[1];
+        const SupplyNode& cur = *root.node;
+        const uint16_t u = SupplyRankIsExact(root.rank) ? static_cast<uint16_t>(root.rank)
+            : *reinterpret_cast<const uint16_t*>(cur.raw + 0x18);
+        const bool stale = stamp[u] == tag_settled;
+        const SupplySlot8 row = sc.rail[u];
+        const uint8_t* const found_outer = row.stamp == sc.rail_gen
+            ? g_buckets + static_cast<int64_t>(row.slot) * 0x30 : nullptr;
+        if (found_outer && !stale && *reinterpret_cast<const int32_t*>(found_outer + 0x24) >= 0) {
+            const auto* first = *reinterpret_cast<const uint8_t* const*>(found_outer + 0x18);
+            if (first) {
+                _mm_prefetch(reinterpret_cast<const char*>(first), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char*>(first + 0x80), _MM_HINT_T0);
             }
-            heap[ci] = hole;
-            heap_pos[static_cast<uint16_t>(hole.lo)] = static_cast<uint16_t>(ci);
         }
-
+        if (--heap_sz > 0) {
+            const SupplyHeapRef tail = heap[heap_sz + 1];
+            if (exact) {
+                constexpr size_t step = sizeof(SupplyHeapRef);
+                auto at_byte = [heap](size_t offset) noexcept -> SupplyHeapRef& {
+                    return *reinterpret_cast<SupplyHeapRef*>(reinterpret_cast<unsigned char*>(heap) + offset);
+                };
+                size_t pos = step;
+                const size_t count = step * static_cast<size_t>(heap_sz);
+                if (count < step * 32) {
+                    while (pos * 2 < count) {
+                        const size_t left = pos * 2;
+                        const size_t child = at_byte(left).rank < at_byte(left + step).rank ? left : left + step;
+                        at_byte(pos) = at_byte(child);
+                        pos = child;
+                    }
+                    if (pos * 2 == count) {
+                        at_byte(pos) = at_byte(count);
+                        pos = count;
+                    }
+                } else {
+                    at_byte(count + step).rank = UINT64_MAX;
+                    while (pos * 2 <= count) {
+                        const size_t left = pos * 2;
+                        const size_t child = left + step * (at_byte(left).rank >= at_byte(left + step).rank);
+                        at_byte(pos) = at_byte(child);
+                        pos = child;
+                    }
+                }
+                while (pos > step) {
+                    const size_t parent = (pos / 2) & ~(step - 1);
+                    if (tail.rank >= at_byte(parent).rank) break;
+                    at_byte(pos) = at_byte(parent);
+                    pos = parent;
+                }
+                at_byte(pos) = tail;
+            } else {
+                int32_t pos = 1;
+                while (pos <= heap_sz / 2) {
+                    int32_t child = pos * 2;
+                    if (child < heap_sz) child += !prior(heap[child], heap[child + 1]);
+                    heap[pos] = heap[child];
+                    pos = child;
+                }
+                while (pos > 1 && prior(tail, heap[pos >> 1])) {
+                    const int32_t parent = pos >> 1;
+                    heap[pos] = heap[parent];
+                    pos = parent;
+                }
+                heap[pos] = tail;
+            }
+        }
+        if (stale) continue;
+        --live;
         ++settled_count;
-
-        const SupplyNode& cur    = best[u];
+        const uint32_t pending = entry_count;
         const int64_t  cur_val0  = *reinterpret_cast<const int64_t*>(cur.raw + 0x00);
         const int64_t  cur_val8  = *reinterpret_cast<const int64_t*>(cur.raw + 0x08);
         const int64_t  cur_val10 = *reinterpret_cast<const int64_t*>(cur.raw + 0x10);
@@ -2874,7 +2857,7 @@ void RunSupplyDijkstra(
         const int32_t  u_i32 = static_cast<int32_t>(u);
         const uint32_t h_u   = SupplyMurmur32(static_cast<uint32_t>(u));
 
-        const HubSlot8 hs     = hub_tbl[u];
+        const SupplySlot8 hs     = hub_tbl[u];
         const int32_t hub_idx = (hs.stamp == hgen) ? hs.slot : -1;
         uint8_t* const hub    = (hub_idx >= 0) ? (hubs_base + static_cast<int64_t>(hub_idx) * 0xE8) : nullptr;
 
@@ -2916,31 +2899,14 @@ void RunSupplyDijkstra(
             *reinterpret_cast<int64_t*>(hub + 0x98) = c_term1 + c_term2;
         } else {
             auto* const rh24 = reinterpret_cast<RobinHoodMap24*>(r14_out);
-            bool updated = false;
-            if (rh24->buckets && rh24->mask >= 0) {
-                const int64_t ridx = static_cast<int64_t>(rh24->mask) & static_cast<int64_t>(static_cast<int32_t>(h_u));
-                uint8_t* rb = rh24->buckets + ridx * 0x18;
-                uint8_t rpsl = 1u;
-                if (rb[4] >= rpsl && rb[4] != 0xFFu) {
-                    do {
-                        if (*reinterpret_cast<const int32_t*>(rb + 8) == u_i32) {
-                            *reinterpret_cast<int64_t*>(rb + 0x10) = cur_val0;
-                            updated = true;
-                            break;
-                        }
-                        rb += 0x18;
-                        ++rpsl;
-                    } while (rpsl <= rb[4] && rb[4] != 0xFFu);
-                }
+            TryEmplaceResult result{};
+            const uint64_t value = static_cast<uint64_t>(cur_val0);
+            if (pwc_rec && g_dijk_rh24_fn == &DetourRH24TryEmplace) {
+                RH24Insert<true>(rh24, &result, h_u, &u_i32, &value, &pwc_cap);
+            } else {
+                g_dijk_rh24_fn(rh24, &result, h_u, &u_i32, &value);
             }
-            if (!updated) {
-                TryEmplaceResult rh24_res{};
-                const uint64_t v_u64 = static_cast<uint64_t>(cur_val0);
-                g_dijk_rh24_fn(rh24, &rh24_res, h_u, &u_i32, &v_u64);
-                if (!rh24_res.inserted) {
-                    *reinterpret_cast<int64_t*>(rh24_res.bucket + 0x10) = cur_val0;
-                }
-            }
+            if (!result.inserted) *reinterpret_cast<int64_t*>(result.bucket + 0x10) = cur_val0;
         }
 
         InlineRH12TryEmplace(r14_out + 0x20, h_u, u_i32, static_cast<int32_t>(cur_par));
@@ -2948,21 +2914,6 @@ void RunSupplyDijkstra(
         stamp[u] = tag_settled;
 
         if (g_buckets && g_mask >= 0) {
-            const int64_t g_idx = static_cast<int64_t>(g_mask) & static_cast<int64_t>(static_cast<int32_t>(h_u));
-            const uint8_t* gb   = g_buckets + g_idx * 0x30;
-            uint8_t gpsl = 1u;
-            const uint8_t* found_outer = nullptr;
-            if (gb[4] >= gpsl && gb[4] != 0xFFu) {
-                do {
-                    if (*reinterpret_cast<const int32_t*>(gb + 8) == u_i32) {
-                        if (gb != g_end) found_outer = gb;
-                        break;
-                    }
-                    gb += 0x30;
-                    ++gpsl;
-                } while (gpsl <= gb[4] && gb[4] != 0xFFu);
-            }
-
             if (pwc_rec) pwc_cap.NoteRailLookup(u, found_outer != nullptr);
             if (found_outer) {
                 const int64_t hub_cost_48 = (hub != nullptr) ? *reinterpret_cast<const int64_t*>(hub + 0x48) : 0LL;
@@ -2977,8 +2928,6 @@ void RunSupplyDijkstra(
                 const uint8_t cur_e0   = static_cast<uint8_t>(cur_b1e & 1u);
 
                 for (const uint8_t* edge = ibase; edge < iend; edge += 0xA0) {
-                    _mm_prefetch(reinterpret_cast<const char*>(edge + 0x140), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(edge + 0x1C0), _MM_HINT_T0);
                     if (edge[4] == 0u) continue;
                     const uint16_t v = *reinterpret_cast<const uint16_t*>(edge + 0x92);
                     if (static_cast<int32_t>(v) >= num_provs) continue;
@@ -3013,15 +2962,7 @@ void RunSupplyDijkstra(
                     const uint8_t b6    = (edge[0x99] != 0u || cur_bit6 != 0u) ? 0x40u : 0u;
                     const uint8_t c_b1d = static_cast<uint8_t>((edge[0x96] & 0x1Fu) | b5 | b6 | cur_bit7);
 
-                    const HeapItem16 cand_key = PackHeapKey<IsMode2>(c_val0, cur_val8, c_b1c, c_b1d, cur_e0, v);
-                    const bool v_has_best = (st_v == tag_best);
-                    if (v_has_best && Better16(best_key[v], cand_key)) {
-                        continue;
-                    }
-                    const bool need_heap = !v_has_best || Better16(cand_key, best_key[v]);
-
-                    best_key[v] = cand_key;
-                    SupplyNode& dst = best[v];
+                    SupplyNode& dst = entries[entry_count];
                     *reinterpret_cast<int64_t*>(dst.raw + 0x00)  = c_val0;
                     *reinterpret_cast<int64_t*>(dst.raw + 0x08)  = cur_val8;
                     *reinterpret_cast<int64_t*>(dst.raw + 0x10)  = cur_val10 + hub_cost_48;
@@ -3032,9 +2973,12 @@ void RunSupplyDijkstra(
                     dst.raw[0x1E] = cur_e0;
                     dst.raw[0x1F] = 0u;
 
-                    if (need_heap) {
-                        heap_push_or_decrease(v, cand_key, v_has_best);
-                    }
+                    const SupplyHeapRef next{SupplyRank<IsMode2>(dst), &dst};
+                    if (st_v == tag_best && prior(best[v], next)) continue;
+                    best[v] = next;
+                    ++entry_count;
+                    live += st_v != tag_best;
+                    stamp[v] = tag_best;
                 }
             }
         } else if (pwc_rec) {
@@ -3049,80 +2993,51 @@ void RunSupplyDijkstra(
             if (src_zone >= 0 && total_nav > 0) {
                 if (!naval_csr_ready) {
                     naval_csr_ready = true;
-                    if (sc.EnsureNaval(total_nav) && sc.EnsureRegs(1024)) {
-                        rgen = sc.reg_gen + 1u;
-                        if (rgen == 0u) {
-                            std::memset(sc.reg_stamp, 0, static_cast<size_t>(sc.reg_cap) * sizeof(uint32_t));
-                            rgen = 1u;
-                        }
-                        sc.reg_gen = rgen;
-
-                        uint32_t valid_cnt = 0;
-                        uint32_t used_cnt  = 0;
-                        auto ingest_naval = [&](int32_t nhub_idx) noexcept {
-                            const uint8_t* const nhub = hubs_base + static_cast<int64_t>(nhub_idx) * 0xE8;
-                            const int32_t v_i32 = *reinterpret_cast<const int32_t*>(nhub + 4);
-                            if (static_cast<uint32_t>(v_i32) >= static_cast<uint32_t>(num_provs)) return;
-                            if (stamp[v_i32] == tag_settled) return;
-                            const int16_t dz_raw = arr230[v_i32];
-                            const int16_t dz     = (dz_raw >= 0) ? dz_raw : arr248[v_i32];
-                            if (dz < 0) return;
-                            const uint16_t reg = arr260[static_cast<uint16_t>(dz)];
-                            if (static_cast<int32_t>(reg) >= sc.reg_cap) {
-                                if (!sc.EnsureRegs(static_cast<int32_t>(reg) + 1)) return;
-                            }
-                            const int64_t dcap = static_cast<int64_t>(
-                                static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(nhub + 0x50)) *
-                                static_cast<uint64_t>(naval_mul)) / 100000LL + naval_add;
-                            const int64_t nh48 = *reinterpret_cast<const int64_t*>(nhub + 0x48);
-                            const int16_t dsea = sea_p2i ? sea_p2i[v_i32] : static_cast<int16_t>(-1);
-                            const int32_t dsea32 = static_cast<int32_t>(dsea);
-                            const int32_t drow = (dsea32 >= 0)
-                                ? (dsea32 * sea_width - ((dsea32 * (dsea32 - 1)) >> 1) - dsea32) : 0;
-                            sc.nav_tmp[valid_cnt++] = NavalEntry{
-                                dcap, nh48, drow, static_cast<uint16_t>(v_i32), dz_raw, dsea, reg
-                            };
-                            if (sc.reg_stamp[reg] != rgen) {
-                                sc.reg_stamp[reg] = rgen;
-                                sc.reg_count[reg] = 1u;
-                                sc.used_regs[used_cnt++] = reg;
-                            } else {
-                                ++sc.reg_count[reg];
-                            }
+                    uint32_t valid_cnt = 0;
+                    auto ingest_naval = [&](int32_t nhub_idx) noexcept {
+                        const uint8_t* const nhub = hubs_base + static_cast<int64_t>(nhub_idx) * 0xE8;
+                        const int32_t v_i32 = *reinterpret_cast<const int32_t*>(nhub + 4);
+                        if (static_cast<uint32_t>(v_i32) >= static_cast<uint32_t>(num_provs)) return;
+                        if (stamp[v_i32] == tag_settled) return;
+                        const int16_t dz_raw = arr230[v_i32];
+                        const int16_t dz = dz_raw >= 0 ? dz_raw : arr248[v_i32];
+                        if (dz < 0) return;
+                        const uint16_t v = static_cast<uint16_t>(v_i32);
+                        const int64_t dcap = static_cast<int64_t>(
+                            static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(nhub + 0x50)) *
+                            static_cast<uint64_t>(naval_mul)) / 100000LL + naval_add;
+                        sc.nav_tmp[valid_cnt++] = NavalEntry{
+                            dcap, *reinterpret_cast<const int64_t*>(nhub + 0x48), sea.Lookup(v), v, dz_raw,
+                            sc.CountDestination(arr260[dz])
                         };
+                    };
 
-                        for (int32_t i = 0; i < nav_cnt1; ++i) [[msvc::forceinline]] ingest_naval(nav_list1[i].second);
-                        for (int32_t i = 0; i < nav_cnt2; ++i) [[msvc::forceinline]] ingest_naval(nav_list2[i]);
+                    for (int32_t i = 0; i < nav_cnt1; ++i) [[msvc::forceinline]] ingest_naval(nav_list1[i].second);
+                    for (int32_t i = 0; i < nav_cnt2; ++i) [[msvc::forceinline]] ingest_naval(nav_list2[i]);
 
-                        uint32_t cursor = 0;
-                        for (uint32_t ui = 0; ui < used_cnt; ++ui) {
-                            const uint16_t reg = sc.used_regs[ui];
-                            sc.reg_begin[reg] = cursor;
-                            sc.reg_end[reg]   = cursor;
-                            cursor += sc.reg_count[reg];
-                        }
-                        for (uint32_t vi = 0; vi < valid_cnt; ++vi) {
-                            const NavalEntry& e = sc.nav_tmp[vi];
-                            sc.nav_csr[sc.reg_end[e.reg]++] = e;
-                        }
+                    uint32_t cursor = 0;
+                    for (uint32_t i = 0; i < sc.region_count; ++i) {
+                        auto& region = sc.regions[i];
+                        region.begin = cursor;
+                        cursor += region.end;
+                        region.end = region.begin;
+                    }
+                    for (uint32_t i = 0; i < valid_cnt; ++i) {
+                        const NavalEntry& e = sc.nav_tmp[i];
+                        sc.nav_csr[sc.regions[e.region_slot].end++] = e;
                     }
                 }
 
-                const uint16_t src_region = arr260[static_cast<uint16_t>(src_zone)];
-                if (rgen != 0u && static_cast<int32_t>(src_region) < sc.reg_cap && sc.reg_stamp[src_region] == rgen) {
-                    const uint32_t b_beg = sc.reg_begin[src_region];
-                    uint32_t       b_end = sc.reg_end[src_region];
+                if (const auto* region = sc.FindRegion(arr260[src_zone])) {
                     const int64_t src_cap = static_cast<int64_t>(
                         static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(hub + 0x50)) *
                         static_cast<uint64_t>(naval_mul)) / 100000LL + naval_add;
                     const uint8_t src_flag = static_cast<uint8_t>(((cur_b1e & 1u) != 0u) || (src_zone_raw < 0));
                     const uint8_t cand_b1d = static_cast<uint8_t>(cur_b1d | 0x80u);
-                    const int32_t src_sea  = sea_p2i ? static_cast<int32_t>(sea_p2i[u]) : -1;
-                    const int32_t src_row  = (src_sea >= 0)
-                        ? (src_sea * sea_width - ((src_sea * (src_sea - 1)) >> 1) - src_sea) : 0;
+                    const auto src_port = sea.Lookup(u);
 
                     const NavalEntry* const csr = sc.nav_csr;
-                    for (uint32_t ni = b_beg; ni < b_end; ++ni) {
+                    for (uint32_t ni = region->begin; ni < region->end; ++ni) {
                         const NavalEntry& ne = csr[ni];
                         const uint16_t v = ne.v;
                         const uint16_t st_v = stamp[v];
@@ -3138,60 +3053,58 @@ void RunSupplyDijkstra(
                         const uint8_t c_b1e = static_cast<uint8_t>(
                             src_flag | static_cast<uint8_t>((ne.dz_raw < 0) || (src_zone_raw != ne.dz_raw)));
 
-                        const HeapItem16 pre_key = PackHeapKey<IsMode2>(
-                            c_val0, cur_val8, cur_b1c, cand_b1d, c_b1e, v);
-                        const bool v_has_best = (st_v == tag_best);
-                        if (v_has_best && Better16(best_key[v], pre_key)) {
-                            continue;
-                        }
-
-                        uint32_t sea_dist = 0u;
-                        if (u != v) {
-                            const int32_t dst_sea = static_cast<int32_t>(ne.dst_sea);
-                            if (src_sea < 0 || dst_sea < 0 || !sea_mat) {
-                                sea_dist = 0xFFFFu;
-                            } else if (src_sea <= dst_sea) {
-                                sea_dist = sea_mat[src_row + dst_sea];
-                            } else {
-                                sea_dist = sea_mat[ne.dst_row + src_sea];
-                            }
-                        }
-
-                        int64_t c_val8 = cur_val8;
-                        HeapItem16 fin_key = pre_key;
-                        if (sea_dist != 0u) {
-                            c_val8 += static_cast<int64_t>(sea_dist) * 100000LL;
-                            fin_key.lo = PackHeapKeyLo(c_val8, cur_b1c, v);
-                            if (v_has_best && Better16(best_key[v], fin_key)) {
-                                continue;
-                            }
-                        }
-                        const bool need_heap = !v_has_best || Better16(fin_key, best_key[v]);
-
-                        best_key[v] = fin_key;
-                        SupplyNode& dst = best[v];
+                        SupplyNode& dst = entries[entry_count];
                         *reinterpret_cast<int64_t*>(dst.raw + 0x00)  = c_val0;
-                        *reinterpret_cast<int64_t*>(dst.raw + 0x08)  = c_val8;
+                        *reinterpret_cast<int64_t*>(dst.raw + 0x08)  = cur_val8;
                         *reinterpret_cast<int64_t*>(dst.raw + 0x10)  = cur_val10 + ne.nhub_48;
                         *reinterpret_cast<uint16_t*>(dst.raw + 0x18) = v;
                         *reinterpret_cast<uint16_t*>(dst.raw + 0x1A) = u;
                         dst.raw[0x1C] = cur_b1c;
                         dst.raw[0x1D] = cand_b1d;
                         dst.raw[0x1E] = c_b1e;
-                        dst.raw[0x1F] = 0u;
-
-                        if (need_heap) {
-                            heap_push_or_decrease(v, fin_key, v_has_best);
+                        if (!mixed_priority && !c_b1e && (st_v != tag_best || (best[v].node->raw[0x1E] & 1u) ||
+                            *reinterpret_cast<const int64_t*>(best[v].node->raw) < c_val0)) {
+                            mixed_priority = true;
                         }
+                        dst.raw[0x1F] = 0u;
+                        if (st_v == tag_best && better(*best[v].node, dst)) continue;
+
+                        const uint16_t sea_dist = sea.Distance(src_port, ne.port);
+                        if (pwc_rec) pwc_cap.NoteSeaDistance(u, v, sea_dist);
+
+                        if (sea_dist != 0u) {
+                            *reinterpret_cast<int64_t*>(dst.raw + 0x08) += static_cast<int64_t>(sea_dist) * 100000LL;
+                            if (st_v == tag_best && better(*best[v].node, dst)) continue;
+                        }
+                        best[v] = {SupplyRank<IsMode2>(dst), &dst};
+                        ++entry_count;
+                        live += st_v != tag_best;
+                        stamp[v] = tag_best;
                     }
-                    sc.reg_end[src_region] = b_end;
                 }
             }
+        }
+
+        for (uint32_t i = pending; i < entry_count; ++i) {
+            const uint16_t v = *reinterpret_cast<const uint16_t*>(entries[i].raw + 0x18);
+            const SupplyHeapRef entry = best[v];
+            exact &= SupplyRankIsExact(entry.rank);
+            int32_t pos = ++heap_sz;
+            while (pos > 1) {
+                const int32_t parent = pos >> 1;
+                if (exact ? heap[parent].rank < entry.rank : prior(heap[parent], entry)) break;
+                heap[pos] = heap[parent];
+                pos = parent;
+            }
+            heap[pos] = entry;
         }
     }
 
     *reinterpret_cast<int32_t*>(r14_out + 0x144) = settled_count;
-    if (pwc_rec) pwc_cap.Commit(r14_out, r8_graph, r12_sys, settled_count);
+    if (pwc_rec) {
+        const bool mode_dependent = mixed_priority && !(start_node.raw[0x1D] & 0x80u);
+        pwc_cap.Commit(r14_out, r8_graph, r12_sys, settled_count, mode_dependent);
+    }
 }
 
 void __fastcall DetourSupplyDijkstra1(
@@ -3625,43 +3538,24 @@ bool             g_e3_naval_path_opt  = true;
 bool             g_e3_state_trade_opt = true;
 bool             g_e4_naval_opt       = true;
 
-template <typename T>
-struct alignas(64) PaddedAtomicSim {
-    std::atomic<T> val;
-    constexpr explicit PaddedAtomicSim(T init = T{}) noexcept : val(init) {}
-    T load(std::memory_order mo = std::memory_order_seq_cst) const noexcept { return val.load(mo); }
-    T fetch_add(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_add(x, mo); }
-};
-static_assert(sizeof(PaddedAtomicSim<uint64_t>) == 64u, "PaddedAtomicSim must be 64B");
+using eng::telemetry::PaddedAtomic;
 
-PaddedAtomicSim<uint64_t> g_e3_sp_comp_rejects{0};
-PaddedAtomicSim<uint64_t> g_e3_sp_tgt_rejects{0};
-PaddedAtomicSim<uint64_t> g_e3_sp_memo_hits{0};
-PaddedAtomicSim<uint64_t> g_e3_np_pre_rejects{0};
-PaddedAtomicSim<uint64_t> g_e3_sts_fast_hits{0};
-PaddedAtomicSim<uint64_t> g_e4_nav_memo_hits{0};
-PaddedAtomicSim<uint64_t> g_e4_nav_reg_rejects{0};
+PaddedAtomic<uint64_t> g_e3_sp_comp_rejects{0};
+PaddedAtomic<uint64_t> g_e3_sp_tgt_rejects{0};
+PaddedAtomic<uint64_t> g_e3_sp_memo_hits{0};
+PaddedAtomic<uint64_t> g_e3_np_pre_rejects{0};
+PaddedAtomic<uint64_t> g_e3_sts_fast_hits{0};
+PaddedAtomic<uint64_t> g_e4_nav_memo_hits{0};
+PaddedAtomic<uint64_t> g_e4_nav_reg_rejects{0};
 
 __forceinline void IncE3SpCompRejects() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_e3_sp_comp_rejects.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_e3_sp_comp_rejects.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<64u>(g_e3_sp_comp_rejects, t_cnt);
 }
 
 __forceinline void IncE3SpTgtRejects() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_e3_sp_tgt_rejects.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_e3_sp_tgt_rejects.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<64u>(g_e3_sp_tgt_rejects, t_cnt);
 }
 
 __forceinline void IncE3NpPreRejects() noexcept {
@@ -5821,8 +5715,6 @@ uintptr_t              g_jit_host_lo          = 0;
 uintptr_t              g_jit_host_hi          = 0;
 bool                   g_formula_jit_hooked   = false;
 
-constexpr size_t kFormulaJitSlots = 4096u;
-constexpr size_t kFormulaJitMask  = kFormulaJitSlots - 1u;
 constexpr uint32_t kFormulaJitHotThresh = 16u;
 
 inline bool IsPointerOnCurrentStack(uintptr_t p) noexcept {
@@ -5834,26 +5726,6 @@ inline bool IsPointerOnCurrentStack(uintptr_t p) noexcept {
 inline uint64_t MixJitFp64(uint64_t h, uint64_t v) noexcept {
     h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
     return h;
-}
-
-inline uint64_t FingerprintFormulaNodes(const uint8_t* const* node_arr, int32_t ncount) noexcept {
-    uint64_t h = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(ncount);
-    for (int32_t i = 0; i < ncount; ++i) {
-        const uint8_t* node = node_arr[i];
-        const uintptr_t np = reinterpret_cast<uintptr_t>(node);
-        h = MixJitFp64(h, np);
-        if (np < 0x10000ULL) return 0ULL;
-        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(node);
-        h = MixJitFp64(h, vt);
-        const uint8_t* mul_sv = node + 0x58;
-        const uint8_t* add_sv = node + 0x128;
-        const uint64_t flags_tag = (static_cast<uint64_t>(mul_sv[9] != 0u) << 1) |
-                                   static_cast<uint64_t>(add_sv[9] != 0u);
-        h = MixJitFp64(h, flags_tag);
-        if (mul_sv[9] != 0u) h = MixJitFp64(h, static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(mul_sv + 0x40)));
-        if (add_sv[9] != 0u) h = MixJitFp64(h, static_cast<uint64_t>(*reinterpret_cast<const int64_t*>(add_sv + 0x40)));
-    }
-    return h ? h : 1ULL;
 }
 
 inline uint64_t FingerprintBoolChildren(const uint8_t* const* arr, int32_t count) noexcept {
@@ -5868,165 +5740,55 @@ inline uint64_t FingerprintBoolChildren(const uint8_t* const* arr, int32_t count
     return h ? h : 1ULL;
 }
 
-struct FormulaJitSlot {
-    std::atomic<uintptr_t>           jit_fn{0};
-    uintptr_t                        formula_ptr = 0;
-    int64_t                          base_val    = 0;
-    uintptr_t                        nodes_ptr   = 0;
-    uint64_t                         nodes_fp    = 0;
-    int32_t                          node_count  = 0;
-    uint32_t                         pad_        = 0;
-    ckit::dbsp::ClosedSourceIvmGuard nodes_guard{};
+struct FormulaLayout {
+    static __forceinline int64_t Base(const uint8_t* f) noexcept {
+        return *reinterpret_cast<const int64_t*>(f + 0x18);
+    }
+    static __forceinline uintptr_t Nodes(const uint8_t* f) noexcept {
+        return *reinterpret_cast<const uintptr_t*>(f + 0x20);
+    }
+    static __forceinline int32_t Count(const uint8_t* f) noexcept {
+        return *reinterpret_cast<const int32_t*>(f + 0x2C);
+    }
+    static __forceinline bool ValidAddress(uintptr_t p) noexcept { return p >= 0x10000u; }
+    static __forceinline uintptr_t Trigger(const uint8_t* node) noexcept {
+        const auto vt = *reinterpret_cast<const uintptr_t*>(node);
+        return ValidAddress(vt) ? *reinterpret_cast<const uintptr_t*>(vt + 0x18) : 0u;
+    }
+    static bool ValidTrigger(uintptr_t fn) noexcept {
+        return ValidAddress(fn) && (g_jit_host_hi <= g_jit_host_lo ||
+               (fn >= g_jit_host_lo && fn < g_jit_host_hi));
+    }
+    static __forceinline const uint8_t* Multiplier(const uint8_t* node) noexcept { return node + 0x58; }
+    static __forceinline const uint8_t* Addend(const uint8_t* node) noexcept { return node + 0x128; }
+    static __forceinline bool IsConstant(const uint8_t* sv) noexcept { return sv[9] != 0; }
+    static __forceinline int64_t Constant(const uint8_t* sv) noexcept {
+        return *reinterpret_cast<const int64_t*>(sv + 0x40);
+    }
+    static void BindRuntime(ckit::jit::FormulaDesc& desc) noexcept {
+        desc.scope_guard_ctor = g_jit_guard_ctor;
+        desc.scope_guard_dtor = g_jit_guard_dtor;
+        desc.eval_sv_fn = g_jit_eval_sv_fn;
+    }
 };
 
-alignas(64) FormulaJitSlot        g_formula_jit_cache[kFormulaJitSlots]{};
-alignas(64) std::atomic<uint16_t> g_formula_hot_cnt[kFormulaJitSlots]{};
-SRWLOCK                           g_formula_jit_lock = SRWLOCK_INIT;
-std::atomic<uint64_t>             g_formula_jit_compiled{0};
-
-inline size_t HashFormulaPtr(uintptr_t p) noexcept {
-    return static_cast<size_t>(((p >> 4) * 0x9E3779B97F4A7C15ULL) >> 52) & kFormulaJitMask;
-}
-
-__declspec(noinline)
-int64_t* __fastcall SvFormulaJitCold(const void* formula, int64_t* out_val, void* scope_ctx, size_t slot_idx) {
-    if (g_formula_hot_cnt[slot_idx].load(std::memory_order_relaxed) < kFormulaJitHotThresh) {
-        const uint16_t hits = g_formula_hot_cnt[slot_idx].fetch_add(1u, std::memory_order_relaxed) + 1u;
-        if (hits == kFormulaJitHotThresh) {
-            AcquireSRWLockExclusive(&g_formula_jit_lock);
-            FormulaJitSlot& sl = g_formula_jit_cache[slot_idx];
-            if (sl.jit_fn.load(std::memory_order_relaxed) == 0u) {
-                const auto* f = reinterpret_cast<const uint8_t*>(formula);
-                const int64_t   base_val = *reinterpret_cast<const int64_t*>(f + 0x18);
-                const uintptr_t nodes_p  = *reinterpret_cast<const uintptr_t*>(f + 0x20);
-                const int32_t   ncount   = *reinterpret_cast<const int32_t*>(f + 0x2C);
-
-                bool ok = (ncount >= 0 && ncount <= 64);
-                ckit::jit::FormulaNodeDesc nodes_desc[64]{};
-                if (ok && ncount > 0) {
-                    if (nodes_p < 0x10000ULL) {
-                        ok = false;
-                    } else {
-                        const auto* const* node_arr = reinterpret_cast<const uint8_t* const*>(nodes_p);
-                        for (int32_t i = 0; i < ncount; ++i) {
-                            const uint8_t* node = node_arr[i];
-                            if (reinterpret_cast<uintptr_t>(node) < 0x10000ULL) { ok = false; break; }
-                            const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(node);
-                            if (vtbl < 0x10000ULL) { ok = false; break; }
-                            const uintptr_t trig = *reinterpret_cast<const uintptr_t*>(vtbl + 0x18);
-                            if (trig < 0x10000ULL) { ok = false; break; }
-                            if (g_jit_host_hi > g_jit_host_lo &&
-                                (trig < g_jit_host_lo || trig >= g_jit_host_hi)) {
-                                ok = false;
-                                break;
-                            }
-                            auto& nd = nodes_desc[i];
-                            nd.node_ptr   = reinterpret_cast<uintptr_t>(node);
-                            nd.trigger_fn = trig;
-
-                            const uint8_t* mul_sv = node + 0x58;
-                            if (mul_sv[9] != 0u) {
-                                nd.mul_is_const = true;
-                                nd.mul_const    = *reinterpret_cast<const int64_t*>(mul_sv + 0x40);
-                            } else {
-                                nd.mul_is_const = false;
-                                nd.mul_sv_ptr   = reinterpret_cast<uintptr_t>(mul_sv);
-                            }
-
-                            const uint8_t* add_sv = node + 0x128;
-                            if (add_sv[9] != 0u) {
-                                nd.add_is_const = true;
-                                nd.add_const    = *reinterpret_cast<const int64_t*>(add_sv + 0x40);
-                            } else {
-                                nd.add_is_const = false;
-                                nd.add_sv_ptr   = reinterpret_cast<uintptr_t>(add_sv);
-                            }
-                        }
-                    }
-                }
-
-                uintptr_t compiled_fn = 1u;
-                if (ok) {
-                    const uint64_t nfp = (ncount > 0)
-                        ? FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)
-                        : 1ULL;
-                    ckit::jit::FormulaDesc fdesc{};
-                    fdesc.base_val         = base_val;
-                    fdesc.scope_guard_ctor = g_jit_guard_ctor;
-                    fdesc.scope_guard_dtor = g_jit_guard_dtor;
-                    fdesc.eval_sv_fn       = g_jit_eval_sv_fn;
-                    fdesc.nodes            = (ncount > 0) ? nodes_desc : nullptr;
-                    fdesc.node_count       = static_cast<uint32_t>(ncount);
-                    if (nfp != 0ULL) {
-                        if (auto fn = ckit::jit::CompileFormulaToX64(fdesc)) {
-                            compiled_fn = reinterpret_cast<uintptr_t>(fn);
-                            sl.formula_ptr = reinterpret_cast<uintptr_t>(formula);
-                            sl.base_val    = base_val;
-                            sl.nodes_ptr   = nodes_p;
-                            sl.nodes_fp    = nfp;
-                            sl.node_count  = ncount;
-                            sl.nodes_guard.Capture(reinterpret_cast<const void*>(nodes_p),
-                                                   static_cast<uint32_t>(ncount),
-                                                   sizeof(void*),
-                                                   static_cast<uint32_t>(ncount));
-                            g_formula_jit_compiled.fetch_add(1u, std::memory_order_relaxed);
-                        }
-                    }
-                }
-                sl.jit_fn.store(compiled_fn, std::memory_order_release);
-            }
-            ReleaseSRWLockExclusive(&g_formula_jit_lock);
-
-            const auto* f = reinterpret_cast<const uint8_t*>(formula);
-            const uintptr_t fp = reinterpret_cast<uintptr_t>(formula);
-            const int32_t ncount = *reinterpret_cast<const int32_t*>(f + 0x2C);
-            const uintptr_t nodes_p = *reinterpret_cast<const uintptr_t*>(f + 0x20);
-            const FormulaJitSlot& sl_now = g_formula_jit_cache[slot_idx];
-            const uintptr_t fn_now = sl_now.jit_fn.load(std::memory_order_acquire);
-            if (fn_now > 1u &&
-                sl_now.formula_ptr == fp &&
-                sl_now.node_count == ncount &&
-                sl_now.base_val == *reinterpret_cast<const int64_t*>(f + 0x18) &&
-                sl_now.nodes_ptr == nodes_p &&
-                (ncount == 0 || (nodes_p >= 0x10000ULL &&
-                 sl_now.nodes_fp == FingerprintFormulaNodes(reinterpret_cast<const uint8_t* const*>(nodes_p), ncount)))) {
-                return reinterpret_cast<ckit::jit::JitFormulaFn>(fn_now)(formula, out_val, scope_ctx);
-            }
-        }
-    }
-    return g_orig_sv_formula_eval(reinterpret_cast<const uint8_t*>(formula), out_val, scope_ctx);
-}
+constexpr int32_t kFormulaMaxNodes = 64;
+ckit::jit::FormulaJitCache<FormulaLayout, 12, kFormulaJitHotThresh, kFormulaMaxNodes> g_formula_jit_cache{};
 
 int64_t* __fastcall DetourSvFormulaEval(const void* formula, int64_t* out_val, void* scope_ctx) {
     const auto* f = reinterpret_cast<const uint8_t*>(formula);
-    const int32_t ncount = *reinterpret_cast<const int32_t*>(f + 0x2C);
+    const int32_t ncount = FormulaLayout::Count(f);
     if (ncount == 0) {
-        *out_val = *reinterpret_cast<const int64_t*>(f + 0x18);
+        *out_val = FormulaLayout::Base(f);
         return out_val;
     }
     const uintptr_t fp = reinterpret_cast<uintptr_t>(formula);
-    if (IsPointerOnCurrentStack(fp) || hoi4_accel::IsInMetaEvalScope() ||
-        (g_session_bus.read_epoch() & 1ULL) != 0ULL) {
-        return g_orig_sv_formula_eval(f, out_val, scope_ctx);
-    }
-    const uintptr_t nodes_p = *reinterpret_cast<const uintptr_t*>(f + 0x20);
-    const size_t idx = HashFormulaPtr(fp);
-    const FormulaJitSlot& sl = g_formula_jit_cache[idx];
-    const uintptr_t fn = sl.jit_fn.load(std::memory_order_acquire);
-    if (fn > 1u &&
-        sl.formula_ptr == fp &&
-        sl.node_count == ncount &&
-        sl.base_val == *reinterpret_cast<const int64_t*>(f + 0x18) &&
-        sl.nodes_ptr == nodes_p &&
-        nodes_p >= 0x10000ULL &&
-        sl.nodes_guard.Matches(reinterpret_cast<const void*>(nodes_p),
-                               static_cast<uint32_t>(ncount),
-                               sizeof(void*),
-                               static_cast<uint32_t>(ncount))) {
-        return reinterpret_cast<ckit::jit::JitFormulaFn>(fn)(formula, out_val, scope_ctx);
-    }
-    if (fn == 0u) {
-        return SvFormulaJitCold(formula, out_val, scope_ctx, idx);
+    const auto epoch = g_session_bus.read_epoch();
+    if (ncount > 0 && ncount <= kFormulaMaxNodes && !IsPointerOnCurrentStack(fp) &&
+        !hoi4_accel::IsInMetaEvalScope() && (epoch & 1ULL) == 0ULL) {
+        if (auto fn = g_formula_jit_cache.Lookup(f, ncount, g_session_bus, epoch)) {
+            return fn(formula, out_val, scope_ctx);
+        }
     }
     return g_orig_sv_formula_eval(f, out_val, scope_ctx);
 }
@@ -6299,8 +6061,6 @@ const void* __fastcall DetourGetTokenString(int32_t idx) noexcept {
     return g_orig_get_token_str(idx);
 }
 
-thread_local algo::TlsHashedStrIndex t_hashed_str_idx{};
-
 void* __fastcall DetourFindByHashedString(const uint8_t* vals_arr,
                                           const uint8_t* needle,
                                           const uint8_t* keys_arr) noexcept {
@@ -6309,12 +6069,7 @@ void* __fastcall DetourFindByHashedString(const uint8_t* vals_arr,
     if (n <= 0) return vals[0];
 
     const uint8_t* const keys = *reinterpret_cast<const uint8_t* const*>(keys_arr);
-    const int32_t keys_cap    = *reinterpret_cast<const int32_t*>(keys_arr + 0x08);
-    const uint32_t nhash      = *reinterpret_cast<const uint32_t*>(needle + 0x20);
-    const uint64_t nlen       = *reinterpret_cast<const uint64_t*>(needle + 0x10);
-    const char* const nstr    = algo::TlsHashedStrIndex::KeyData(needle);
-
-    const int32_t idx = t_hashed_str_idx.Find(keys, n, nhash, nlen, nstr, g_session_bus.read_epoch(), keys_cap);
+    const int32_t idx = algo::TlsHashedStrIndex::FindLiveRecord(keys, n, needle);
     return (idx >= 0) ? vals[static_cast<size_t>(idx) + 1u] : vals[0];
 }
 
@@ -6583,6 +6338,34 @@ void CallOrigStateSetCtrl(void* raw) {
 void __fastcall DetourStateSetCtrl(void* state, uint32_t new_ctrl_tag, uint8_t update_provs, uint8_t flag) {
     StateSetCtrlArgs args{ state, new_ctrl_tag, update_provs, flag };
     RunWithCollapseTheatreBundle(&CallOrigStateSetCtrl, &args);
+}
+
+bool InstallAreaBatch(uintptr_t host_base) {
+    const auto& s = hoi4_sigs::g_sigs;
+    auto add = [host_base](const char* name, uint32_t rva, uint8_t len, auto detour, auto& original) {
+        if (!rva || len < 5) return false;
+        const uintptr_t addr = host_base + rva;
+        const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
+        void* orig = nullptr;
+        if (!eng::patch::InstallInlineAuto(name, addr, len, abs_len ? abs_len : 14,
+                                           reinterpret_cast<void*>(detour), &orig)) return false;
+        original = reinterpret_cast<decltype(detour)>(orig);
+        return true;
+    };
+    if (!add("HOI4_EnemiesRebuildDirty", s.rva_enemies_rebuild_dty, s.near_enemies_rebuild_dty,
+             &DetourEnemiesRebuildDirty, g_orig_enemies_rebuild_dty) ||
+        !add("HOI4_PeaceApplyTreaty", s.rva_peace_apply_treaty, s.near_peace_apply_treaty,
+             &DetourPeaceApplyTreaty, g_orig_peace_apply_treaty) ||
+        !add("HOI4_PeaceOnActions", s.rva_peace_on_actions, s.near_peace_on_actions,
+             &DetourPeaceOnActions, g_orig_peace_on_actions) ||
+        !add("HOI4_PeaceReturnOcc", s.rva_peace_return_occ, s.near_peace_return_occ,
+             &DetourPeaceReturnOcc, g_orig_peace_return_occ) ||
+        !add("HOI4_StateReturnOcc", s.rva_state_return_occ, s.near_state_return_occ,
+             &DetourStateReturnOcc, g_orig_state_return_occ) ||
+        !add("HOI4_StateSetCtrl", s.rva_state_set_ctrl, s.near_state_set_ctrl,
+             &DetourStateSetCtrl, g_orig_state_set_ctrl)) return false;
+    g_wave15_hooked += 6u;
+    return true;
 }
 
 void __fastcall DetourEnemiesRegisterProvinces(void* area_mgr_raw) {
@@ -6981,13 +6764,7 @@ alignas(64) std::atomic<uint64_t> g_e4_d2_lut_hits{0};
 
 __forceinline void IncD2LutHitBatched() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_e4_d2_lut_hits.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 257u) {
-        g_e4_d2_lut_hits.fetch_add(256u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<256u>(g_e4_d2_lut_hits, t_cnt);
 }
 
 __forceinline int64_t LookupMapDistD2Exact(int32_t d2) noexcept {
@@ -8073,41 +7850,11 @@ void* __fastcall DetourStringHashMapFind(const uint8_t* map, const uint8_t* key_
     if (hoi4_accel::TryFastStrHashMapFind(map, key_str, &cached_res)) {
         return cached_res;
     }
-    const uint64_t key_len = *reinterpret_cast<const uint64_t*>(key_str + 0x10);
-    const uint64_t key_cap = *reinterpret_cast<const uint64_t*>(key_str + 0x18);
-    const char* const kptr = (key_cap > 0xFu)
-        ? *reinterpret_cast<const char* const*>(key_str)
-        : reinterpret_cast<const char*>(key_str);
-
-    uint32_t h = 0u;
-    const char* p = kptr;
-    for (;;) {
-        const uint8_t ch = static_cast<uint8_t>(*p++);
-        if (ch == 0u) break;
-        h = static_cast<uint32_t>(static_cast<int32_t>(h) + static_cast<int32_t>(static_cast<int8_t>(ch))) * 0x3Du;
-    }
-
+    const auto key = algo::ResolvePdxSsoView(key_str);
+    const uint32_t h = algo::Hash61Exact(key.ptr);
     const uint32_t cap = *reinterpret_cast<const uint32_t*>(map + 4);
-    const uint32_t bidx = ((cap & (cap - 1u)) == 0u) ? (h & (cap - 1u)) : (h % cap);
     const uint8_t* const* const buckets = *reinterpret_cast<const uint8_t* const* const*>(map + 8);
-    const uint8_t* node = buckets[bidx];
-    while (node) {
-        uint8_t* const val = *reinterpret_cast<uint8_t* const*>(node);
-        const uint8_t* const s = val + 0x10;
-        const uint64_t slen = *reinterpret_cast<const uint64_t*>(s + 0x10);
-        if (slen == key_len) {
-            if (key_len == 0u) return val;
-            const uint64_t scap = *reinterpret_cast<const uint64_t*>(s + 0x18);
-            const char* const sptr = (scap > 0xFu)
-                ? *reinterpret_cast<const char* const*>(s)
-                : reinterpret_cast<const char*>(s);
-            if (FastMemEq(sptr, kptr, static_cast<size_t>(key_len))) {
-                return val;
-            }
-        }
-        node = *reinterpret_cast<const uint8_t* const*>(node + 8);
-    }
-    return nullptr;
+    return algo::FindChainedSsoByHash<8, 0x10>(buckets, cap, h, key);
 }
 
 uint32_t g_wave22_hooked = 0;
@@ -8539,50 +8286,14 @@ __forceinline bool RailHeapHigher(const RailHeapNode32& a, const RailHeapNode32&
     return a.prov < b.prov;
 }
 
+using RailCapacityHeap = eng::algo::RightTieBinaryHeap<RailHeapNode32, RailHeapHigher>;
+
 __forceinline void RailHeapPush(std::vector<RailHeapNode32>& h, const RailHeapNode32& item) noexcept {
-    size_t idx = h.size();
-    h.push_back(item);
-    RailHeapNode32* const data = h.data();
-    while (idx > 0u) {
-        const size_t parent = (idx - 1u) >> 1;
-        if (RailHeapHigher(data[parent], item)) break;
-        data[idx] = data[parent];
-        idx = parent;
-    }
-    data[idx] = item;
+    RailCapacityHeap::PushHole(h, item);
 }
 
 __forceinline RailHeapNode32 RailHeapPop(std::vector<RailHeapNode32>& h) noexcept {
-    RailHeapNode32* const data = h.data();
-    const RailHeapNode32 top = data[0];
-    const size_t last = h.size() - 1u;
-    if (last == 0u) {
-        h.pop_back();
-        return top;
-    }
-    const RailHeapNode32 tail = data[last];
-    h.pop_back();
-
-    size_t hole = 0u;
-    for (;;) {
-        const size_t left = (hole << 1) + 1u;
-        if (left >= last) break;
-        const size_t right = left + 1u;
-        if (right < last) {
-            if (RailHeapHigher(tail, data[left]) && RailHeapHigher(tail, data[right])) break;
-            const size_t best = RailHeapHigher(data[left], data[right]) ? left : right;
-            data[hole] = data[best];
-            hole = best;
-        } else {
-            if (!RailHeapHigher(tail, data[left])) {
-                data[hole] = data[left];
-                hole = left;
-            }
-            break;
-        }
-    }
-    data[hole] = tail;
-    return top;
+    return RailCapacityHeap::PopHole(h);
 }
 
 struct RailDijkstraTls {
@@ -9595,17 +9306,7 @@ void OnSessionReadOnlyReset() noexcept {
     hoi4_accel::OnJzmcSessionReset();
     hoi4_accel::OnUnitAiSessionReset();
     hoi4_accel::OnRenderAccelSessionReset();
-    AcquireSRWLockExclusive(&g_formula_jit_lock);
-    for (size_t i = 0u; i < kFormulaJitSlots; ++i) {
-        g_formula_jit_cache[i].jit_fn.store(0u, std::memory_order_release);
-        g_formula_jit_cache[i].formula_ptr = 0u;
-        g_formula_jit_cache[i].base_val    = 0;
-        g_formula_jit_cache[i].nodes_ptr   = 0u;
-        g_formula_jit_cache[i].nodes_fp    = 0u;
-        g_formula_jit_cache[i].node_count  = 0;
-        g_formula_hot_cnt[i].store(0u, std::memory_order_relaxed);
-    }
-    ReleaseSRWLockExclusive(&g_formula_jit_lock);
+    g_formula_jit_cache.Reset();
     while (g_mod_flags_reset_lock.test_and_set(std::memory_order_acquire)) {
         _mm_pause();
     }
@@ -11363,49 +11064,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     }
 
     if (cfg.peace_and_area_accel) {
-        bool rebuild_hooked = false;
-        if (s.rva_enemies_rebuild_dty && s.near_enemies_rebuild_dty >= 5) {
-            const uintptr_t addr = host_base + s.rva_enemies_rebuild_dty;
-            const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
-            void* orig = nullptr;
-            if (eng::patch::InstallInlineAuto("HOI4_EnemiesRebuildDirty", addr, s.near_enemies_rebuild_dty,
-                                              abs_len ? abs_len : 14,
-                                              reinterpret_cast<void*>(&DetourEnemiesRebuildDirty), &orig)) {
-                g_orig_enemies_rebuild_dty = reinterpret_cast<FnEnemiesRebuildDirty>(orig);
-                rebuild_hooked = true;
-                ++g_wave15_hooked;
-                any = true;
-            }
-        }
-        if (rebuild_hooked) {
-            auto hook_w15 = [&](const char* nm, uint32_t rva, uint8_t nlen, void* detour, void** orig_out) {
-                if (!rva || nlen < 5) return;
-                const uintptr_t addr = host_base + rva;
-                const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
-                void* orig = nullptr;
-                if (eng::patch::InstallInlineAuto(nm, addr, nlen, abs_len ? abs_len : 14, detour, &orig)) {
-                    *orig_out = orig;
-                    ++g_wave15_hooked;
-                    any = true;
-                }
-            };
-            hook_w15("HOI4_PeaceApplyTreaty", s.rva_peace_apply_treaty, s.near_peace_apply_treaty,
-                     reinterpret_cast<void*>(&DetourPeaceApplyTreaty),
-                     reinterpret_cast<void**>(&g_orig_peace_apply_treaty));
-            hook_w15("HOI4_PeaceOnActions", s.rva_peace_on_actions, s.near_peace_on_actions,
-                     reinterpret_cast<void*>(&DetourPeaceOnActions),
-                     reinterpret_cast<void**>(&g_orig_peace_on_actions));
-            hook_w15("HOI4_PeaceReturnOcc", s.rva_peace_return_occ, s.near_peace_return_occ,
-                     reinterpret_cast<void*>(&DetourPeaceReturnOcc),
-                     reinterpret_cast<void**>(&g_orig_peace_return_occ));
-            hook_w15("HOI4_StateReturnOcc", s.rva_state_return_occ, s.near_state_return_occ,
-                     reinterpret_cast<void*>(&DetourStateReturnOcc),
-                     reinterpret_cast<void**>(&g_orig_state_return_occ));
-            hook_w15("HOI4_StateSetCtrl", s.rva_state_set_ctrl, s.near_state_set_ctrl,
-                     reinterpret_cast<void*>(&DetourStateSetCtrl),
-                     reinterpret_cast<void**>(&g_orig_state_set_ctrl));
-        }
-
         if (s.rva_enemies_reg_provs && s.near_enemies_reg_provs >= 5 && s.rva_arr8_push_back) {
             g_arr8_push_back = reinterpret_cast<FnArr8PushBack>(host_base + s.rva_arr8_push_back);
             const uintptr_t addr = host_base + s.rva_enemies_reg_provs;
@@ -12090,7 +11748,10 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
             : (s.rva_tag_get_country
                 ? reinterpret_cast<CollapseAccelContext::FnTagGetCountry>(host_base + s.rva_tag_get_country)
                 : nullptr);
-        cctx.pre_theatre_flush_fn = &FlushDeferredEnemiesAreaNow;
+        if (cfg.theatre_bundle && cfg.peace_and_area_accel) {
+            cctx.install_area_batch   = &InstallAreaBatch;
+            cctx.pre_theatre_flush_fn = &FlushDeferredEnemiesAreaNow;
+        }
         cctx.off_gs_tag_to_idx    = g_off_gs_tag_to_idx;
         cctx.main_thread_id       = GetCurrentThreadId();
         if (InitCollapseAccel(host_base, cctx)) {
@@ -12105,8 +11766,6 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
         pwch_ctx.arr4_resize_fn                = g_orig_arr4_resize
             ? reinterpret_cast<hoi4_accel::SupplyPwchContext::FnArr4Resize>(&DetourArr4Resize)
             : nullptr;
-        pwch_ctx.rh24_emplace_fn               = reinterpret_cast<hoi4_accel::SupplyPwchContext::FnRH24TryEmplace>(g_dijk_rh24_fn);
-        pwch_ctx.rh12_emplace_fn               = nullptr;
         pwch_ctx.gauss_mul_leaf_fn             = (g_gauss_a_ptr && g_gauss_b_ptr && g_gauss_c_ptr)
             ? reinterpret_cast<hoi4_accel::SupplyPwchContext::FnGaussMulLeaf>(&DetourGaussMulLeaf)
             : nullptr;
@@ -12189,7 +11848,7 @@ SimAccelStats GetSimAccelStats() {
     st.wave11_hooked       = g_wave11_hooked;
     st.wave12_hooked       = g_wave12_hooked;
     st.formula_jit_hooked  = g_formula_jit_hooked;
-    st.formula_jit_count   = g_formula_jit_compiled.load(std::memory_order_relaxed);
+    st.formula_jit_count   = g_formula_jit_cache.CompiledCount();
     hoi4_accel::KswiJitStats ksw_st{};
     hoi4_accel::GetKswiJitStats(ksw_st);
     st.bool_trig_jit_hooked = g_bool_trig_hooked;
@@ -13370,24 +13029,15 @@ bool RunSimAccelUnitTests() {
             };
             SupplyNode a{}, b{};
             mk_node(a); mk_node(b);
-            const HeapItem16 ka1 = PackHeapKey<false>(
-                *reinterpret_cast<const int64_t*>(a.raw), *reinterpret_cast<const int64_t*>(a.raw + 8),
-                a.raw[0x1C], a.raw[0x1D], a.raw[0x1E], *reinterpret_cast<const uint16_t*>(a.raw + 0x18));
-            const HeapItem16 kb1 = PackHeapKey<false>(
-                *reinterpret_cast<const int64_t*>(b.raw), *reinterpret_cast<const int64_t*>(b.raw + 8),
-                b.raw[0x1C], b.raw[0x1D], b.raw[0x1E], *reinterpret_cast<const uint16_t*>(b.raw + 0x18));
-            if (Better16(ka1, kb1) != SupplyNodePrior(&a, &b)) {
-                printf("[FAIL] W8.2 PackHeapKey<false> mismatch iter=%d\n", iter);
-                return false;
+            if (iter & 1) {
+                *reinterpret_cast<int64_t*>(a.raw) = static_cast<int64_t>(next_rng(rng));
+                *reinterpret_cast<int64_t*>(b.raw) = static_cast<int64_t>(next_rng(rng));
             }
-            const HeapItem16 ka2 = PackHeapKey<true>(
-                *reinterpret_cast<const int64_t*>(a.raw), *reinterpret_cast<const int64_t*>(a.raw + 8),
-                a.raw[0x1C], a.raw[0x1D], a.raw[0x1E], *reinterpret_cast<const uint16_t*>(a.raw + 0x18));
-            const HeapItem16 kb2 = PackHeapKey<true>(
-                *reinterpret_cast<const int64_t*>(b.raw), *reinterpret_cast<const int64_t*>(b.raw + 8),
-                b.raw[0x1C], b.raw[0x1D], b.raw[0x1E], *reinterpret_cast<const uint16_t*>(b.raw + 0x18));
-            if (Better16(ka2, kb2) != SupplyNodePrior2(&a, &b)) {
-                printf("[FAIL] W8.2 PackHeapKey<true> mismatch iter=%d\n", iter);
+            const auto rank_a1 = SupplyRank<false>(a), rank_b1 = SupplyRank<false>(b);
+            const auto rank_a2 = SupplyRank<true>(a), rank_b2 = SupplyRank<true>(b);
+            if ((rank_a1 != rank_b1 && (rank_a1 < rank_b1) != SupplyNodePrior(&a, &b)) ||
+                (rank_a2 != rank_b2 && (rank_a2 < rank_b2) != SupplyNodePrior2(&a, &b))) {
+                printf("[FAIL] Supply rank prefix iter=%d\n", iter);
                 return false;
             }
         }
@@ -13760,11 +13410,59 @@ bool RunSimAccelUnitTests() {
             int32_t a148_ref[16]{}, a148_opt[16]{};
 
             bool dijk_ok = true;
-            for (int run = 0; run < 6 && dijk_ok; ++run) {
+            uint32_t graph_seed = 0x13D1A5u;
+            auto next_graph = [&]() {
+                graph_seed = graph_seed * 1664525u + 1013904223u;
+                return graph_seed >> 8;
+            };
+            constexpr int kRuns = 10 + 2048 * 2;
+            for (int run = 0; run < kRuns && dijk_ok; ++run) {
                 const bool is_mode2 = (run & 1) != 0;
+                constexpr uint16_t regions[] = {10, 1024, UINT16_MAX};
+                arr260_buf[1] = arr260_buf[2] = arr260_buf[4] = regions[(run / 2) % 3];
                 setup_state(r14_ref, hubs_ref, rh24_ref, rh12_ref, a148_ref);
                 setup_state(r14_opt, hubs_opt, rh24_opt, rh12_opt, a148_opt);
+                if (run >= 6 && !is_mode2) {
+                    for (int i = 0; i < 6; ++i) std::memset(inners[i].buckets, 0, sizeof(inners[i].buckets));
+                    if (run == 6) {
+                        for (uint16_t v = 1; v <= 3; ++v)
+                            inners[0].AddEdge(v - 1, v, 500000, 1, 0, 0, 0, nullptr, 0);
+                        for (int i = 1; i <= 2; ++i)
+                            inners[i].AddEdge(0, 4, 500000, 1, 0, 0, 0, nullptr, 0);
+                    } else if (run == 8) {
+                        constexpr uint16_t edges[3][2]{{1, 2}, {4, 3}, {3, 4}};
+                        for (int src = 0; src < 3; ++src)
+                            for (int j = 0; j < 2; ++j)
+                                inners[src].AddEdge(j, edges[src][j], 500000, 1, 0, 0, 0, nullptr, 0);
+                    } else {
+                        constexpr uint16_t dests[]{1, 2, 3, 4, 5, 7, 10, 11};
+                        for (int i = 0; i < 6; ++i) {
+                            for (int j = 0; j < 12; ++j) {
+                                const uint16_t v = dests[next_graph() & 7u];
+                                const int64_t cap = (run & 4) ? 500000LL : (1 + (next_graph() & 7u)) * 100000LL;
+                                const auto hop = static_cast<uint8_t>((run & 8) ? 1 : (next_graph() & 3u));
+                                const bool flag = (next_graph() & 7u) == 0;
+                                inners[i].AddEdge(j, v, cap, hop, static_cast<uint8_t>(j),
+                                    flag, next_graph() & 1u, nullptr, 0);
+                            }
+                        }
+                    }
+                }
+                if (run >= 6 && (run < 10 || (run & 2))) {
+                    *reinterpret_cast<int32_t*>(r14_ref + 0x2CC) = 0;
+                    *reinterpret_cast<int32_t*>(r14_opt + 0x2CC) = 0;
+                }
                 run_vanilla_ref(is_mode2, r14_ref, start_st);
+                if (run >= 6 && run < 10) {
+                    const int expected = run < 8 ? 1 : 2;
+                    bool found = false;
+                    for (int i = 0; i < 64; ++i) {
+                        const uint8_t* row = rh12_ref + 12 * i;
+                        if (row[0] && *reinterpret_cast<const int32_t*>(row + 4) == 4)
+                            found = *reinterpret_cast<const int32_t*>(row + 8) == expected;
+                    }
+                    if (!found) { printf("[FAIL] #13 parent oracle, run=%d\n", run); dijk_ok = false; break; }
+                }
                 if (is_mode2) DetourSupplyDijkstra2(r14_opt, r8_graph, r12_sys, start_st.raw, kProvs);
                 else          DetourSupplyDijkstra1(r14_opt, r8_graph, r12_sys, start_st.raw, kProvs);
 
@@ -13772,7 +13470,8 @@ bool RunSimAccelUnitTests() {
                 const int32_t cnt_opt = *reinterpret_cast<int32_t*>(r14_opt + 0x144);
                 const int32_t a4_ref  = *reinterpret_cast<int32_t*>(r14_ref + 0x154);
                 const int32_t a4_opt  = *reinterpret_cast<int32_t*>(r14_opt + 0x154);
-                if (cnt_ref != cnt_opt || cnt_ref < 8 ||
+                if (cnt_ref != cnt_opt || (run < 6 && cnt_ref < 8) ||
+                    (run >= 6 && run < 10 && cnt_ref != 5) ||
                     a4_ref != a4_opt || std::memcmp(a148_ref, a148_opt, static_cast<size_t>(a4_ref) * 4) != 0 ||
                     std::memcmp(hubs_ref, hubs_opt, kHubs * 0xE8) != 0 ||
                     *reinterpret_cast<int32_t*>(r14_ref + 0x10) != *reinterpret_cast<int32_t*>(r14_opt + 0x10) ||
@@ -13804,6 +13503,7 @@ bool RunSimAccelUnitTests() {
             delete[] r12_sys; delete[] r8_graph; delete[] g_outer;
             delete[] inners; delete[] sea_obj_buf;
             if (!dijk_ok) return false;
+            printf("[PASS] SupplyDijkstra1+2 exact ties, parallel edges and mixed routes (%d comparisons)\n", kRuns);
         }
         {
             Heap32Elem harr[3]{};
@@ -14491,7 +14191,81 @@ bool RunSimAccelUnitTests() {
             return false;
         }
     }
-    printf("[PASS] SimAccel Formula W^X Micro-JIT unit tests (0-node, 4-node mixed const/dynamic/negative, early-zero, PAGE_EXECUTE_READ)\n");
+    {
+        auto f = std::make_unique<uint8_t[]>(0x40);
+        alignas(16) uint8_t storage[5][0x180]{};
+        const uint8_t* nodes[4]{};
+        const auto yes = +[](const void*, void*) -> uint8_t { return 1; };
+        const auto no = +[](const void*, void*) -> uint8_t { return 0; };
+        uintptr_t vt[4]{0, 0, 0, reinterpret_cast<uintptr_t>(yes)};
+        for (unsigned i = 0; i < 5; ++i) {
+            auto* node = storage[i];
+            if (i < 4) nodes[i] = node;
+            *reinterpret_cast<uintptr_t**>(node) = vt;
+            node[0x61] = node[0x131] = 1;
+            *reinterpret_cast<int64_t*>(node + 0x98) = 100000;
+            *reinterpret_cast<int64_t*>(node + 0x168) = i == 4 ? 100 : 1;
+        }
+        *reinterpret_cast<int64_t*>(f.get() + 0x18) = 100000;
+        *reinterpret_cast<const uint8_t***>(f.get() + 0x20) = nodes;
+        *reinterpret_cast<int32_t*>(f.get() + 0x2c) = 4;
+        const auto saved = g_orig_sv_formula_eval;
+        g_orig_sv_formula_eval = +[](const uint8_t*, int64_t* out, void*) -> int64_t* {
+            *out = -1;
+            return out;
+        };
+        auto eval = [&]() {
+            int64_t out = 0;
+            DetourSvFormulaEval(f.get(), &out, nullptr);
+            return out;
+        };
+        for (unsigned i = 0; i < kFormulaJitHotThresh; ++i) eval();
+        bool ok = eval() == 100004;
+        nodes[1] = storage[4];
+        ok &= eval() == -1;
+        nodes[1] = storage[1];
+        *reinterpret_cast<int64_t*>(storage[0] + 0x168) = 100;
+        ok &= eval() == -1;
+        *reinterpret_cast<int64_t*>(storage[0] + 0x168) = 1;
+        storage[2][0x61] = 0;
+        ok &= eval() == -1;
+        storage[2][0x61] = 1;
+        vt[3] = reinterpret_cast<uintptr_t>(no);
+        ok &= eval() == -1;
+        vt[3] = reinterpret_cast<uintptr_t>(yes);
+        ok &= eval() == 100004;
+        OnSessionReadOnlyReset();
+        *reinterpret_cast<int32_t*>(f.get() + 0x2c) = 3;
+        for (unsigned i = 0; i < kFormulaJitHotThresh; ++i) eval();
+        storage[2][0x131] = 0xff;
+        ok &= eval() == 100003;
+        storage[2][0x16f] ^= 0x80;
+        ok &= eval() == -1;
+        storage[2][0x16f] ^= 0x80;
+        storage[2][0x131] = 0;
+        ok &= eval() == -1;
+
+        OnSessionReadOnlyReset();
+        const auto saved_eval_sv = g_jit_eval_sv_fn;
+        g_jit_eval_sv_fn = reinterpret_cast<uintptr_t>(+[](const void* sv, int64_t* out, void*, uint8_t, uint8_t) -> int64_t* {
+            *out = *reinterpret_cast<const int64_t*>(static_cast<const uint8_t*>(sv) + 0x40);
+            return out;
+        });
+        for (unsigned i = 0; i < kFormulaJitHotThresh; ++i) eval();
+        ok &= eval() == 100003;
+        *reinterpret_cast<int64_t*>(storage[2] + 0x168) = -17;
+        ok &= eval() == 99985;
+        storage[2][0x131] = 1;
+        ok &= eval() == -1;
+        g_jit_eval_sv_fn = saved_eval_sv;
+        g_orig_sv_formula_eval = saved;
+        OnSessionReadOnlyReset();
+        if (!ok) {
+            printf("[FAIL] Formula JIT embedded node, trigger or constant mismatch\n");
+            return false;
+        }
+    }
+    printf("[PASS] SimAccel Formula W^X Micro-JIT unit tests (0-node, 4-node mixed const/dynamic/negative, early-zero, PAGE_EXECUTE_READ, mutable nodes, odd constant tail, dynamic slot reuse)\n");
 
     {
         auto ev_t = +[](const void*, void*) -> uint8_t { return 1u; };
@@ -14606,6 +14380,23 @@ bool RunSimAccelUnitTests() {
                 return false;
             }
         }
+
+        ArrHdr mutable_keys{ks, 20, 20};
+        const MsvcHashedStr query = ks[17];
+        const auto lookup = [&]() {
+            return DetourFindByHashedString(reinterpret_cast<const uint8_t*>(&vals_ptr),
+                                            reinterpret_cast<const uint8_t*>(&query),
+                                            reinterpret_cast<const uint8_t*>(&mutable_keys));
+        };
+        const auto saved = ks[7];
+        if (lookup() != vals_buf[18]) return false;
+        ks[7] = query;
+        if (lookup() != vals_buf[8]) {
+            printf("[FAIL] W14.2 in-place insertion lost first occurrence\n");
+            return false;
+        }
+        ks[7] = saved;
+        if (lookup() != vals_buf[18]) return false;
 
         if (DetourFlipDir(0) != 2 || DetourFlipDir(1) != 1 || DetourFlipDir(2) != 0 || DetourFlipDir(99) != 1) {
             printf("[FAIL] W14.3 FlipDir mismatch\n");
@@ -15601,7 +15392,7 @@ bool RunSimAccelUnitTests() {
         }
         for (int i = 0; i < 20; ++i) {
             const uint32_t h = Fnv1a32Exact(names[i], static_cast<int32_t>(std::strlen(names[i])));
-            if (idx_cache.Find(keys_buf, 20, h, std::strlen(names[i]), names[i], 2ULL) != i) {
+            if (idx_cache.FindAppendOnly(keys_buf, 20, h, std::strlen(names[i]), names[i], 2ULL) != i) {
                 printf("[FAIL] TlsHashedStrIndex initial lookup failed at %d\n", i);
                 return false;
             }
@@ -15611,17 +15402,17 @@ bool RunSimAccelUnitTests() {
         const uint32_t h_long = Fnv1a32Exact(long_tok, static_cast<int32_t>(std::strlen(long_tok)));
         make_key(keys_buf + 21 * 40, long_tok, h_long);
         const uint32_t h3 = Fnv1a32Exact(names[3], static_cast<int32_t>(std::strlen(names[3])));
-        if (idx_cache.Find(keys_buf, 22, h3, std::strlen(names[3]), names[3], 2ULL) != 3 ||
-            idx_cache.Find(keys_buf, 22, h_long, std::strlen(long_tok), long_tok, 2ULL) != 21 ||
-            idx_cache.Find(keys_buf, 22, 0x12345678u, 4ULL, "nope", 2ULL) != -1) {
+        if (idx_cache.FindAppendOnly(keys_buf, 22, h3, std::strlen(names[3]), names[3], 2ULL) != 3 ||
+            idx_cache.FindAppendOnly(keys_buf, 22, h_long, std::strlen(long_tok), long_tok, 2ULL) != 21 ||
+            idx_cache.FindAppendOnly(keys_buf, 22, 0x12345678u, 4ULL, "nope", 2ULL) != -1) {
             printf("[FAIL] TlsHashedStrIndex incremental append/first-occurrence check failed\n");
             return false;
         }
         const char* repl_tok = "replaced_token_05";
         const uint32_t h_repl = Fnv1a32Exact(repl_tok, static_cast<int32_t>(std::strlen(repl_tok)));
         make_key(keys_buf + 5 * 40, repl_tok, h_repl);
-        if (idx_cache.Find(keys_buf, 22, h_repl, std::strlen(repl_tok), repl_tok, 4ULL) != 5 ||
-            idx_cache.Find(keys_buf, 22, h_repl, std::strlen(repl_tok), repl_tok, 5ULL) != 5) {
+        if (idx_cache.FindAppendOnly(keys_buf, 22, h_repl, std::strlen(repl_tok), repl_tok, 4ULL) != 5 ||
+            idx_cache.FindAppendOnly(keys_buf, 22, h_repl, std::strlen(repl_tok), repl_tok, 5ULL) != 5) {
             printf("[FAIL] TlsHashedStrIndex epoch rebuild / odd-epoch bypass failed\n");
             return false;
         }
@@ -16531,8 +16322,7 @@ bool RunMpOosRegressionUnitTests() {
         g_session_bus.RegisterReadOnlyCache(&OnSessionReadOnlyReset);
         g_lifecycle_world_resets.store(0u, std::memory_order_relaxed);
 
-        g_formula_jit_cache[7].jit_fn.store(0x12345678ULL, std::memory_order_release);
-        g_formula_hot_cnt[7].store(12u, std::memory_order_relaxed);
+        g_formula_jit_cache.SeedForTest(7, 0x12345678ULL, 12u);
         g_mod_flags[5] = 0x81u;
 
         auto* gs_init = new uint8_t[0x400]{};
@@ -16540,8 +16330,7 @@ bool RunMpOosRegressionUnitTests() {
         *reinterpret_cast<uintptr_t*>(gs_init + g_off_gs_tag_to_idx) = 0x66660000ULL;
         PollGameWorldLifecycle(gs_init);
         const bool init_flush_ok =
-            (g_formula_jit_cache[7].jit_fn.load(std::memory_order_acquire) == 0u) &&
-            (g_formula_hot_cnt[7].load(std::memory_order_relaxed) == 0u) &&
+            g_formula_jit_cache.IsColdForTest(7) &&
             (std::atomic_ref<uint8_t>(g_mod_flags[5]).load(std::memory_order_relaxed) == 0u) &&
             (g_lifecycle_world_resets.load(std::memory_order_relaxed) == 0u);
         delete[] gs_init;

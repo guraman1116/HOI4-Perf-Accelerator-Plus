@@ -221,29 +221,6 @@ void __fastcall DetourInGameIdlerRender(void* idler) {
     g_gov.NotifyRenderCompletedAt(done_ms);
 }
 
-void PaceMainMenuFrame(double target_ms) noexcept {
-    if (target_ms <= 0.0) return;
-    double now_ms = g_gov.NowMs();
-    if (g_last_menu_present_ms > 0.0) {
-        const double elapsed_ms = now_ms - g_last_menu_present_ms;
-        if (elapsed_ms >= 0.0 && elapsed_ms < target_ms) {
-            const double rem_ms = target_ms - elapsed_ms;
-            if (rem_ms > 2.0) {
-                const DWORD sleep_ms = static_cast<DWORD>(rem_ms - 1.5);
-                if (sleep_ms > 0u) {
-                    Sleep(sleep_ms);
-                }
-            }
-            for (;;) {
-                now_ms = g_gov.NowMs();
-                if ((now_ms - g_last_menu_present_ms) >= target_ms) break;
-                _mm_pause();
-            }
-        }
-    }
-    g_last_menu_present_ms = now_ms;
-}
-
 void __fastcall DetourFrontEndIdlerRender(void* idler) {
     g_last_frontend_render_bits.store(DblToBits(g_gov.NowMs()), std::memory_order_relaxed);
     g_orig_frontend_render(idler);
@@ -294,7 +271,7 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
                               (*reinterpret_cast<const uint8_t*>(
                                    reinterpret_cast<const uint8_t*>(d3d_dev) + g_off_present_vsync) != 0u);
         if (!vsync_on) {
-            PaceMainMenuFrame(1000.0 / static_cast<double>(g_cfg.menu_fps_cap));
+            g_gov.PaceMainMenuFrame(1000.0 / static_cast<double>(g_cfg.menu_fps_cap), g_last_menu_present_ms);
         } else {
             g_last_menu_present_ms = 0.0;
         }

@@ -37,10 +37,13 @@ jobs:
         run: python -m pip install --upgrade pip pefile capstone
 
       - name: Configure CMake (MSVC x64 Release)
-        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+        run: cmake -S . -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DPDX_SDK_TESTS=ON
 
       - name: Build hoi4_perf_accel, version.dll & test_hoi4_offline
         run: cmake --build build --config Release -- /m
+
+      - name: Test the four bundled SDKs before packaging
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error -R "^sdk_"
 
       - name: Run Offline Unit & Parity Suite
         run: .\src\build\test_hoi4_offline.exe
@@ -48,23 +51,180 @@ jobs:
       - name: Verify Win7 SP1 x64 Clean Static IAT & Zero-TLS Loader
         run: |
           python tools/audit_pe_imports.py .\src\build\hoi4_perf_accel.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/audit_pe_imports.py .\src\build\version.dll --check-no-tls
 
       - name: Verify 0 Real Non-Stack Aligned SIMD Memory Operands
         run: python tools/audit_simd_alignment.py .\src\build\hoi4_perf_accel.dll
 
-      - name: Package Release Archive, PDB Symbols & SHA256SUMS (Win64)
+      - name: Package verified game files
+        shell: python
+        env:
+          PDX_GAME: hoi4
+        run: |
+          """Portable release packaging step. Tests enforce identical workflow copies."""
+          import base64
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import zipfile
+
+
+          MARKER = "PDX-Release-Input-SHA256:"
+          GAMES = {"eu4": "EU4", "hoi4": "HOI4", "stellaris": "Stellaris"}
+
+
+          def members(game):
+              if game not in GAMES:
+                  raise ValueError("Unknown game")
+              return {
+                  "version.dll": "src/build/version.dll",
+                  f"plugins/{game}_perf_accel.dll": f"src/build/{game}_perf_accel.dll",
+                  f"plugins/{game}_perf_accel.ini": f"config/{game}_perf_accel.ini",
+                  "安装方法.txt": "config/安装方法.txt",
+                  **{name: name for name in ("LICENSE", "README.md", "README_CN.md", "THIRD_PARTY_NOTICES.md")},
+              }
+
+
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          def read_json(data):
+              def unique(pairs):
+                  doc = dict(pairs)
+                  if len(doc) != len(pairs):
+                      raise ValueError("Duplicate JSON key")
+                  return doc
+
+              def invalid(token):
+                  raise ValueError(f"Invalid number {token}")
+              return json.loads(data.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid)
+
+
+          def release_input(game, tag):
+              if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or game not in GAMES:
+                  raise ValueError("Invalid release version or game")
+              return Path(".github/release-inputs") / f"{tag}.json"
+
+
+          def normalize_overrides(doc):
+              """Match exactly the two sets of aliases accepted by the native reader."""
+              doc = doc.copy()
+              if "targets" in doc:
+                  raise ValueError("targets is not a runtime override map")
+              for keys in (("sym_overrides", "symbol_overrides", "symbols"),
+                           ("off_overrides", "offset_overrides", "offsets")):
+                  found = [key for key in keys if key in doc]
+                  if len(found) > 1:
+                      raise ValueError("Conflicting override aliases")
+                  if found:
+                      entries = doc.pop(found[0])
+                      if not isinstance(entries, dict) or any(
+                              isinstance(v, dict) and v.get("status", "VERIFIED") != "VERIFIED" for v in entries.values()):
+                          raise ValueError("Invalid or unreviewed overrides")
+                      doc[keys[0]] = entries
+              return doc
+
+
+          def apply_input(files, game, tag, data, digest):
+              # Only the digest in this annotated tag authorizes these exact, locally
+              # reviewed bytes. No game executable or workstation path is used by CI.
+              if len(data) > 400000 or not digest or sha(data) != digest:
+                  raise ValueError("Release input checksum mismatch")
+              receipt = read_json(data)
+              if (type(receipt["schema"]) is not int or receipt["schema"] != 1
+                      or receipt["game"] != game or receipt["tag"] != tag
+                      or type(receipt["size_of_image"]) is not int or receipt["pe_sha256"] == "0" * 64
+                      or not re.fullmatch("[0-9a-f]{64}", receipt["pe_sha256"])
+                      or not 0 < receipt["size_of_image"] <= 0xffffffff):
+                  raise ValueError("Release input identity mismatch")
+              raw = base64.b64decode(receipt["override_base64"], validate=True)
+              if not 0 < len(raw) <= 262144 or sha(raw) != receipt["override_sha256"]:
+                  raise ValueError("Override digest mismatch")
+              doc = normalize_overrides(read_json(raw))
+              identity = doc.get("pe", doc)
+              size = identity["size_of_image"]
+              if isinstance(size, str):
+                  size = int(size, 16 if size.strip().lower().startswith("0x") else 10)
+              if (doc.get("game", game) != game or doc.get("status", "VERIFIED") != "VERIFIED"
+                      or "profiles" in doc or ("pe" in doc and ("pe_sha256" in doc or "size_of_image" in doc))
+                      or type(size) is not int or size != receipt["size_of_image"] or identity["pe_sha256"].lower() != receipt["pe_sha256"]):
+                  raise ValueError("Override does not match approved game, status or PE")
+              disabled = doc.get("force_disable_subsystems", [])
+              if not isinstance(disabled, list) or any(
+                      not isinstance(s, str) or not s or re.search(r"[\s\x00]", s) for s in disabled):
+                  raise ValueError("Invalid disabled subsystem")
+              if not (disabled or doc.get("sym_overrides") or doc.get("off_overrides")):
+                  raise ValueError("Empty override input")
+              # Git can change line endings between checkouts. Only accept an exact
+              # match to the reviewed INI, restoring CRLF or LF if necessary.
+              ini = f"plugins/{game}_perf_accel.ini"
+              lf = files[ini].replace(b"\r\n", b"\n")
+              files[ini] = next((b for b in (files[ini], lf, lf.replace(b"\n", b"\r\n"))
+                                 if sha(b) == receipt["ini_sha256"]), None)
+              if files[ini] is None:
+                  raise ValueError("Release INI has changed")
+              files[f"plugins/{game}_overrides.json"] = raw
+
+
+          def verify_zip(path, files):
+              with zipfile.ZipFile(path) as zf:
+                  if sorted(zf.namelist()) != sorted(files):
+                      raise ValueError("Unexpected, duplicated or missing archive members")
+                  for name, data in files.items():
+                      if zf.read(name) != data:
+                          raise ValueError(f"Archive content changed for {name}")
+
+
+          def check_payload(files, game):
+              hits = {key for key in GAMES if f"{key}.exe".encode("utf-16-le") in files["version.dll"]}
+              if hits != {game} or not files[f"plugins/{game}_perf_accel.dll"]:
+                  raise ValueError("Invalid loader whitelist or missing runtime")
+              ini = files[f"plugins/{game}_perf_accel.ini"]
+              if ini.startswith(b"\xef\xbb\xbf") or re.search(r"\bwave(?:\s*\d+)?\b", ini.decode("utf-8"), re.I):
+                  raise ValueError("Unapproved INI content")
+
+
+          def package(game, ref):
+              files = {arc: Path(src).read_bytes() for arc, src in members(game).items()}
+              if ref.startswith("refs/tags/v"):
+                  tag = ref.removeprefix("refs/tags/")
+                  path = release_input(game, tag)
+                  version = Path("src/games") / game / ("abi" if game == "eu4" else "") / f"{game}_version.h"
+                  match = re.search(r'^#define\s+' + game.upper() + r'_PERF_VERSION_STR\s+"([^"]+)"',
+                                    version.read_text(encoding="utf-8-sig"), re.M)
+                  if not match or f"v{match[1]}" != tag:
+                      raise ValueError("Tag does not match compiled game version")
+                  def git(*args):
+                      return subprocess.check_output(["git", *args]).strip()
+                  if git("rev-parse", ref + "^{commit}") != git("rev-parse", "HEAD"):
+                      raise ValueError("Tag and checkout disagree")
+                  notes = git("for-each-ref", "--format=%(contents)", ref).decode("utf-8")
+                  markers = [s for s in notes.splitlines() if s.startswith(MARKER)]
+                  if markers or path.exists():
+                      if len(markers) != 1 or not path.is_file() or path.is_symlink():
+                          raise ValueError("Missing or ambiguous release input")
+                      apply_input(files, game, tag, path.read_bytes(), markers[0][len(MARKER):].strip())
+              check_payload(files, game)
+              out = Path("dist") / f"{GAMES[game]}-Perf-Accelerator-win64.zip"
+              out.parent.mkdir(exist_ok=True)
+              with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
+                  for name, content in files.items():
+                      archive.writestr(name, content)
+              verify_zip(out, files)
+              print("Release members:", json.dumps({name: sha(data) for name, data in files.items()}))
+
+
+          if __name__ == "__main__":
+              package(os.environ["PDX_GAME"], os.environ["GITHUB_REF"])
+
+      - name: Package PDB Symbols & SHA256SUMS (Win64)
         shell: pwsh
         run: |
-          $stage = "dist\HOI4-Perf-Accelerator"
-          New-Item -ItemType Directory -Force "$stage\plugins" | Out-Null
-          Copy-Item "src\build\version.dll"               "$stage\version.dll"
-          Copy-Item "src\build\hoi4_perf_accel.dll"       "$stage\plugins\hoi4_perf_accel.dll"
-          Copy-Item "config\hoi4_perf_accel.ini"          "$stage\plugins\hoi4_perf_accel.ini"
-          Copy-Item "config\安装方法.txt"                 "$stage\安装方法.txt"
-          Copy-Item "README.md","README_CN.md","LICENSE"  "$stage\"
-          Compress-Archive -Path "$stage\*" -DestinationPath "dist\HOI4-Perf-Accelerator-win64.zip" -Force
-
           $pdbList = @()
           foreach ($p in @("src\build\hoi4_perf_accel.pdb", "src\build\version.pdb")) {
             if (Test-Path $p) { $pdbList += $p }
@@ -101,7 +261,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           $title = "HOI4 Performance Accelerator $tag"
           $assets = @("dist/HOI4-Perf-Accelerator-win64.zip")
           $notesFile = ".github/RELEASE_NOTES.md"

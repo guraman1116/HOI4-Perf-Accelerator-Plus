@@ -7,12 +7,15 @@
 #include "hoi4_supply_pwch.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
+#include "telemetry.h"
 #include "x64_len_dec.h"
 #include "supply_witness.h"
 #include "mimalloc.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bitset>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -49,8 +52,6 @@ const int64_t*        g_dijk_naval_min        = nullptr;
 SupplyPwchContext::FnDijkCalcHubCost g_fn_calc_hub_cost   = nullptr;
 SupplyPwchContext::FnArr4PushBack    g_fn_arr4_push       = nullptr;
 SupplyPwchContext::FnArr4Resize      g_fn_arr4_resize     = nullptr;
-SupplyPwchContext::FnRH24TryEmplace  g_fn_rh24_emplace    = nullptr;
-SupplyPwchContext::FnRH12TryEmplace  g_fn_rh12_emplace    = nullptr;
 SupplyPwchContext::FnGaussMulLeaf    g_fn_gauss_mul_leaf  = nullptr;
 SupplyPwchContext::FnSparseLookup    g_fn_sparse_lookup   = nullptr;
 SupplyPwchContext::FnScoreEmplace16  g_fn_score_emplace16 = nullptr;
@@ -105,24 +106,12 @@ alignas(64) std::atomic<uint64_t> g_stat_sparse_neg_hits{0u};
 
 __forceinline void IncSparseNegHitBatched() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_stat_sparse_neg_hits.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_stat_sparse_neg_hits.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<64u>(g_stat_sparse_neg_hits, t_cnt);
 }
 
 __forceinline void IncDijkMissBatched() noexcept {
     thread_local uint32_t t_cnt = 0u;
-    const uint32_t n = ++t_cnt;
-    if (n == 1u) {
-        g_stat_dijk_misses.fetch_add(1u, std::memory_order_relaxed);
-    } else if (n >= 65u) {
-        g_stat_dijk_misses.fetch_add(64u, std::memory_order_relaxed);
-        t_cnt = 1u;
-    }
+    eng::telemetry::BumpBatched<64u>(g_stat_dijk_misses, t_cnt);
 }
 
 __forceinline uint32_t SupplyMurmur32(uint32_t x) noexcept {
@@ -167,12 +156,6 @@ struct SupplyScoreItem16 {
     int64_t  v8;
 };
 static_assert(sizeof(SupplyScoreItem16) == 16);
-
-struct TryEmplaceResult {
-    uint8_t* bucket;
-    uint8_t  inserted;
-    uint8_t  pad[7];
-};
 
 using FnPdxAlloc      = void*(__fastcall*)(void* alloc, size_t bytes, size_t align);
 using FnPdxAllocFree  = void(__fastcall*)(void* alloc, void* ptr);
@@ -451,19 +434,39 @@ struct DijkNavalPortStateRec {
     uint16_t reg260;
 };
 
+struct DijkSeaDistance {
+    uint16_t from, to, distance;
+};
+
 struct DijkRailWitnessRec {
     uint16_t prov_u;
     uint16_t pad[3];
     uint64_t ver;
 };
 
-struct DijkRh24SlotRec {
-    uint32_t slot_idx;
+struct DijkRh24Move {
+    int32_t from, to;
+};
+
+struct DijkCommonValue {
     uint32_t hash;
     uint8_t  psl;
-    uint8_t  pad[3];
+    uint8_t  parent_psl;
+    uint16_t slot;
     int32_t  key;
+    int32_t  parent;
+};
+static_assert(sizeof(DijkCommonValue) == 16 && offsetof(DijkCommonValue, key) == 8);
+
+struct DijkRh24SlotRec {
+    uint32_t hash;
+    uint8_t  psl;
+    uint8_t  parent_psl;
+    uint16_t pad;
+    int32_t  key;
+    uint32_t slot_idx;
     int64_t  val;
+    uint64_t parent_kv;
 };
 
 struct DijkRh12SlotRec {
@@ -474,14 +477,24 @@ struct DijkRh12SlotRec {
     int32_t  val;
 };
 
+struct DijkTableLayout {
+    int32_t mask;
+    float max_load;
+    uint8_t max_psl;
+
+    static DijkTableLayout Read(const uint8_t* map) noexcept {
+        return {*reinterpret_cast<const int32_t*>(map + 0x14),
+                *reinterpret_cast<const float*>(map + 0x1C), map[0x18]};
+    }
+    bool operator==(const DijkTableLayout&) const noexcept = default;
+};
+
 struct alignas(64) CountryDijkPwc {
     std::atomic<uint8_t> busy{0u};
     bool                 valid                 = false;
     bool                 is_mode2              = false;
     bool                 any_settled_naval_hub = false;
-    bool                 used_naval_csr        = false;
-    bool                 rh24_direct_ok        = false;
-    bool                 rh12_direct_ok        = false;
+    bool                 mode_dependent        = true;
 
     uint64_t             session_epoch         = 0u;
     uint64_t             full_reset_epoch      = 0u;
@@ -506,6 +519,7 @@ struct alignas(64) CountryDijkPwc {
     std::vector<int32_t>               nav_list2;
     std::vector<DijkNavalHubInputRec>  naval_hub_inputs;
     std::vector<DijkNavalPortStateRec> naval_port_states;
+    std::vector<DijkSeaDistance>       sea_distances;
 
     std::vector<DijkRailWitnessRec>    witness_rail_present;
     std::vector<uint16_t>              witness_rail_absent;
@@ -513,15 +527,16 @@ struct alignas(64) CountryDijkPwc {
     std::vector<uint16_t>              witness_req_nonzero;
 
     int32_t                            settled_count = 0;
-    int32_t                            rh24_mask     = 0;
+    DijkTableLayout                    rh24_layout{};
+    DijkTableLayout                    rh12_layout{};
     int32_t                            rh24_size     = 0;
-    uint8_t                            rh24_max_psl  = 0u;
-    int32_t                            rh12_mask     = 0;
     int32_t                            rh12_size     = 0;
-    uint8_t                            rh12_max_psl  = 0u;
 
     std::vector<int32_t>               arr148_hits;
+    std::vector<DijkRh24Move>          rh24_moves;
     std::vector<DijkHubOutputRec>      hub_outputs;
+    int64_t                            common_value = 0;
+    std::vector<DijkCommonValue>       common_slots;
     std::vector<DijkRh24SlotRec>       rh24_slots;
     std::vector<DijkRh12SlotRec>       rh12_slots;
 };
@@ -562,7 +577,20 @@ struct BusyGuard {
     BusyGuard& operator=(const BusyGuard&) = delete;
 };
 
+struct DijkResultLayout {
+    uintptr_t rh24_buckets, rh12_buckets;
+    DijkTableLayout rh24, rh12;
+
+    static DijkResultLayout Read(const uint8_t* out) noexcept {
+        return { *reinterpret_cast<const uintptr_t*>(out + 0x08),
+                 *reinterpret_cast<const uintptr_t*>(out + 0x28),
+                 DijkTableLayout::Read(out), DijkTableLayout::Read(out + 0x20) };
+    }
+    bool operator==(const DijkResultLayout&) const noexcept = default;
+};
+
 struct TlsDijkCaptureBuf {
+    DijkResultLayout                   initial_layout{};
     uint32_t                           cidx                  = UINT32_MAX;
     bool                               is_mode2              = false;
     bool                               any_settled_naval_hub = false;
@@ -587,11 +615,13 @@ struct TlsDijkCaptureBuf {
     std::vector<DijkHubInputRec>       hub_inputs;
     std::vector<int32_t>               settled_local_hubs;
     std::vector<int32_t>               arr148_hits;
+    std::vector<DijkRh24Move>          rh24_moves;
     std::vector<DijkRailWitnessRec>    witness_rail_present;
     std::vector<uint16_t>              witness_rail_absent;
     std::vector<uint16_t>              witness_req_zero;
     std::vector<uint16_t>              witness_req_nonzero;
     std::vector<uint16_t>              settled_naval_provs;
+    std::vector<DijkSeaDistance>       sea_distances;
 
     std::vector<PairI32>               nav_list1;
     std::vector<int32_t>               nav_list2;
@@ -1508,10 +1538,6 @@ void InstallSupplyPwchHooks(uintptr_t base,
         : (sigs.rva_arr4_push_back ? reinterpret_cast<SupplyPwchContext::FnArr4PushBack>(base + sigs.rva_arr4_push_back) : nullptr);
     g_fn_arr4_resize = ctx.arr4_resize_fn ? ctx.arr4_resize_fn
         : (sigs.rva_arr4_resize ? reinterpret_cast<SupplyPwchContext::FnArr4Resize>(base + sigs.rva_arr4_resize) : nullptr);
-    g_fn_rh24_emplace = ctx.rh24_emplace_fn ? ctx.rh24_emplace_fn
-        : (sigs.rva_rh24_try_emplace ? reinterpret_cast<SupplyPwchContext::FnRH24TryEmplace>(base + sigs.rva_rh24_try_emplace) : nullptr);
-    g_fn_rh12_emplace = ctx.rh12_emplace_fn ? ctx.rh12_emplace_fn
-        : (sigs.rva_rh12_try_emplace ? reinterpret_cast<SupplyPwchContext::FnRH12TryEmplace>(base + sigs.rva_rh12_try_emplace) : nullptr);
     g_fn_gauss_mul_leaf = ctx.gauss_mul_leaf_fn ? ctx.gauss_mul_leaf_fn
         : (sigs.rva_gauss_mul_leaf ? reinterpret_cast<SupplyPwchContext::FnGaussMulLeaf>(base + sigs.rva_gauss_mul_leaf) : nullptr);
     g_fn_sparse_lookup = ctx.sparse_lookup_fn ? ctx.sparse_lookup_fn
@@ -1647,7 +1673,7 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     const uint64_t cur_full = g_supply_full_reset_epoch.load(std::memory_order_acquire);
     if (slot->session_epoch != cur_sess ||
         slot->full_reset_epoch != cur_full ||
-        slot->is_mode2 != is_mode2 ||
+        (slot->mode_dependent && slot->is_mode2 != is_mode2) ||
         slot->num_provs != num_provs ||
         slot->r8_graph != r8_graph) {
         IncDijkMissBatched();
@@ -1800,6 +1826,16 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         }
     }
 
+    if (!slot->sea_distances.empty()) {
+        const DijkSeaTable sea(cur_sea);
+        for (const auto& sample : slot->sea_distances) {
+            if (sea.Distance(sea.Lookup(sample.from), sea.Lookup(sample.to)) != sample.distance) {
+                IncDijkMissBatched();
+                return false;
+            }
+        }
+    }
+
     const uint64_t cur_rail_ep = g_global_rail_epoch.load(std::memory_order_acquire);
     const int32_t  cur_osize   = *reinterpret_cast<const int32_t*>(r8_graph + 0xF8);
     if (slot->saved_global_rail_ep != cur_rail_ep || slot->outer_graph_size != cur_osize) {
@@ -1847,21 +1883,9 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
     }
 
     uint8_t* const rh24_buckets = *reinterpret_cast<uint8_t* const*>(r14_out + 0x08);
-    const int32_t  rh24_mask    = *reinterpret_cast<const int32_t*>(r14_out + 0x14);
-    const uint8_t  rh24_maxp    = r14_out[0x18];
-    const bool     use_rh24_dir = slot->rh24_direct_ok && rh24_buckets != nullptr &&
-                                  rh24_mask == slot->rh24_mask && rh24_maxp == slot->rh24_max_psl;
-    if (!use_rh24_dir && !slot->rh24_slots.empty()) {
-        IncDijkMissBatched();
-        return false;
-    }
-
     uint8_t* const rh12_buckets = *reinterpret_cast<uint8_t* const*>(r14_out + 0x28);
-    const int32_t  rh12_mask    = *reinterpret_cast<const int32_t*>(r14_out + 0x34);
-    const uint8_t  rh12_maxp    = r14_out[0x38];
-    const bool     use_rh12_dir = slot->rh12_direct_ok && rh12_buckets != nullptr &&
-                                  rh12_mask == slot->rh12_mask && rh12_maxp == slot->rh12_max_psl;
-    if (!use_rh12_dir && !slot->rh12_slots.empty()) {
+    if ((slot->rh24_size && (!rh24_buckets || DijkTableLayout::Read(r14_out) != slot->rh24_layout)) ||
+        (slot->rh12_size && (!rh12_buckets || DijkTableLayout::Read(r14_out + 0x20) != slot->rh12_layout))) {
         IncDijkMissBatched();
         return false;
     }
@@ -1887,39 +1911,49 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
         *reinterpret_cast<int64_t*>(h + 0x98) = ho.f98;
     }
 
-    if (use_rh24_dir) {
-        for (const DijkRh24SlotRec& r : slot->rh24_slots) {
-            uint8_t* const b = rh24_buckets + static_cast<int64_t>(r.slot_idx) * 0x18LL;
-            *reinterpret_cast<uint32_t*>(b + 0x00) = r.hash;
-            b[4] = r.psl;
-            *reinterpret_cast<int32_t*>(b + 0x08) = r.key;
-            *reinterpret_cast<int64_t*>(b + 0x10) = r.val;
+    if (slot->rh24_size) {
+        static_assert(offsetof(DijkRh24SlotRec, hash) == 0 && offsetof(DijkRh24SlotRec, psl) == 4 &&
+                      offsetof(DijkRh24SlotRec, key) == 8 && sizeof(DijkRh24SlotRec) == 32);
+        const __m128i mask = _mm_set_epi32(0, -1, 0xFF, -1);
+        const int64_t common = slot->common_value;
+        for (const DijkCommonValue& r : slot->common_slots) {
+            const size_t offset = static_cast<size_t>(r.slot) * 12u;
+            uint8_t* const b = rh24_buckets + 2 * offset;
+            uint8_t* const t = rh12_buckets + offset;
+            const __m128i fields = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&r));
+            const __m128i kept = _mm_andnot_si128(mask, _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(b), _mm_or_si128(kept, _mm_and_si128(fields, mask)));
+            *reinterpret_cast<int64_t*>(b + 0x10) = common;
+            t[0] = r.parent_psl;
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(t + 4), _mm_srli_si128(fields, 8));
         }
-        *reinterpret_cast<int32_t*>(r14_out + 0x10) = slot->rh24_size;
-    } else {
         for (const DijkRh24SlotRec& r : slot->rh24_slots) {
-            TryEmplaceResult tr{};
-            const uint64_t v_u64 = static_cast<uint64_t>(r.val);
-            g_fn_rh24_emplace(r14_out, &tr, SupplyMurmur32(static_cast<uint32_t>(r.key)), &r.key, &v_u64);
-            if (!tr.inserted && tr.bucket) {
-                *reinterpret_cast<int64_t*>(tr.bucket + 0x10) = r.val;
+            const size_t offset = static_cast<size_t>(r.slot_idx) * 12u;
+            uint8_t* const b = rh24_buckets + 2 * offset;
+            const __m128i fields = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&r));
+            const __m128i kept = _mm_andnot_si128(mask, _mm_loadu_si128(reinterpret_cast<const __m128i*>(b)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(b), _mm_or_si128(kept, _mm_and_si128(fields, mask)));
+            *reinterpret_cast<int64_t*>(b + 0x10) = r.val;
+            if (r.parent_psl) {
+                uint8_t* const t = rh12_buckets + offset;
+                t[0] = r.parent_psl;
+                std::memcpy(t + 4, &r.parent_kv, 8);
             }
         }
+        for (const auto& move : slot->rh24_moves) {
+            std::memcpy(rh24_buckets + move.to, rh24_buckets + move.from, 4);
+        }
+        *reinterpret_cast<int32_t*>(r14_out + 0x10) = slot->rh24_size;
     }
 
-    if (use_rh12_dir) {
+    if (slot->rh12_size) {
         for (const DijkRh12SlotRec& r : slot->rh12_slots) {
             uint8_t* const b = rh12_buckets + static_cast<int64_t>(r.slot_idx) * 12LL;
             b[0] = r.psl;
-            *reinterpret_cast<int32_t*>(b + 0x04) = r.key;
-            *reinterpret_cast<int32_t*>(b + 0x08) = r.val;
+            static_assert(offsetof(DijkRh12SlotRec, val) == offsetof(DijkRh12SlotRec, key) + 4);
+            std::memcpy(b + 4, reinterpret_cast<const uint8_t*>(&r) + offsetof(DijkRh12SlotRec, key), 8);
         }
         *reinterpret_cast<int32_t*>(r14_out + 0x30) = slot->rh12_size;
-    } else {
-        for (const DijkRh12SlotRec& r : slot->rh12_slots) {
-            TryEmplaceResult tr{};
-            g_fn_rh12_emplace(r14_out + 0x20, &tr, SupplyMurmur32(static_cast<uint32_t>(r.key)), &r.key, &r.val);
-        }
     }
 
     thread_local uint32_t t_dijk_hits = 0u;
@@ -1961,7 +1995,7 @@ bool DijkWitnessCapture::Begin(bool is_mode2,
     if (hub_cnt < 0 || hub_cnt > 16384 ||
         sys_cnt < 0 || sys_cnt > 16384 ||
         total_hubs < 0 || total_hubs > 32768 ||
-        nc1 < 0 || nc2 < 0 || (nc1 + nc2) > 16384) {
+        nc1 < 0 || nc2 < 0 || static_cast<int64_t>(nc1) + nc2 > 16384) {
         return false;
     }
 
@@ -1971,6 +2005,7 @@ bool DijkWitnessCapture::Begin(bool is_mode2,
         return false;
     }
 
+    cap.initial_layout        = DijkResultLayout::Read(r14_out);
     cap.cidx                  = cidx;
     cap.is_mode2              = is_mode2;
     cap.any_settled_naval_hub = false;
@@ -2059,17 +2094,70 @@ bool DijkWitnessCapture::Begin(bool is_mode2,
 
         cap.settled_local_hubs.clear();
         cap.arr148_hits.clear();
+        cap.rh24_moves.clear();
         cap.witness_rail_present.clear();
         cap.witness_rail_absent.clear();
         cap.witness_req_zero.clear();
         cap.witness_req_nonzero.clear();
         cap.settled_naval_provs.clear();
+        cap.sea_distances.clear();
     } catch (...) {
         return false;
     }
 
     active_ = true;
     return true;
+}
+
+int64_t DijkWitnessCapture::NavalPushBound(int64_t coarse) const noexcept {
+    if (!active_) return coarse;
+    const auto& cap = t_dijk_cap;
+    std::bitset<kMaxDijkProvs> sources;
+    int64_t count = 0, overlap = 0;
+    for (size_t i = 0; i < cap.hub_map.size(); ++i) {
+        if (cap.hub_inputs[i].hub_type != 3) continue;
+        const auto u = static_cast<uint32_t>(cap.hub_map[i].first);
+        if (u < static_cast<uint32_t>(cap.num_provs) && !sources[u]) {
+            sources[u] = true;
+            ++count;
+        }
+    }
+    for (const auto& entry : cap.pre_naval_hub_inputs) {
+        const auto v = static_cast<uint32_t>(entry.prov_id);
+        if (v < static_cast<uint32_t>(cap.num_provs) && sources[v]) {
+            sources[v] = false;
+            ++overlap;
+        }
+    }
+    const int64_t rows = static_cast<int64_t>(cap.nav_list1.size() + cap.nav_list2.size());
+    return std::min(coarse, count * rows - overlap * (overlap + 1) / 2);
+}
+
+void DijkWitnessCapture::NoteRH24Displacement(const uint8_t* base, const uint8_t* first, uint8_t limit) noexcept {
+    if (!active_) return;
+    auto& moves = t_dijk_cap.rh24_moves;
+    const auto mark = moves.size();
+    const uint8_t* src = first;
+    uint32_t distance = first[4] + 1u;
+    try {
+        for (auto* dst = first + 24; distance <= limit; dst += 24, ++distance) {
+            const uint8_t next = dst[4];
+            if (next == 0xFF) break;
+            if (next >= distance) continue;
+            if (dst - base > INT32_MAX - 12) break;
+            moves.push_back({static_cast<int32_t>(src - base) + 12, static_cast<int32_t>(dst - base) + 12});
+            if (!next) {
+                if (moves.size() > mark + 1) std::reverse(moves.begin() + mark, moves.end());
+                return;
+            }
+            src = dst;
+            distance = next;
+        }
+    } catch (...) {
+        active_ = false;
+        return;
+    }
+    active_ = false;
 }
 
 void DijkWitnessCapture::NoteSettledLocalHub(int32_t hub_idx, bool pushed_arr148, int32_t prov_u) noexcept {
@@ -2141,14 +2229,24 @@ void DijkWitnessCapture::NoteNavalHubSettled(uint16_t u, bool used_naval_csr) no
     }
 }
 
+void DijkWitnessCapture::NoteSeaDistance(uint16_t from, uint16_t to, uint16_t distance) noexcept {
+    if (!active_) return;
+    try {
+        t_dijk_cap.sea_distances.push_back({from, to, distance});
+    } catch (...) {
+        active_ = false;
+    }
+}
+
 void DijkWitnessCapture::Commit(uint8_t* r14_out,
                                 const uint8_t* /*r8_graph*/,
                                 const uint8_t* /*r12_sys*/,
-                                int32_t settled_count) noexcept {
+                                int32_t settled_count, bool mode_dependent) noexcept {
     if (!active_ || !r14_out) return;
     active_ = false;
 
     TlsDijkCaptureBuf& cap = t_dijk_cap;
+    if (cap.initial_layout != DijkResultLayout::Read(r14_out)) return;
     if (g_session_epoch.load(std::memory_order_acquire) != cap.session_epoch ||
         g_supply_full_reset_epoch.load(std::memory_order_acquire) != cap.full_reset_epoch ||
         g_global_rail_epoch.load(std::memory_order_acquire) != cap.saved_global_rail_ep ||
@@ -2167,7 +2265,7 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
         slot->valid                 = false;
         slot->is_mode2              = cap.is_mode2;
         slot->any_settled_naval_hub = cap.any_settled_naval_hub;
-        slot->used_naval_csr        = cap.used_naval_csr;
+        slot->mode_dependent        = mode_dependent;
         slot->session_epoch         = cap.session_epoch;
         slot->full_reset_epoch      = cap.full_reset_epoch;
         slot->saved_global_rail_ep  = cap.saved_global_rail_ep;
@@ -2192,6 +2290,8 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
         slot->witness_req_nonzero   = cap.witness_req_nonzero;
         slot->settled_count         = settled_count;
         slot->arr148_hits           = cap.arr148_hits;
+        slot->rh24_moves            = cap.rh24_moves;
+        slot->sea_distances         = cap.sea_distances;
 
         slot->hub_outputs.clear();
         slot->hub_outputs.reserve(cap.settled_local_hubs.size());
@@ -2251,76 +2351,78 @@ void DijkWitnessCapture::Commit(uint8_t* r14_out,
         }
 
         slot->rh24_slots.clear();
-        slot->rh24_direct_ok = false;
-        {
-            const uint8_t* const buckets = *reinterpret_cast<const uint8_t* const*>(r14_out + 0x08);
-            const int32_t        sz      = *reinterpret_cast<const int32_t*>(r14_out + 0x10);
-            const int32_t        mask    = *reinterpret_cast<const int32_t*>(r14_out + 0x14);
-            const uint8_t        maxp    = r14_out[0x18];
-            slot->rh24_size    = sz;
-            slot->rh24_mask    = mask;
-            slot->rh24_max_psl = maxp;
-            if (sz == 0) {
-                slot->rh24_direct_ok = true;
-            } else if (buckets && sz > 0 && mask >= 0) {
-                const uint32_t total = static_cast<uint32_t>(mask) + 1u + static_cast<uint32_t>(maxp);
-                slot->rh24_slots.reserve(static_cast<size_t>(sz));
-                for (uint32_t i = 0u; i < total; ++i) {
-                    const uint8_t* const b = buckets + static_cast<int64_t>(i) * 0x18LL;
-                    if (b[4] != 0u) {
-                        slot->rh24_slots.push_back(DijkRh24SlotRec{
-                            i,
-                            *reinterpret_cast<const uint32_t*>(b + 0x00),
-                            b[4],
-                            {0u, 0u, 0u},
-                            *reinterpret_cast<const int32_t*>(b + 0x08),
-                            *reinterpret_cast<const int64_t*>(b + 0x10)
-                        });
-                    }
-                }
-                if (static_cast<int32_t>(slot->rh24_slots.size()) != sz) {
-                    return;
-                }
-                slot->rh24_direct_ok = true;
-            } else {
-                return;
-            }
-        }
-
         slot->rh12_slots.clear();
-        slot->rh12_direct_ok = false;
-        {
-            const uint8_t* const buckets = *reinterpret_cast<const uint8_t* const*>(r14_out + 0x28);
-            const int32_t        sz      = *reinterpret_cast<const int32_t*>(r14_out + 0x30);
-            const int32_t        mask    = *reinterpret_cast<const int32_t*>(r14_out + 0x34);
-            const uint8_t        maxp    = r14_out[0x38];
-            slot->rh12_size    = sz;
-            slot->rh12_mask    = mask;
-            slot->rh12_max_psl = maxp;
-            if (sz == 0) {
-                slot->rh12_direct_ok = true;
-            } else if (buckets && sz > 0 && mask >= 0) {
-                const uint32_t total = static_cast<uint32_t>(mask) + 1u + static_cast<uint32_t>(maxp);
-                slot->rh12_slots.reserve(static_cast<size_t>(sz));
-                for (uint32_t i = 0u; i < total; ++i) {
-                    const uint8_t* const b = buckets + static_cast<int64_t>(i) * 12LL;
-                    if (b[0] != 0u) {
-                        slot->rh12_slots.push_back(DijkRh12SlotRec{
-                            i, b[0], {0u, 0u, 0u},
-                            *reinterpret_cast<const int32_t*>(b + 0x04),
-                            *reinterpret_cast<const int32_t*>(b + 0x08)
-                        });
-                    }
-                }
-                if (static_cast<int32_t>(slot->rh12_slots.size()) != sz) {
-                    return;
-                }
-                slot->rh12_direct_ok = true;
-            } else {
-                return;
+        const auto* large = *reinterpret_cast<const uint8_t* const*>(r14_out + 0x08);
+        const auto* small = *reinterpret_cast<const uint8_t* const*>(r14_out + 0x28);
+        const int32_t n24 = *reinterpret_cast<const int32_t*>(r14_out + 0x10);
+        const int32_t n12 = *reinterpret_cast<const int32_t*>(r14_out + 0x30);
+        const int32_t m24 = cap.initial_layout.rh24.mask;
+        const int32_t m12 = cap.initial_layout.rh12.mask;
+        if (n24 < 0 || n12 < 0 || (n24 && (!large || m24 < 0)) || (n12 && (!small || m12 < 0))) return;
+        slot->rh24_size = n24;
+        slot->rh12_size = n12;
+        slot->rh24_layout = cap.initial_layout.rh24;
+        slot->rh12_layout = cap.initial_layout.rh12;
+        const uint32_t end24 = n24 ? static_cast<uint32_t>(m24) + 1u + slot->rh24_layout.max_psl : 0;
+        const uint32_t end12 = n12 ? static_cast<uint32_t>(m12) + 1u + slot->rh12_layout.max_psl : 0;
+        slot->common_slots.clear();
+        int64_t common = 0;
+        unsigned run = 0;
+        if (n24 >= 32 && n24 == n12 && end24 == end12 && end24 <= 65536u) {
+            uint16_t start;
+            std::memcpy(&start, slot->start_node + 0x18, sizeof(start));
+            for (uint32_t i = 0; i < end24 && run < 4; ++i) {
+                const auto* b = large + static_cast<size_t>(i) * 24;
+                if (!b[4] || *reinterpret_cast<const int32_t*>(b + 8) == start) continue;
+                const int64_t value = *reinterpret_cast<const int64_t*>(b + 16);
+                if (run && value != common) break;
+                common = value;
+                ++run;
             }
         }
+        slot->common_value = common;
+        if (run == 4) slot->common_slots.reserve(n24);
+        else slot->rh24_slots.reserve(n24);
 
+        uint32_t paired = 0;
+        auto save_parent = [&](uint32_t i, const uint8_t* t) {
+            slot->rh12_slots.push_back(DijkRh12SlotRec{
+                i, t[0], {0u, 0u, 0u}, *reinterpret_cast<const int32_t*>(t + 4),
+                *reinterpret_cast<const int32_t*>(t + 8)
+            });
+        };
+        for (uint32_t i = 0; i < end24; ++i) {
+            const auto* b = large + static_cast<size_t>(i) * 24;
+            const auto* t = i < end12 ? small + static_cast<size_t>(i) * 12 : nullptr;
+            if (b[4] != 0) {
+                uint64_t parent = 0;
+                const uint8_t psl = t ? t[0] : 0;
+                if (psl) {
+                    std::memcpy(&parent, t + 4, 8);
+                    ++paired;
+                    if (run == 4 && *reinterpret_cast<const int64_t*>(b + 16) == common &&
+                        *reinterpret_cast<const int32_t*>(b + 8) == *reinterpret_cast<const int32_t*>(t + 4)) {
+                        slot->common_slots.push_back(DijkCommonValue{
+                            *reinterpret_cast<const uint32_t*>(b), b[4], psl, static_cast<uint16_t>(i),
+                            *reinterpret_cast<const int32_t*>(b + 8), *reinterpret_cast<const int32_t*>(t + 8)
+                        });
+                        continue;
+                    }
+                }
+                slot->rh24_slots.push_back(DijkRh24SlotRec{
+                    *reinterpret_cast<const uint32_t*>(b), b[4], psl, 0,
+                    *reinterpret_cast<const int32_t*>(b + 8), i, *reinterpret_cast<const int64_t*>(b + 16), parent
+                });
+            } else if (t && t[0] != 0) {
+                save_parent(i, t);
+            }
+        }
+        for (uint32_t i = end24; i < end12; ++i) {
+            const auto* t = small + static_cast<size_t>(i) * 12;
+            if (t[0] != 0) save_parent(i, t);
+        }
+        if (slot->common_slots.size() + slot->rh24_slots.size() != static_cast<size_t>(n24) ||
+            slot->rh12_slots.size() + paired != static_cast<size_t>(n12)) return;
         slot->valid = true;
     } catch (...) {
         slot->valid = false;
@@ -2965,7 +3067,8 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<int32_t*>(r14 + 0x10) = 1;
         {
             DijkWitnessCapture bad_cap;
-            if (bad_cap.Begin(false, r14, r8_graph, r12_sys, start_node, 32)) {
+            if (bad_cap.Begin(false, r14, r8_graph, r12_sys, start_node, 32) ||
+                bad_cap.NavalPushBound(37) != 37) {
                 restore_globals();
                 return false;
             }
@@ -2977,15 +3080,100 @@ bool RunSupplyPwchUnitTests() {
             return false;
         }
 
+        {
+            int32_t dest[]{0, 0};
+            *reinterpret_cast<int32_t**>(r14 + 0x278) = dest;
+            *reinterpret_cast<int32_t*>(r14 + 0x284) = 2;
+            DijkWitnessCapture inland;
+            const bool excluded = inland.Begin(false, r14, r8_graph, r12_sys, start_node, 32) &&
+                                  inland.NavalPushBound(2) == 0;
+            *reinterpret_cast<int32_t*>(hubs + 0x08) = 3;
+            DijkWitnessCapture overlap;
+            const bool began = overlap.Begin(false, r14, r8_graph, r12_sys, start_node, 32);
+            *reinterpret_cast<int32_t*>(hubs + 0x08) = 1;
+            *reinterpret_cast<int32_t**>(r14 + 0x278) = nullptr;
+            *reinterpret_cast<int32_t*>(r14 + 0x284) = 0;
+            if (!excluded || !began || overlap.NavalPushBound(2) != 1) {
+                printf("[FAIL] SupplyPwch naval bound\n");
+                restore_globals();
+                return false;
+            }
+        }
+
+        *reinterpret_cast<float*>(r14 + 0x1C) = 0.85f;
+        *reinterpret_cast<float*>(r14 + 0x3C) = 0.85f;
+        CountryDijkPwc* const test_slot = GetOrCreateDijkPwc(ResolveCountryIdxInternal(r12_sys));
+        if (!test_slot || test_slot->valid) { restore_globals(); return false; }
+        for (int change = 0; change < 8; ++change) {
+            const int offset = (change & 4) ? 0x20 : 0;
+            auto& buckets = *reinterpret_cast<uint8_t**>(r14 + offset + 0x08);
+            auto& mask = *reinterpret_cast<int32_t*>(r14 + offset + 0x14);
+            auto& load = *reinterpret_cast<float*>(r14 + offset + 0x1C);
+            auto& max_psl = r14[offset + 0x18];
+            auto* saved_buckets = buckets;
+            const int32_t saved_mask = mask;
+            alignas(64) uint8_t old_buckets[10 * 0x18]{};
+            switch (change & 3) {
+            case 0: buckets = old_buckets; break;
+            case 1: mask = 3; break;
+            case 2: load = 0.1f; break;
+            case 3: max_psl = 1; break;
+            }
+            DijkWitnessCapture resize;
+            const bool began = resize.Begin(false, r14, r8_graph, r12_sys, start_node, 32);
+            buckets = saved_buckets;
+            mask = saved_mask;
+            load = 0.85f;
+            max_psl = 2;
+            resize.Commit(r14, r8_graph, r12_sys, 0);
+            if (!began || test_slot->valid) {
+                printf("[FAIL] SupplyPwch resize published, case %d\n", change);
+                restore_globals();
+                return false;
+            }
+        }
+        printf("[PASS] SupplyPwch RH24/RH12 bucket and mask changes rejected\n");
+
+        {
+            DijkWitnessCapture displaced;
+            if (!displaced.Begin(false, r14, r8_graph, r12_sys, start_node, 32)) {
+                restore_globals();
+                return false;
+            }
+            rh24_b[4] = rh24_b[2 * 24 + 4] = 1;
+            rh24_b[24 + 4] = 2;
+            displaced.NoteRH24Displacement(rh24_b, rh24_b, 3);
+            const auto& moves = t_dijk_cap.rh24_moves;
+            std::memset(rh24_b, 0, sizeof(rh24_b));
+            if (!displaced.IsActive() || moves.size() != 2 ||
+                moves[0].from != 60 || moves[0].to != 84 || moves[1].from != 12 || moves[1].to != 60) {
+                printf("[FAIL] SupplyPwch RH24 displacement order\n");
+                restore_globals();
+                return false;
+            }
+        }
+
+        alignas(8) uint8_t sea[0x2C8]{};
+        int16_t ports[32]{};
+        uint16_t distances[]{0, 10, 20, 0, 30, 0};
+        ports[11] = 1;
+        ports[12] = -1;
+        *reinterpret_cast<int32_t*>(sea + 0x2A0) = 3;
+        *reinterpret_cast<uint16_t**>(sea + 0x2A8) = distances;
+        *reinterpret_cast<int16_t**>(sea + 0x2C0) = ports;
+        fake_sea = sea;
         DijkWitnessCapture cap;
         if (!cap.Begin(false, r14, r8_graph, r12_sys, start_node, 32)) {
             restore_globals();
             return false;
         }
+        if (!t_dijk_cap.rh24_moves.empty()) { restore_globals(); return false; }
         cap.NoteSettledLocalHub(0, true, 10);
         cap.NoteRailLookup(10u, true);
         cap.NoteAllowPassed(11);
         cap.NoteAllowBlocked(12);
+        cap.NoteSeaDistance(11, 10, 10);
+        cap.NoteSeaDistance(10, 12, 0xFFFFu);
 
         *reinterpret_cast<int64_t*>(hubs + 0x18) = 100000LL;
         *reinterpret_cast<int64_t*>(hubs + 0x20) = 0LL;
@@ -3006,12 +3194,15 @@ bool RunSupplyPwchUnitTests() {
         *reinterpret_cast<int32_t*>(rh24_b + 2 * 0x18 + 0x08) = 11;
         *reinterpret_cast<int64_t*>(rh24_b + 2 * 0x18 + 0x10) = 50000LL;
         *reinterpret_cast<int32_t*>(r14 + 0x10) = 1;
+        rh12_b[2 * 12] = 2u;
+        *reinterpret_cast<int32_t*>(rh12_b + 2 * 12 + 4) = 7;
+        *reinterpret_cast<int32_t*>(rh12_b + 2 * 12 + 8) = 3;
         rh12_b[4 * 12 + 0] = 1u;
         *reinterpret_cast<int32_t*>(rh12_b + 4 * 12 + 0x04) = 11;
         *reinterpret_cast<int32_t*>(rh12_b + 4 * 12 + 0x08) = 10;
-        *reinterpret_cast<int32_t*>(r14 + 0x30) = 1;
+        *reinterpret_cast<int32_t*>(r14 + 0x30) = 2;
 
-        cap.Commit(r14, r8_graph, r12_sys, 2);
+        cap.Commit(r14, r8_graph, r12_sys, 2, false);
 
         auto reset_dijk_outputs = [&]() {
             std::memset(rh24_b, 0, sizeof(rh24_b));
@@ -3028,6 +3219,39 @@ bool RunSupplyPwchUnitTests() {
         };
 
         reset_dijk_outputs();
+        auto rejects_without_writes = [&]() {
+            return !TryReplaySupplyDijkstraWitness(false, r14, r8_graph, r12_sys, start_node, 32) &&
+                   !TryReplaySupplyDijkstraWitness(true, r14, r8_graph, r12_sys, start_node, 32) &&
+                   !rh24_b[2 * 24 + 4] && !rh12_b[2 * 12] && !arr148_buf[0] &&
+                   !*reinterpret_cast<int32_t*>(r14 + 0x144) && !*reinterpret_cast<int64_t*>(hubs + 0x48);
+        };
+        for (int offset : {0x1C, 0x3C}) {
+            auto& load = *reinterpret_cast<float*>(r14 + offset);
+            load = 0.1f;
+            if (!rejects_without_writes()) { restore_globals(); return false; }
+            load = 0.85f;
+        }
+        distances[1] = 20;
+        if (!rejects_without_writes()) { restore_globals(); return false; }
+        distances[1] = 10;
+        ports[11] = 2;
+        if (!rejects_without_writes()) { restore_globals(); return false; }
+        ports[11] = 1;
+        ports[12] = 2;
+        if (!rejects_without_writes()) { restore_globals(); return false; }
+        ports[12] = -1;
+        distances[4] = 31;
+        printf("[PASS] SupplyPwch load thresholds, in-place sea distances and port mappings\n");
+        *reinterpret_cast<int32_t*>(r14 + 0x34) = 3;
+        if (TryReplaySupplyDijkstraWitness(false, r14, r8_graph, r12_sys, start_node, 32) || rh24_b[2 * 24 + 4]) {
+            restore_globals();
+            return false;
+        }
+        *reinterpret_cast<int32_t*>(r14 + 0x34) = 7;
+        rh12_b[2 * 12 + 1] = 0xBA;
+        auto* const test_bucket = rh24_b + 2 * 0x18;
+        std::memset(test_bucket + 5, 0xA5, 3);
+        std::memset(test_bucket + 12, 0x5A, 4);
         allow[25] = 1u;
         start_node[0x1E] = 0x55u;
         start_node[0x1F] = 0xEEu;
@@ -3042,16 +3266,37 @@ bool RunSupplyPwchUnitTests() {
             *reinterpret_cast<int64_t*>(hubs + 0x98) != 777LL ||
             *reinterpret_cast<int32_t*>(r14 + 0x10) != 1 ||
             *reinterpret_cast<uint32_t*>(rh24_b + 2 * 0x18 + 0x00) != exp_rh24_hash ||
+            test_bucket[4] != 1 || test_bucket[5] != 0xA5 || test_bucket[6] != 0xA5 || test_bucket[7] != 0xA5 ||
+            *reinterpret_cast<int32_t*>(test_bucket + 8) != 11 ||
+            *reinterpret_cast<uint32_t*>(test_bucket + 12) != 0x5A5A5A5Au ||
             *reinterpret_cast<int64_t*>(rh24_b + 2 * 0x18 + 0x10) != 50000LL ||
-            *reinterpret_cast<int32_t*>(r14 + 0x30) != 1 ||
+            *reinterpret_cast<int32_t*>(r14 + 0x30) != 2 ||
+            rh12_b[2 * 12] != 2 || rh12_b[2 * 12 + 1] != 0xBA ||
+            *reinterpret_cast<int32_t*>(rh12_b + 2 * 12 + 4) != 7 ||
+            *reinterpret_cast<int32_t*>(rh12_b + 2 * 12 + 8) != 3 ||
             *reinterpret_cast<int32_t*>(rh12_b + 4 * 12 + 0x08) != 10) {
             restore_globals();
             return false;
         }
 
         reset_dijk_outputs();
+        if (!TryReplaySupplyDijkstraWitness(true, r14, r8_graph, r12_sys, start_node, 32) ||
+            *reinterpret_cast<int32_t*>(r14 + 0x144) != 2 ||
+            *reinterpret_cast<int32_t*>(rh12_b + 4 * 12 + 0x08) != 10) {
+            printf("[FAIL] SupplyPwch equivalent order replay\n");
+            restore_globals();
+            return false;
+        }
+        reset_dijk_outputs();
+        start_node[0x1D] ^= 0x80u;
+        if (TryReplaySupplyDijkstraWitness(true, r14, r8_graph, r12_sys, start_node, 32)) {
+            restore_globals();
+            return false;
+        }
+        start_node[0x1D] ^= 0x80u;
         allow[12] = 1u;
-        if (TryReplaySupplyDijkstraWitness(false, r14, r8_graph, r12_sys, start_node, 32)) {
+        if (TryReplaySupplyDijkstraWitness(true, r14, r8_graph, r12_sys, start_node, 32) ||
+            TryReplaySupplyDijkstraWitness(false, r14, r8_graph, r12_sys, start_node, 32)) {
             restore_globals();
             return false;
         }
@@ -3077,6 +3322,12 @@ bool RunSupplyPwchUnitTests() {
             }
             cap2.NoteRailLookup(10u, true);
             cap2.Commit(r14, r8_graph, r12_sys, 2);
+            if (!test_slot->valid || !test_slot->mode_dependent ||
+                TryReplaySupplyDijkstraWitness(true, r14, r8_graph, r12_sys, start_node, 32)) {
+                printf("[FAIL] SupplyPwch mode-dependent replay\n");
+                restore_globals();
+                return false;
+            }
 
             outer_buckets[o10 * 0x30 + 4] = 0u;
             *reinterpret_cast<int32_t*>(r8_graph + 0xF8) = 0;
@@ -3088,6 +3339,7 @@ bool RunSupplyPwchUnitTests() {
             outer_buckets[o10 * 0x30 + 4] = 1u;
             *reinterpret_cast<int32_t*>(r8_graph + 0xF8) = 1;
         }
+        fake_sea = nullptr;
     }
 
     {

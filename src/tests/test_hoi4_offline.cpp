@@ -175,6 +175,7 @@ bool RunBatch1LockContentionUnitTest() {
 
     hoi4_sim::LptSchedContext lpt_def{};
     hoi4_sim::SimAccelConfig sim_def{};
+    if (!sim_def.enable_render_accel) return false;
     if (!lpt_def.static_shadow_steal || !sim_def.lpt_static_shadow_steal) {
         printf("[FAIL] StaticShadowSteal must be enabled by default in LptSchedContext/SimAccelConfig\n");
         return false;
@@ -888,7 +889,7 @@ int main(int argc, char** argv) {
             printf("[FAIL] Bug #2 FlushSaveSpoolBarrier async drain unit test failed!\n");
             return 1;
         }
-        printf("[PASS] Bug #2 SaveSpool FlushSaveSpoolBarrier drains queued async commits cleanly\n");
+        printf("[PASS] HOI4 auto-exit save barrier and commit accounting\n");
 
         if (!RunPhysfsSpoolHandleApiUnitTest()) return 1;
 
@@ -2816,6 +2817,12 @@ int main(int argc, char** argv) {
             !hoi4_save::IsLocalHoi4SavePath("Save Games\\GER_1941.HOI4") ||
             !hoi4_save::IsLocalHoi4SavePath("save games/a.tmp") ||
             !hoi4_save::IsLocalHoi4SavePath("save games/ger..1941.hoi4") ||
+            !hoi4_save::IsLocalHoi4SavePath("save games/RT56/ELS 1936.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("save games/RT56/.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("//save games/autosave.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("save games/./autosave.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("save games/dir. /autosave.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("save games//autosave.hoi4") ||
             hoi4_save::IsLocalHoi4SavePath("logs/game.log") ||
             hoi4_save::IsLocalHoi4SavePath("settings.txt") ||
             hoi4_save::IsLocalHoi4SavePath("save games/../evil.hoi4") ||
@@ -3175,6 +3182,41 @@ int main(int argc, char** argv) {
                cold.rva_meta_trig_tt2, cold.near_meta_trig_tt2,
                cold.rva_meta_eff_exec, cold.near_meta_eff_exec,
                cold.rva_meta_eff_tt, cold.near_meta_eff_tt);
+    }
+    struct OffsetCheck { const char* name; uint32_t cold_value; uint32_t warm_value; };
+    const OffsetCheck checks[] = {
+        {"off_task_impl", cold.off_task_impl, warm.off_task_impl},
+        {"off_task_state", cold.off_task_state, warm.off_task_state},
+        {"off_worker_priority", cold.off_worker_priority, warm.off_worker_priority},
+        {"off_present_vsync", cold.off_present_vsync, warm.off_present_vsync},
+        {"off_gs_tag_to_idx", cold.off_gs_tag_to_idx, warm.off_gs_tag_to_idx},
+        {"off_gs_countries", cold.off_gs_countries, warm.off_gs_countries},
+        {"off_tshare_members_ptr", cold.off_tshare_members_ptr, warm.off_tshare_members_ptr},
+        {"off_tshare_members_cnt", cold.off_tshare_members_cnt, warm.off_tshare_members_cnt},
+        {"off_country_tech", cold.off_country_tech, warm.off_country_tech},
+        {"off_tech_id", cold.off_tech_id, warm.off_tech_id},
+        {"off_ctech_entries_ptr", cold.off_ctech_entries_ptr, warm.off_ctech_entries_ptr},
+        {"off_ctech_entries_cnt", cold.off_ctech_entries_cnt, warm.off_ctech_entries_cnt},
+        {"off_entry_excl_ptr", cold.off_entry_excl_ptr, warm.off_entry_excl_ptr},
+        {"off_entry_excl_cnt", cold.off_entry_excl_cnt, warm.off_entry_excl_cnt},
+        {"off_entry_status", cold.off_entry_status, warm.off_entry_status},
+        {"off_entry_techdef", cold.off_entry_techdef, warm.off_entry_techdef},
+        {"off_entry_level", cold.off_entry_level, warm.off_entry_level},
+        {"off_techdef_maxlvl", cold.off_techdef_maxlvl, warm.off_techdef_maxlvl},
+    };
+    if (cold.override_active || warm.override_active || cold.from_disk_cache) {
+        printf("[FAIL] Offset metadata requires an unmodified cold solve.\n");
+        return 9;
+    }
+    for (const auto& row : checks) {
+        if (!row.cold_value || row.cold_value != row.warm_value) {
+            printf("[FAIL] %s missing or changed across cache reload.\n", row.name);
+            return 9;
+        }
+    }
+    for (const auto& row : checks) {
+        std::printf("[OFFSET] hoi4 ts=0x%08X img=0x%X %s=0x%X\n",
+                    cold.pe_timestamp, cold.pe_size_of_image, row.name, row.cold_value);
     }
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 4 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,

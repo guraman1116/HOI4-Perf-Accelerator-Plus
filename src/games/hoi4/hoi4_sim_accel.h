@@ -43,6 +43,7 @@ struct SimAccelConfig {
     bool parallel_render_sort    = true;
     bool wave14_deep_sweep       = true;
     bool peace_and_area_accel    = true;
+    bool theatre_bundle          = false;
     bool wave16_17_spikes_workers = true;
     bool wave18_19_all_tiers      = true;
     bool wave20_self_and_workers  = true;

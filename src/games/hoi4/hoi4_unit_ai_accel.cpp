@@ -7,7 +7,9 @@
 #include "hoi4_unit_ai_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
+#include "telemetry.h"
 #include "x64_len_dec.h"
+#include "exact_fixed_math.h"
 
 #include <atomic>
 #include <cstddef>
@@ -59,9 +61,7 @@ __forceinline MdStatShard& LocalStats() noexcept {
     return *shard;
 }
 
-__forceinline void IncStat(std::atomic<uint64_t>& counter) noexcept {
-    counter.store(counter.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
-}
+using eng::telemetry::IncStat;
 
 __forceinline bool InstallOneInlineHook(uintptr_t base,
                                         const char* name,
@@ -88,8 +88,7 @@ __forceinline bool InstallOneInlineHook(uintptr_t base,
 }
 
 __forceinline int64_t MulDiv100000(int64_t a, int64_t b) noexcept {
-    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
-    return prod / 100000LL;
+    return algo::Mul1e5Wrapped(a, b);
 }
 
 __forceinline bool MemEquals(const uint8_t* p, const uint8_t* pat, size_t n) noexcept {
@@ -97,32 +96,7 @@ __forceinline bool MemEquals(const uint8_t* p, const uint8_t* pat, size_t n) noe
 }
 
 __forceinline bool EquipPoolDataAllZeroSse2(const uint8_t* data, int32_t n) noexcept {
-    if (n <= 0) {
-        return true;
-    }
-    if (*reinterpret_cast<const int64_t*>(data + 8) != 0LL) {
-        return false;
-    }
-    if (n == 1) {
-        return true;
-    }
-    int32_t i = 1;
-    const __m128i zero = _mm_setzero_si128();
-    for (; i + 1 < n; i += 2) {
-        const __m128i e0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + static_cast<size_t>(i) * 16u));
-        const __m128i e1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + static_cast<size_t>(i + 1) * 16u));
-        const __m128i amts = _mm_unpackhi_epi64(e0, e1);
-        const __m128i eq = _mm_cmpeq_epi32(amts, zero);
-        if (_mm_movemask_epi8(eq) != 0xFFFF) {
-            return false;
-        }
-    }
-    if (i < n) {
-        if (*reinterpret_cast<const int64_t*>(data + static_cast<size_t>(i) * 16u + 8u) != 0LL) {
-            return false;
-        }
-    }
-    return true;
+    return algo::High64AllZeroSse2(data, n);
 }
 
 using FnAiRoleTemplateScore = void*(__fastcall*)(uint8_t* self,

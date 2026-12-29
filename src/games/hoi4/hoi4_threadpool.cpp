@@ -4,6 +4,7 @@
 #include "hoi4_threadpool.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
+#include "telemetry.h"
 #include "os_tune.h"
 #include "fpu_guard.h"
 #include "threadpool_tamer.h"
@@ -22,16 +23,7 @@ namespace {
 ThreadPoolConfig g_cfg{};
 uint32_t         g_log_ch = eng::log::kInvalidChannel;
 
-template <typename T>
-struct alignas(64) PaddedAtomic {
-    std::atomic<T> val;
-    constexpr explicit PaddedAtomic(T init = T{}) noexcept : val(init) {}
-    T load(std::memory_order mo = std::memory_order_seq_cst) const noexcept { return val.load(mo); }
-    void store(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { val.store(x, mo); }
-    T fetch_add(T x, std::memory_order mo = std::memory_order_seq_cst) noexcept { return val.fetch_add(x, mo); }
-};
-static_assert(sizeof(PaddedAtomic<uint64_t>) == 64u, "PaddedAtomic<uint64_t> must be 64B");
-static_assert(sizeof(PaddedAtomic<uint32_t>) == 64u, "PaddedAtomic<uint32_t> must be 64B");
+using eng::telemetry::PaddedAtomic;
 
 alignas(64) uint32_t g_off_task_impl               = 0u;
 uint32_t             g_off_task_state              = 0u;
@@ -90,9 +82,7 @@ struct LaneHoldGuard {
     LaneHoldGuard& operator=(const LaneHoldGuard&) = delete;
 };
 
-inline bool HasQueuedItems(const volatile int32_t* head, const volatile int32_t* tail) noexcept {
-    return static_cast<int32_t>(static_cast<uint32_t>(*head) - static_cast<uint32_t>(*tail)) > 0;
-}
+using eng::tamer::HasQueuedItems;
 
 inline int32_t QueuedItemCount(const volatile int32_t* head, const volatile int32_t* tail) noexcept {
     const int32_t diff = static_cast<int32_t>(static_cast<uint32_t>(*head) - static_cast<uint32_t>(*tail));
@@ -120,14 +110,6 @@ bool g_wake_hooked        = false;
 bool g_hourly_wait_stub   = false;
 bool g_fast_pop_enabled   = false;
 
-inline void RecordPoolWorkTimestamp(uint64_t now) noexcept {
-    t_last_work_tsc = now;
-    const uint64_t prev = g_last_work_tsc.load(std::memory_order_relaxed);
-    if (now > prev && (now - prev) >= g_last_work_update_stride_tsc) {
-        g_last_work_tsc.store(now, std::memory_order_relaxed);
-    }
-}
-
 template <PaddedAtomic<uint64_t>* Counter>
 __forceinline void IncTlsBatched(uint32_t delta = 1u) noexcept {
     thread_local uint32_t t_cnt = 0u;
@@ -148,14 +130,7 @@ inline bool HasSleepingWorker(const uint8_t* lane) noexcept {
     const int32_t count = *reinterpret_cast<const volatile int32_t*>(lane + 0x18);
     if (count <= 0 || count > 256) return false;
     const uint8_t* slots = *reinterpret_cast<const uint8_t* const*>(lane);
-    if (!slots) return false;
-    for (int32_t i = 0; i < count; ++i) {
-        if (*reinterpret_cast<const volatile uint8_t*>(
-                slots + static_cast<size_t>(i) * 0xA0u + 0x98u) == 1u) {
-            return true;
-        }
-    }
-    return false;
+    return eng::tamer::AnySleepingSlot<0xA0u, 0x98u>(slots, count);
 }
 
 int32_t WakeWorkerMode0Bounded(uint8_t* slots,
@@ -351,7 +326,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
         if (!popped) return false;
 
         IncTlsBatched<&g_fast_pop_hits>();
-        RecordPoolWorkTimestamp(__rdtsc());
+        eng::tamer::RecordPoolWorkTimestamp(__rdtsc(), t_last_work_tsc, g_last_work_tsc, g_last_work_update_stride_tsc);
         cascade_wake_if_more_work();
         return true;
     };
@@ -400,7 +375,7 @@ uint8_t __fastcall DetourWorkerTryPop(void* worker_ctx, void** out_task) {
 
     const uint8_t keep = g_orig_try_pop(worker_ctx, out_task);
     if (keep && *out_task != nullptr) {
-        RecordPoolWorkTimestamp(__rdtsc());
+        eng::tamer::RecordPoolWorkTimestamp(__rdtsc(), t_last_work_tsc, g_last_work_tsc, g_last_work_update_stride_tsc);
         if (g_cfg.worker_wake_cascade) {
             cascade_wake_if_more_work();
         }

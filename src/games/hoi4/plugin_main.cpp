@@ -32,7 +32,6 @@
 namespace {
 
 bool g_initialized = false;
-std::atomic<bool> g_in_dllmain_attach{false};
 char g_dll_dir[MAX_PATH]{};
 char g_pe_summary[256]{};
 uint32_t g_log_ch = eng::log::kInvalidChannel;
@@ -46,24 +45,6 @@ void ReclaimStartupVfsOnFirstTick() {
     }
     ckit::vfs::DetachStartupSeqReadHintIat();
     ckit::vfs::DetachStartupFindFirstAccelIat();
-}
-
-void GetDllDirectory(HMODULE hMod, char* out, size_t out_sz) {
-    char path[MAX_PATH]{};
-    GetModuleFileNameA(hMod, path, MAX_PATH);
-    char* slash = strrchr(path, '\\');
-    if (slash) *(slash + 1) = '\0';
-    else path[0] = '\0';
-    strncpy_s(out, out_sz, path, _TRUNCATE);
-}
-
-void GetDllDirectoryW(HMODULE hMod, wchar_t* out, size_t out_sz) {
-    wchar_t path[4096]{};
-    GetModuleFileNameW(hMod, path, 4096);
-    wchar_t* slash = wcsrchr(path, L'\\');
-    if (slash) *(slash + 1) = L'\0';
-    else path[0] = L'\0';
-    wcsncpy_s(out, out_sz, path, _TRUNCATE);
 }
 
 void LogLine(const char* msg) {
@@ -82,9 +63,9 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
     if (g_initialized) return;
     g_initialized = true;
 
-    GetDllDirectory(hMod, g_dll_dir, sizeof(g_dll_dir));
+    eng::startup::ModuleDirectory(hMod, g_dll_dir, sizeof(g_dll_dir));
     wchar_t wdir[4096]{};
-    GetDllDirectoryW(hMod, wdir, 4096);
+    eng::startup::ModuleDirectory(hMod, wdir, 4096);
 
     wchar_t wini[4096]{};
     _snwprintf_s(wini, 4096, _TRUNCATE, L"%shoi4_perf_accel.ini", wdir);
@@ -236,6 +217,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
     }
 
     bool slab_ok = false;
+    const bool slab_diagnostics = ini_doc.GetBool("general", "slab_diagnostics", false);
     if (!sub_disabled("slab", "mimalloc") &&
         ini_doc.GetBool("memory", "mimalloc_slab", true)) {
         if (engine_core::TryEnableLockMemoryPrivilege()) {
@@ -246,6 +228,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
             bind.host_base            = hoi4_base;
             bind.host_name            = "hoi4.exe";
             bind.log_tag              = "hoi4";
+            bind.diagnostics          = slab_diagnostics;
             bind.rva_crt_heap_ptr     = s.rva_crt_heap_ptr;
             bind.rva_iat_heap_alloc   = s.iat_heap_alloc;
             bind.rva_iat_heap_free    = s.iat_heap_free;
@@ -253,7 +236,8 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
             bind.rva_iat_heap_size    = s.iat_heap_size;
             slab_ok = eng::slab::InitSlabAllocator(bind, log_path);
         } else {
-            slab_ok = eng::slab::InitSlabAllocatorAutoIat(hoi4_base, "hoi4.exe", "hoi4", log_path);
+            slab_ok = eng::slab::InitSlabAllocatorAutoIat(
+                hoi4_base, "hoi4.exe", "hoi4", log_path, 0, false, slab_diagnostics);
         }
     }
 
@@ -312,6 +296,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         : hoi4_startup::InitStartupAccel(hoi4_base, st_cfg);
 
     hoi4_save::SaveAccelConfig save_cfg{};
+    save_cfg.log_channel = g_log_ch;
     save_cfg.async_save_spool     = ini_doc.GetBool("saving", "async_save_spool", true);
     save_cfg.skip_set_buffer_hook = startup_ok && hoi4_startup::GetStartupAccelStats().physfs_buf_hooked;
     save_cfg.is_mp_active_fn      = &hoi4_frame::IsMpTransferRecentlyActive;
@@ -421,11 +406,14 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
     sim_cfg.enable_late_accel       = !sub_disabled("late_accel");
     sim_cfg.enable_lpt_sched        = !sub_disabled("lpt_sched", "threadpool");
     sim_cfg.enable_collapse_accel   = !sub_disabled("collapse");
+    sim_cfg.theatre_bundle          = ini_doc.GetBool("sim_accel", "theatre_bundle", false);
     sim_cfg.enable_supply_pwch      = !sub_disabled("supply", "supply_pwch");
     sim_cfg.enable_kswi_jit         = !sub_disabled("kswi_jit", "script_accel");
     sim_cfg.enable_jzmc_accel       = !sub_disabled("jzmc", "script_accel");
     sim_cfg.enable_unit_ai_accel    = !sub_disabled("unit_ai");
-    sim_cfg.enable_render_accel     = !sub_disabled("render");
+    sim_cfg.enable_render_accel     = ini_doc.GetBool("sim_accel", "enable_render_accel", true) &&
+                                       !sub_disabled("render");
+    if (!sim_cfg.enable_render_accel) LogLine("[RENDER] Render acceleration disabled by configuration.");
     if (sub_disabled("supply")) {
         sim_cfg.supply_heap_floyd_sift  = false;
         sim_cfg.supply_helpers_accel    = false;
@@ -447,7 +435,7 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
         sim_cfg.rvm_fast_opt           = false;
         sim_cfg.scriptval_micro_opt    = false;
     }
-    if (sub_disabled("render")) {
+    if (!sim_cfg.enable_render_accel) {
         sim_cfg.frustum_cull_simd    = false;
         sim_cfg.parallel_render_sort = false;
     }
@@ -569,11 +557,6 @@ void InitPlugin(HMODULE hMod, bool outside_loader_lock) {
     eng::log::FlushAll();
 }
 
-void DeferredInitEntry(void* ctx) {
-    const bool outside_loader_lock = !g_in_dllmain_attach.load(std::memory_order_acquire);
-    InitPlugin(reinterpret_cast<HMODULE>(ctx), outside_loader_lock);
-}
-
 void ShutdownPlugin(bool process_terminating) {
     eng::startup::CancelDeferredStartup();
     if (!g_initialized) return;
@@ -611,12 +594,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         const wchar_t* exe_w = wcsrchr(host_w, L'\\');
         exe_w = exe_w ? (exe_w + 1) : host_w;
         if (_wcsicmp(exe_w, L"hoi4.exe") == 0) {
-            g_in_dllmain_attach.store(true, std::memory_order_release);
-            const bool scheduled = eng::startup::ScheduleDeferredStartup(&DeferredInitEntry, hinstDLL);
-            g_in_dllmain_attach.store(false, std::memory_order_release);
-            if (!scheduled) {
-                InitPlugin(hinstDLL, false);
-            }
+            eng::startup::StartPlugin<InitPlugin>(hinstDLL);
         }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         ShutdownPlugin(lpvReserved != nullptr);

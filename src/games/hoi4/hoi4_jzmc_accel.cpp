@@ -8,17 +8,19 @@
 #include "hoi4_sigs.h"
 #include "hoi4_late_accel.h"
 #include "hook_util.h"
+#include "telemetry.h"
 #include "x64_len_dec.h"
 #include "exact_fixed_math.h"
-#include "amac_prefetch.h"
-#include "partitioned_memo.h"
 #include "robin_hood_flat.h"
+#include "algo_bit_ops.h"
+#include "partitioned_memo.h"
 #include "script_var_fast.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -63,9 +65,7 @@ __forceinline JzmcStatShard& LocalStats() noexcept {
     return *p;
 }
 
-__forceinline void IncStat(std::atomic<uint64_t>& counter) noexcept {
-    counter.store(counter.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
-}
+using eng::telemetry::IncStat;
 
 __forceinline void IncShadowHitBatched() noexcept {
     if (++t_shadow_hit_batch >= 64u) {
@@ -138,13 +138,6 @@ struct TradePairItem24 {
     uint8_t* route;
 };
 static_assert(sizeof(TradePairItem24) == 24u);
-
-__forceinline uint32_t Popcnt64Swar(uint64_t x) noexcept {
-    x -= (x >> 1u) & 0x5555555555555555ULL;
-    x = (x & 0x3333333333333333ULL) + ((x >> 2u) & 0x3333333333333333ULL);
-    x = (x + (x >> 4u)) & 0x0F0F0F0F0F0F0F0FULL;
-    return static_cast<uint32_t>((x * 0x0101010101010101ULL) >> 56u);
-}
 
 __forceinline uint32_t HashPtrU32(uintptr_t ptr, uint32_t mask) noexcept {
     return static_cast<uint32_t>((static_cast<uint64_t>(ptr) * 0x9E3779B97F4A7C15ULL) >> 48u) & mask;
@@ -422,7 +415,7 @@ void PublishShadowInternal(const CModifierView* mod) noexcept {
             uint16_t acc = 0u;
             for (uint32_t w = 0u; w < kPresenceWords; ++w) {
                 prefix[w] = acc;
-                acc = static_cast<uint16_t>(acc + Popcnt64Swar(bits[w]));
+                acc = static_cast<uint16_t>(acc + eng::algo::bits::Popcount64Swar(bits[w]));
             }
             if (static_cast<int32_t>(acc) != low_count) {
                 uniq_sorted = 0u;
@@ -525,17 +518,10 @@ void __fastcall DetourCountryCalcModifier(uint8_t* ctry) noexcept {
     }
 }
 
-__forceinline int64_t AddWrap64(int64_t a, int64_t b) noexcept {
-    return static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b));
-}
+using algo::AddWrap64;
 
 __forceinline int64_t FixedMulDiv100kExact(int64_t scale, int64_t val) noexcept {
-    if (scale == 100000LL &&
-        static_cast<uint64_t>(val) + 92233720368547ULL <= 184467440737094ULL) {
-        return val;
-    }
-    const int64_t prod = static_cast<int64_t>(static_cast<uint64_t>(scale) * static_cast<uint64_t>(val));
-    return prod / 100000LL;
+    return algo::Mul1e5Wrapped<algo::Mul1e5Policy::Identity>(scale, val);
 }
 
 __forceinline int32_t ModGrowCapacity(int32_t cur_cap, int32_t min_cap) noexcept {
@@ -1753,42 +1739,13 @@ void ExtractSpecialTokenConverter(uintptr_t base, const hoi4_sigs::ResolvedSigs&
     }
 }
 
-constexpr uint32_t kStrHashCacheSlots  = 64u;
-constexpr uint32_t kStrHashCacheMask   = kStrHashCacheSlots - 1u;
-constexpr size_t   kStrHashCacheMaxKey = 48u;
-
-struct alignas(64) StrHashCacheEntry {
-    uint32_t key_len_plus1;
-    uint32_t hash61;
-    uint32_t sample0;
-    uint32_t sample1;
-    char     key_copy[kStrHashCacheMaxKey];
-};
-static_assert(sizeof(StrHashCacheEntry) == 64u);
-
-struct StrHashTlsCache {
-    StrHashCacheEntry slots[kStrHashCacheSlots]{};
-};
-
-thread_local StrHashTlsCache t_strhash_cache{};
-
-__forceinline uint32_t Hash61Exact(const char* s) noexcept {
-    uint32_t h = 0u;
-    const char* p = s;
-    for (;;) {
-        const uint8_t ch = static_cast<uint8_t>(*p++);
-        if (ch == 0u) break;
-        h = static_cast<uint32_t>(static_cast<int32_t>(h) + static_cast<int32_t>(static_cast<int8_t>(ch))) * 0x3Du;
-    }
-    return h;
-}
+thread_local algo::Hash61Cache t_strhash_cache{};
 
 using FnArr24Resize = void(__fastcall*)(uint8_t* arr, int32_t new_size);
 
 FnArr24Resize         g_fn_arr24_resize   = nullptr;
 
 constexpr uint32_t kTradeBmMaxCountries = 2048u;
-constexpr uint32_t kTradeBmMaxWords     = kTradeBmMaxCountries / 64u;
 
 struct alignas(64) TradeTiBitmatrixState {
     std::atomic<uint32_t>   state{0u};
@@ -1978,7 +1935,7 @@ bool TryJzmcShadowOnly(const void* mod_raw, uint32_t mod_id, int64_t* out_val) n
             const uint16_t wp   = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(slot.word_prefix[w])).load(std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_acquire);
             if (slot.seq.load(std::memory_order_relaxed) == sq1 && uniq != 0u) {
-                const uint32_t rank = static_cast<uint32_t>(wp) + Popcnt64Swar(word & (bit_mask - 1ULL));
+                const uint32_t rank = static_cast<uint32_t>(wp) + eng::algo::bits::Popcount64Swar(word & (bit_mask - 1ULL));
                 if (rank < static_cast<uint32_t>(sz) && data[rank].id == mod_id) {
                     if (ApplyModFlagsExact(mod_id, data[rank].val, out_val)) {
                         IncShadowHitBatched();
@@ -2053,7 +2010,7 @@ bool TryJzmcModifierGetValue(const void* mod_raw, uint32_t mod_id, int64_t* out_
                     const uint16_t wp  = std::atomic_ref<uint16_t>(const_cast<uint16_t&>(slot.word_prefix[w])).load(std::memory_order_relaxed);
                     std::atomic_thread_fence(std::memory_order_acquire);
                     if (slot.seq.load(std::memory_order_relaxed) == sq1 && uniq != 0u) {
-                        const uint32_t rank = static_cast<uint32_t>(wp) + Popcnt64Swar(word & (bit_mask - 1ULL));
+                        const uint32_t rank = static_cast<uint32_t>(wp) + eng::algo::bits::Popcount64Swar(word & (bit_mask - 1ULL));
                         if (rank < static_cast<uint32_t>(sz) && data[rank].id == mod_id) {
                             if (ApplyModFlagsExact(mod_id, data[rank].val, out_val)) {
                                 IncStat(LocalStats().jzmc_shadow_hits);
@@ -2348,83 +2305,12 @@ bool TryFastStrHashMapFind(const void* map_raw, const void* key_str_raw, void** 
         return false;
     }
 
-    const uint64_t key_len = *reinterpret_cast<const uint64_t*>(key_str + 0x10);
-    const uint64_t key_cap = *reinterpret_cast<const uint64_t*>(key_str + 0x18);
-    const char* const kptr = (key_cap > 0xFu)
-        ? *reinterpret_cast<const char* const*>(key_str)
-        : reinterpret_cast<const char*>(key_str);
-    if (!kptr) {
-        return false;
-    }
-
-    uint32_t h = 0u;
-    if (key_len <= kStrHashCacheMaxKey) {
-        uint32_t sample0 = 0u;
-        uint32_t sample1 = 0u;
-        if (key_len >= 8ULL) {
-            std::memcpy(&sample0, kptr, 4u);
-            std::memcpy(&sample1, kptr + key_len - 4u, 4u);
-        } else if (key_len >= 4ULL) {
-            std::memcpy(&sample0, kptr, 4u);
-            sample1 = static_cast<uint32_t>(static_cast<uint8_t>(kptr[key_len - 1u]));
-        } else if (key_len > 0ULL) {
-            sample0 = static_cast<uint32_t>(static_cast<uint8_t>(kptr[0]));
-            sample1 = static_cast<uint32_t>(static_cast<uint8_t>(kptr[key_len - 1u]));
-        }
-        const uint64_t mix =
-            (key_len * 0x9E3779B97F4A7C15ULL) ^
-            (static_cast<uint64_t>(sample0) | (static_cast<uint64_t>(sample1) << 32u));
-        const uint32_t slot_idx =
-            static_cast<uint32_t>((mix * 0x9E3779B97F4A7C15ULL) >> 58u) & kStrHashCacheMask;
-
-        StrHashCacheEntry& e = t_strhash_cache.slots[slot_idx];
-        const uint32_t len_tag = static_cast<uint32_t>(key_len) + 1u;
-        if (e.key_len_plus1 == len_tag &&
-            e.sample0 == sample0 &&
-            e.sample1 == sample1 &&
-            algo::SwarStrEq(kptr, e.key_copy, static_cast<size_t>(key_len))) {
-            h = e.hash61;
-            IncStat(LocalStats().strhash_cache_hits);
-        } else {
-            h = Hash61Exact(kptr);
-            e.key_len_plus1 = len_tag;
-            e.hash61        = h;
-            e.sample0       = sample0;
-            e.sample1       = sample1;
-            if (key_len > 0ULL) {
-                std::memcpy(e.key_copy, kptr, static_cast<size_t>(key_len));
-            }
-        }
-    } else {
-        h = Hash61Exact(kptr);
-    }
-
-    const uint32_t bidx = ((cap & (cap - 1u)) == 0u) ? (h & (cap - 1u)) : (h % cap);
-    const uint8_t* node = buckets[bidx];
-    void* found = nullptr;
-
-    while (node != nullptr) {
-        uint8_t* const val = *reinterpret_cast<uint8_t* const*>(node);
-        const uint8_t* const s = val + 0x10;
-        const uint64_t slen = *reinterpret_cast<const uint64_t*>(s + 0x10);
-        if (slen == key_len) {
-            if (key_len == 0ULL) {
-                found = val;
-                break;
-            }
-            const uint64_t scap = *reinterpret_cast<const uint64_t*>(s + 0x18);
-            const char* const sptr = (scap > 0xFu)
-                ? *reinterpret_cast<const char* const*>(s)
-                : reinterpret_cast<const char*>(s);
-            if (algo::SwarStrEq(sptr, kptr, static_cast<size_t>(key_len))) {
-                found = val;
-                break;
-            }
-        }
-        node = *reinterpret_cast<const uint8_t* const*>(node + 8);
-    }
-
-    *out_result = found;
+    const auto key = algo::ResolvePdxSsoView(key_str);
+    if (!key.ptr) return false;
+    const uint32_t h = t_strhash_cache.Get(key.ptr, key.len, []() noexcept {
+        IncStat(LocalStats().strhash_cache_hits);
+    });
+    *out_result = algo::FindChainedSsoByHash<8, 0x10>(buckets, cap, h, key);
     return true;
 }
 
@@ -3036,8 +2922,8 @@ bool RunJzmcAccelUnitTests() noexcept {
         alignas(8) uint8_t node2[16]{};
         *reinterpret_cast<uint8_t**>(node1) = val1;
         *reinterpret_cast<uint8_t**>(node2) = val2;
-        const uint32_t b1 = Hash61Exact("GFX_btn_ok") & 15u;
-        const uint32_t b2 = Hash61Exact("GFX_btn_no") & 15u;
+        const uint32_t b1 = algo::Hash61Exact("GFX_btn_ok") & 15u;
+        const uint32_t b2 = algo::Hash61Exact("GFX_btn_no") & 15u;
         buckets[b1] = node1;
         if (b2 == b1) {
             *reinterpret_cast<uint8_t**>(node1 + 8) = node2;

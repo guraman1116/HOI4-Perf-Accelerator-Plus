@@ -12,6 +12,7 @@ struct CollapseAccelContext {
     FnPreFlush            pre_theatre_flush_fn  = nullptr;
     uint32_t              off_gs_tag_to_idx     = 0u;
     uint32_t              main_thread_id        = 0u;
+    bool (*install_area_batch)(uintptr_t) = nullptr;
 };
 
 bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx);

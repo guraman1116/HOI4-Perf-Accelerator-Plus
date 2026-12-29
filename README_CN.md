@@ -59,15 +59,15 @@
 每项优化均针对实测剖析确认的 `hoi4.exe` 引擎瓶颈，严格保证 **100% 比特精确**。
 
 ### 一、原生 C++ 模拟、补给、寻路与 AI 热点
-1. **P-WCH 补给 Dijkstra 见证缓存、4 叉索引堆、海军散射差分与零抖动补给缓冲池**
+1. **P-WCH 补给 Dijkstra 见证缓存、保留同分候选的二叉堆、海军散射差分与零抖动补给缓冲池**
    - **Paradox 局限**：补给系统每日 24 小时反复重跑全图 Dijkstra、26 KB 海域 `memset` 与 5,000 海省散射、临时 `RobinHoodMap24` 堆分配（约 `30 GB`）以及 `CSupplySparseMap` 拆建抖动（`150 GB+`）；陆/海/铁路/地区寻路依赖标量二叉堆与 `330–528 KB` 标量归零。
-   - **改进**：部署 **P-WCH** 按国补给 Dijkstra 最小见证缓存（含 128-bit 铁路图内容哈希与比特精确 `RH24`/`RH12` 槽位回放）、**P-WCH** `UpdateNavalSupplyZones` 输出差分跳散射、TLS `FlatGenMemo` 取代 `SupplyNonLocalRoute`/`SupplyMemoLookup` 堆表、**S-FOLD** 补给站摩托化外提与预留、`CSupplySparseMap` 容量保留池、Floyd/16B 紧致键 4 叉索引堆、静态海域 CSR、零分配 TLS A\* 与 ERMS `rep stosb`。
+   - **改进**：部署 **P-WCH** 按国补给 Dijkstra 最小见证缓存（含 128-bit 铁路图内容哈希与布局稳定时的精确 `RH24`/`RH12` 槽位回放）、**P-WCH** `UpdateNavalSupplyZones` 输出差分跳散射、TLS `FlatGenMemo` 取代 `SupplyNonLocalRoute`/`SupplyMemoLookup` 堆表、**S-FOLD** 补给站摩托化外提与预留、`CSupplySparseMap` 容量保留池、16B 堆项与独立候选快照、静态海域 CSR、零分配 TLS A\* 与 ERMS `rep stosb`。
 2. **补给计分、摩托化系数、Robin-Hood 哈希表与 `CFixedPoint::Sqrt`**
    - **Paradox 局限**：每小时补给工作线程对摩托化数组做冗余双趟线性扫描、迭代累加补给分值、以完整栈帧频繁查 `RH24`/`RH160` 补给表，并反复计算相同定点数平方根。
    - **改进**：将 `GetSupplyMotorizationFactor` 融合为单趟 SSE2，以 `O(1)` 高斯闭式公式取代迭代循环，部署零压栈只读 Robin-Hood 探针与 1,024 槽无锁 TLS `CFixedPoint::Sqrt` 缓存，并将 `rep stosw` 升级为 ERMS `rep stosb`。
-3. **和会与国家崩裂战区批处理、`CArea` 重建与外交目标采集加速**
-   - **Paradox 局限**：大型和会结算及脚本化国家崩裂/内战事件（`CEvent::ExecuteImmediate` / `CSelectEventOptionCommand::Execute` 连续割让数十个地区）期间，`ApplyTreaty` / `ReturnOccupation` / `SetController` 每割让或交还一个地区就会触发一次全图 `CEnemiesArea` + `CTheatreManager` + `CArea` 重建，叠加线性 `CArea::AddProvince`、192 字节步长 `CArea` $O(N \times M)$ 匹配及外交关系扫表，造成数秒级卡死。
-   - **改进**：合并级联 `CEnemiesArea` 重建并在脚本事件与地区控制权转移外层通过 SEH 安全守卫复用原版引用计数 `CTheatreManager::BeginBundle`/`EndBundle` 将数十至数百次战区重建折叠为单次批处理（《黑冰》累计省去 `1,266` 次冗余和会全图重建，《烈焰升腾》省去 `252` 次）；用基线 SSE2 与代数戳开放寻址哈希将 `CArea::AddProvince`、192B 步长匹配及 16B 边界对求交降至 $O(N+M)$；并为 `CDiplomacy::HasSpecialRel`、`HasAccessTo` 与 `HasWarGoalOrSpecialAccess` 部署无分支二分与空表快返路径。
+3. **区域重建与外交查询加速**
+   - 用 SSE2 和哈希表加速省份登记、`CArea` 匹配与边界求交，外交关系查询保留二分查找和空表快返。
+   - 默认按原版顺序重建敌区和战区。`[sim_accel] theatre_bundle = 1` 保留旧批处理供对照，可能改变战线和随机序列，联机请保持默认关闭（[#13](https://github.com/nsYW/HOI4-Perf-Accelerator/issues/13)）。
 4. **战略空军、战线命令组、部队属性、装备库存与单位扫清**
    - **Paradox 局限**：`CStrategicAirManager` 与 `AirBaseUpdate` 存在严重缓存抖动；`COrder::GetRootGroup`/`GetParentGroup` 在 Release 下残留 $O(N^2)$ 调试断言与 16 核自旋读写锁争用；`AccumulateSubUnitStats` 标量逐项遍历 78 项稀疏属性；`CEquipmentStockpile` 与 `HasWarBetweenProvinces` 线性扫描。
    - **改进**：实施战略空军 S-FOLD 循环反转、BSR 融合 `AirBaseUpdate`、64 分片无锁 SeqLock `COrder::GetRootGroup`/`GetParentGroup` + SSE2 `COrderGroupList::FindOwnerOf`、78 项属性 4 路 SSE2 零块快跳、SSE2 `CEquipmentStockpile::IsAllZero`/`GetAmount`、稀疏集合 `O(1)` 交换删除及 SSE2 `HasWarBetweenProvinces`/`SubUnitMatchesList`。

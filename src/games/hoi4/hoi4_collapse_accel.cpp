@@ -423,21 +423,27 @@ bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx) {
     }
     g_hooks_installed = 0u;
 
-    if (s.rva_theatre_begin_bundle && s.rva_theatre_end_bundle &&
+    if (ctx.install_area_batch && ctx.pre_theatre_flush_fn &&
+        s.rva_theatre_begin_bundle && s.rva_theatre_end_bundle &&
         s.rva_theatre_batch_refcount && s.rva_theatre_batch_refcount2) {
-        g_fn_begin_bundle   = reinterpret_cast<FnVoid>(host_base + s.rva_theatre_begin_bundle);
-        g_fn_end_bundle     = reinterpret_cast<FnVoid>(host_base + s.rva_theatre_end_bundle);
-        g_theatre_refcount  = reinterpret_cast<const int32_t*>(host_base + s.rva_theatre_batch_refcount);
-        g_theatre_refcount2 = reinterpret_cast<const int32_t*>(host_base + s.rva_theatre_batch_refcount2);
-
-        InstallOneHook(host_base, "HOI4_EventExecImmediate",
-                       s.rva_event_exec_immediate, s.near_event_exec_immediate,
-                       reinterpret_cast<void*>(&DetourEventExecImmediate),
-                       reinterpret_cast<void**>(&g_orig_event_exec_immediate));
-        InstallOneHook(host_base, "HOI4_SelectEventOption",
-                       s.rva_select_event_option, s.near_select_event_option,
-                       reinterpret_cast<void*>(&DetourSelectEventOption),
-                       reinterpret_cast<void**>(&g_orig_select_event_option));
+        eng::patch::PatchTransaction batch;
+        if (InstallOneHook(host_base, "HOI4_EventExecImmediate",
+                           s.rva_event_exec_immediate, s.near_event_exec_immediate,
+                           reinterpret_cast<void*>(&DetourEventExecImmediate),
+                           reinterpret_cast<void**>(&g_orig_event_exec_immediate)) &&
+            InstallOneHook(host_base, "HOI4_SelectEventOption",
+                           s.rva_select_event_option, s.near_select_event_option,
+                           reinterpret_cast<void*>(&DetourSelectEventOption),
+                           reinterpret_cast<void**>(&g_orig_select_event_option)) &&
+            ctx.install_area_batch(host_base)) {
+            g_fn_begin_bundle   = reinterpret_cast<FnVoid>(host_base + s.rva_theatre_begin_bundle);
+            g_fn_end_bundle     = reinterpret_cast<FnVoid>(host_base + s.rva_theatre_end_bundle);
+            g_theatre_refcount  = reinterpret_cast<const int32_t*>(host_base + s.rva_theatre_batch_refcount);
+            g_theatre_refcount2 = reinterpret_cast<const int32_t*>(host_base + s.rva_theatre_batch_refcount2);
+            batch.Commit();
+        } else {
+            g_hooks_installed = 0u;
+        }
     }
 
     if (s.rva_carea_add_province && s.near_carea_add_province >= 5 &&

@@ -658,10 +658,11 @@ void _mi_arena_free(void* p, size_t size, size_t committed_size, mi_memid_t memi
   if (mi_memkind_is_os(memid.memkind)) {
     // was a direct OS allocation, pass through
     if (!all_committed && committed_size > 0) {
-      // if partially committed, adjust the committed stats (as `_mi_os_free` will increase decommit by the full size)
+      // Only the committed slices were charged. Do not subtract the full
+      // reservation a second time when returning it to the OS.
       _mi_stat_decrease(&_mi_stats_main.committed, committed_size);
     }
-    _mi_os_free(p, size, memid);
+    _mi_os_free_ex(p, size, all_committed, memid);
   }
   else if (memid.memkind == MI_MEM_ARENA) {
     // allocated in an arena
