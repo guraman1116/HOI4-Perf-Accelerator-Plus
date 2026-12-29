@@ -18,6 +18,7 @@ struct CollapseAccelContext {
 bool InitCollapseAccel(uintptr_t host_base, const CollapseAccelContext& ctx);
 
 void SetCollapseMainThreadId(uint32_t tid) noexcept;
+uint32_t GetCollapseMainThreadId() noexcept;
 
 void RunWithCollapseTheatreBundle(void (*body)(void*), void* ctx);
 uint64_t RunWithCollapseTheatreBundleU64(uint64_t (*body)(void*), void* ctx);

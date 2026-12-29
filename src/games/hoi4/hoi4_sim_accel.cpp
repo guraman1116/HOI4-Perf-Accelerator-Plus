@@ -6224,57 +6224,162 @@ uint8_t __fastcall DetourHasBlockingUnitOrder(const uint8_t* self, int32_t mode)
     return 0u;
 }
 
-using FnEnemiesRebuildDirty = void(__fastcall*)();
-using FnPeaceApplyTreaty    = void(__fastcall*)(void* peace_conf);
-using FnPeaceOnActions      = void(__fastcall*)(void* peace_conf);
-using FnPeaceReturnOcc      = void(__fastcall*)(const void* tagA, uint8_t flagA, const void* tagB, uint8_t flagB);
-using FnStateReturnOcc      = void(__fastcall*)(void* state, const void* tag, uint8_t flag);
-using FnStateSetCtrl        = void(__fastcall*)(void* state, uint32_t new_ctrl_tag, uint8_t update_provs, uint8_t flag);
-using FnEnemiesRegProvs     = void(__fastcall*)(void* area_mgr);
-using FnArr8PushBack        = void(__fastcall*)(void* arr, const void* item_ptr);
+using FnEnemiesRebuildDirty   = void(__fastcall*)();
+using FnPeaceApplyTreaty      = void(__fastcall*)(void* peace_conf);
+using FnPeaceOnActions        = void(__fastcall*)(void* peace_conf);
+using FnPeaceReturnOcc        = void(__fastcall*)(const void* tagA, uint8_t flagA, const void* tagB, uint8_t flagB);
+using FnStateReturnOcc        = void(__fastcall*)(void* state, const void* tag, uint8_t flag);
+using FnStateSetCtrl          = void(__fastcall*)(void* state, uint32_t new_ctrl_tag, uint8_t update_provs, uint8_t flag);
+using FnTheatreVoid           = void(__fastcall*)();
+using FnTheatreFlushEnemies   = void(__fastcall*)(void* countries_arr);
+using FnEnemiesRegProvs       = void(__fastcall*)(void* area_mgr);
+using FnArr8PushBack          = void(__fastcall*)(void* arr, const void* item_ptr);
 
-FnEnemiesRebuildDirty g_orig_enemies_rebuild_dty = nullptr;
-FnPeaceApplyTreaty    g_orig_peace_apply_treaty  = nullptr;
-FnPeaceOnActions      g_orig_peace_on_actions    = nullptr;
-FnPeaceReturnOcc      g_orig_peace_return_occ    = nullptr;
-FnStateReturnOcc      g_orig_state_return_occ    = nullptr;
-FnStateSetCtrl        g_orig_state_set_ctrl      = nullptr;
-FnEnemiesRegProvs     g_orig_enemies_reg_provs   = nullptr;
-FnArr8PushBack        g_arr8_push_back           = nullptr;
-FnSupParTask          g_orig_sup_par_score_accum = nullptr;
+FnEnemiesRebuildDirty g_orig_enemies_rebuild_dty   = nullptr;
+FnPeaceApplyTreaty    g_orig_peace_apply_treaty    = nullptr;
+FnPeaceOnActions      g_orig_peace_on_actions      = nullptr;
+FnPeaceReturnOcc      g_orig_peace_return_occ      = nullptr;
+FnStateReturnOcc      g_orig_state_return_occ      = nullptr;
+FnStateSetCtrl        g_orig_state_set_ctrl        = nullptr;
+FnTheatreVoid         g_orig_theatre_begin_bundle  = nullptr;
+FnTheatreVoid         g_orig_theatre_end_bundle    = nullptr;
+FnTheatreVoid         g_orig_theatre_reset_rebuild = nullptr;
+FnTheatreFlushEnemies g_orig_theatre_flush_enemies = nullptr;
+FnEnemiesRegProvs     g_orig_enemies_reg_provs     = nullptr;
+FnArr8PushBack        g_arr8_push_back             = nullptr;
+FnSupParTask          g_orig_sup_par_score_accum   = nullptr;
+
+const int32_t* g_theatre_refcount_slot  = nullptr;
+const int32_t* g_theatre_refcount2_slot = nullptr;
+uintptr_t      g_native_wl_beg[4]{};
+uintptr_t      g_native_wl_end[4]{};
+uint32_t       g_native_wl_count        = 0u;
 
 uint32_t g_wave15_hooked              = 0;
 uint64_t g_peace_area_rebuilds_saved  = 0;
 
-thread_local ckit::ScopedDeferredCoalescer t_enemies_area_coalescer;
+constexpr uint32_t kMaxNativeBundleStack = 64u;
+thread_local uint8_t  t_native_bundle_clean[kMaxNativeBundleStack]{};
+thread_local uint32_t t_native_bundle_len       = 0u;
+thread_local uint32_t t_clean_bundle_depth      = 0u;
+thread_local uint32_t t_explicit_defer_depth    = 0u;
+thread_local bool     t_enemies_rebuild_pending = false;
+thread_local bool     t_in_enemies_flush        = false;
+
+inline bool IsMainThreadForAreaBatch() noexcept {
+    const uint32_t mtid = GetCollapseMainThreadId();
+    return mtid != 0u && GetCurrentThreadId() == mtid;
+}
+
+inline bool IsNativeTheatreBundleActive() noexcept {
+    if (!g_gamestate_slot || !(*g_gamestate_slot)) return false;
+    if (!g_theatre_refcount_slot || !g_theatre_refcount2_slot) return false;
+    const int32_t c1 = *g_theatre_refcount_slot;
+    const int32_t c2 = *g_theatre_refcount2_slot;
+    if (c1 <= 0 || c1 > 4096 || c2 <= 0 || c2 > 4096) return false;
+    const uint8_t l1 = *(reinterpret_cast<const uint8_t*>(g_theatre_refcount_slot) + 5u);
+    const uint8_t l2 = *(reinterpret_cast<const uint8_t*>(g_theatre_refcount2_slot) + 5u);
+    return l1 == 0u && l2 == 0u;
+}
 
 inline void FlushDeferredEnemiesAreaNow() {
-    t_enemies_area_coalescer.FlushNow([]() {
-        if (g_orig_enemies_rebuild_dty) {
-            g_orig_enemies_rebuild_dty();
-        }
-    });
+    if (!t_enemies_rebuild_pending || t_in_enemies_flush) return;
+    t_enemies_rebuild_pending = false;
+    if (!g_orig_enemies_rebuild_dty) return;
+    t_in_enemies_flush = true;
+    __try {
+        g_orig_enemies_rebuild_dty();
+    } __finally {
+        t_in_enemies_flush = false;
+    }
 }
 
 struct ScopedDeferEnemiesArea {
-    ScopedDeferEnemiesArea() noexcept { t_enemies_area_coalescer.Enter(); }
+    ScopedDeferEnemiesArea() noexcept { ++t_explicit_defer_depth; }
     ~ScopedDeferEnemiesArea() {
-        t_enemies_area_coalescer.Leave([]() {
-            if (g_orig_enemies_rebuild_dty) {
-                g_orig_enemies_rebuild_dty();
-            }
-        });
+        if (t_explicit_defer_depth > 0u) {
+            --t_explicit_defer_depth;
+        }
+        if (t_explicit_defer_depth == 0u && t_clean_bundle_depth == 0u) {
+            FlushDeferredEnemiesAreaNow();
+        }
     }
 };
 
 void __fastcall DetourEnemiesRebuildDirty() {
-    if (t_enemies_area_coalescer.DeferOrRun([]() {
-            if (g_orig_enemies_rebuild_dty) {
-                g_orig_enemies_rebuild_dty();
-            }
-        })) {
+    if (!t_in_enemies_flush &&
+        IsMainThreadForAreaBatch() &&
+        IsNativeTheatreBundleActive() &&
+        (t_clean_bundle_depth > 0u || t_explicit_defer_depth > 0u)) {
+        t_enemies_rebuild_pending = true;
         ++g_peace_area_rebuilds_saved;
+        return;
     }
+    t_enemies_rebuild_pending = false;
+    if (g_orig_enemies_rebuild_dty) {
+        g_orig_enemies_rebuild_dty();
+    }
+}
+
+void PushNativeBundleFrame(uintptr_t ret_addr) noexcept {
+    if (!IsMainThreadForAreaBatch()) return;
+    if (g_theatre_refcount_slot && g_theatre_refcount2_slot &&
+        *g_theatre_refcount_slot <= 0 && *g_theatre_refcount2_slot <= 0) {
+        t_native_bundle_len  = 0u;
+        t_clean_bundle_depth = 0u;
+    }
+    bool clean = false;
+    for (uint32_t i = 0; i < g_native_wl_count; ++i) {
+        if (ret_addr >= g_native_wl_beg[i] && ret_addr < g_native_wl_end[i]) {
+            clean = true;
+            break;
+        }
+    }
+    if (t_native_bundle_len < kMaxNativeBundleStack) {
+        t_native_bundle_clean[t_native_bundle_len++] = clean ? 1u : 0u;
+        if (clean) ++t_clean_bundle_depth;
+    }
+}
+
+void PopNativeBundleFrameAndMaybeFlush() {
+    if (!IsMainThreadForAreaBatch()) return;
+    bool should_flush = false;
+    if (t_native_bundle_len > 0u) {
+        const bool was_clean = (t_native_bundle_clean[--t_native_bundle_len] != 0u);
+        if (was_clean && t_clean_bundle_depth > 0u) {
+            --t_clean_bundle_depth;
+            if (t_clean_bundle_depth == 0u) {
+                should_flush = true;
+            }
+        }
+    }
+    if (g_theatre_refcount_slot && g_theatre_refcount2_slot &&
+        (*g_theatre_refcount_slot <= 1 || *g_theatre_refcount2_slot <= 1)) {
+        should_flush = true;
+    }
+    if (should_flush) {
+        FlushDeferredEnemiesAreaNow();
+    }
+}
+
+void __fastcall DetourTheatreBeginBundle() {
+    PushNativeBundleFrame(reinterpret_cast<uintptr_t>(_ReturnAddress()));
+    g_orig_theatre_begin_bundle();
+}
+
+void __fastcall DetourTheatreEndBundle() {
+    PopNativeBundleFrameAndMaybeFlush();
+    g_orig_theatre_end_bundle();
+}
+
+void __fastcall DetourTheatreResetRebuild() {
+    FlushDeferredEnemiesAreaNow();
+    g_orig_theatre_reset_rebuild();
+}
+
+void __fastcall DetourTheatreFlushEnemies(void* countries_arr) {
+    FlushDeferredEnemiesAreaNow();
+    g_orig_theatre_flush_enemies(countries_arr);
 }
 
 void __fastcall DetourPeaceApplyTreaty(void* peace_conf) {
@@ -6340,6 +6445,71 @@ void __fastcall DetourStateSetCtrl(void* state, uint32_t new_ctrl_tag, uint8_t u
     RunWithCollapseTheatreBundle(&CallOrigStateSetCtrl, &args);
 }
 
+bool InstallNativeAreaBatch(uintptr_t host_base) {
+    const auto& s = hoi4_sigs::g_sigs;
+    if (!g_gamestate_slot ||
+        !s.rva_theatre_batch_refcount || !s.rva_theatre_batch_refcount2 ||
+        !s.rva_enemies_rebuild_dty || !s.rva_peace_apply_treaty ||
+        !s.rva_peace_on_actions || !s.rva_theatre_end_bundle ||
+        !s.rva_theatre_reset_rebuild || !s.rva_theatre_flush_enemies) {
+        return false;
+    }
+    auto add = [host_base](const char* name, uint32_t rva, uint8_t len, auto detour, auto& original) {
+        if (!rva || len < 5) return false;
+        const uintptr_t addr = host_base + rva;
+        const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
+        void* orig = nullptr;
+        if (!eng::patch::InstallInlineAuto(name, addr, len, abs_len ? abs_len : 14,
+                                           reinterpret_cast<void*>(detour), &orig)) return false;
+        original = reinterpret_cast<decltype(detour)>(orig);
+        return true;
+    };
+    g_theatre_refcount_slot  = reinterpret_cast<const int32_t*>(host_base + s.rva_theatre_batch_refcount);
+    g_theatre_refcount2_slot = reinterpret_cast<const int32_t*>(host_base + s.rva_theatre_batch_refcount2);
+    g_native_wl_count        = 0u;
+    for (uint32_t i = 0; i < s.native_bundle_wl_count && i < 4u; ++i) {
+        if (s.rva_native_bundle_wl_beg[i] && s.rva_native_bundle_wl_end[i] > s.rva_native_bundle_wl_beg[i]) {
+            g_native_wl_beg[g_native_wl_count] = host_base + s.rva_native_bundle_wl_beg[i];
+            g_native_wl_end[g_native_wl_count] = host_base + s.rva_native_bundle_wl_end[i];
+            ++g_native_wl_count;
+        }
+    }
+
+    eng::patch::PatchTransaction batch;
+    if (!add("HOI4_EnemiesRebuildDirty", s.rva_enemies_rebuild_dty, s.near_enemies_rebuild_dty,
+             &DetourEnemiesRebuildDirty, g_orig_enemies_rebuild_dty) ||
+        !add("HOI4_PeaceApplyTreaty", s.rva_peace_apply_treaty, s.near_peace_apply_treaty,
+             &DetourPeaceApplyTreaty, g_orig_peace_apply_treaty) ||
+        !add("HOI4_PeaceOnActions", s.rva_peace_on_actions, s.near_peace_on_actions,
+             &DetourPeaceOnActions, g_orig_peace_on_actions) ||
+        !add("HOI4_TheatreEndBundle", s.rva_theatre_end_bundle, s.near_theatre_end_bundle,
+             &DetourTheatreEndBundle, g_orig_theatre_end_bundle) ||
+        !add("HOI4_TheatreResetRebuild", s.rva_theatre_reset_rebuild, s.near_theatre_reset_rebuild,
+             &DetourTheatreResetRebuild, g_orig_theatre_reset_rebuild) ||
+        !add("HOI4_TheatreFlushEnemies", s.rva_theatre_flush_enemies, s.near_theatre_flush_enemies,
+             &DetourTheatreFlushEnemies, g_orig_theatre_flush_enemies)) {
+        g_theatre_refcount_slot  = nullptr;
+        g_theatre_refcount2_slot = nullptr;
+        g_native_wl_count        = 0u;
+        return false;
+    }
+    batch.Commit();
+    g_wave15_hooked += 6u;
+
+    if (s.rva_theatre_begin_bundle && g_native_wl_count > 0u) {
+        void* orig = nullptr;
+        if (eng::patch::InstallInlineVerified("HOI4_TheatreBeginBundle",
+                                              host_base + s.rva_theatre_begin_bundle,
+                                              0x80u, true,
+                                              reinterpret_cast<void*>(&DetourTheatreBeginBundle),
+                                              &orig)) {
+            g_orig_theatre_begin_bundle = reinterpret_cast<FnTheatreVoid>(orig);
+            g_wave15_hooked += 1u;
+        }
+    }
+    return true;
+}
+
 bool InstallAreaBatch(uintptr_t host_base) {
     const auto& s = hoi4_sigs::g_sigs;
     auto add = [host_base](const char* name, uint32_t rva, uint8_t len, auto detour, auto& original) {
@@ -6352,19 +6522,13 @@ bool InstallAreaBatch(uintptr_t host_base) {
         original = reinterpret_cast<decltype(detour)>(orig);
         return true;
     };
-    if (!add("HOI4_EnemiesRebuildDirty", s.rva_enemies_rebuild_dty, s.near_enemies_rebuild_dty,
-             &DetourEnemiesRebuildDirty, g_orig_enemies_rebuild_dty) ||
-        !add("HOI4_PeaceApplyTreaty", s.rva_peace_apply_treaty, s.near_peace_apply_treaty,
-             &DetourPeaceApplyTreaty, g_orig_peace_apply_treaty) ||
-        !add("HOI4_PeaceOnActions", s.rva_peace_on_actions, s.near_peace_on_actions,
-             &DetourPeaceOnActions, g_orig_peace_on_actions) ||
-        !add("HOI4_PeaceReturnOcc", s.rva_peace_return_occ, s.near_peace_return_occ,
+    if (!add("HOI4_PeaceReturnOcc", s.rva_peace_return_occ, s.near_peace_return_occ,
              &DetourPeaceReturnOcc, g_orig_peace_return_occ) ||
         !add("HOI4_StateReturnOcc", s.rva_state_return_occ, s.near_state_return_occ,
              &DetourStateReturnOcc, g_orig_state_return_occ) ||
         !add("HOI4_StateSetCtrl", s.rva_state_set_ctrl, s.near_state_set_ctrl,
              &DetourStateSetCtrl, g_orig_state_set_ctrl)) return false;
-    g_wave15_hooked += 6u;
+    g_wave15_hooked += 3u;
     return true;
 }
 
@@ -11741,6 +11905,11 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
     }
 
     if (cfg.wave27_stutter_and_workers && cfg.enable_collapse_accel) {
+        SetCollapseMainThreadId(GetCurrentThreadId());
+        const bool native_batch_ok = cfg.peace_and_area_accel ? InstallNativeAreaBatch(host_base) : false;
+        if (native_batch_ok) {
+            any = true;
+        }
         CollapseAccelContext cctx{};
         cctx.gamestate_slot       = g_gamestate_slot;
         cctx.tag_get_country_fn   = g_orig_tag_get_country
@@ -11748,7 +11917,7 @@ bool InitSimAccel(uintptr_t host_base, const SimAccelConfig& cfg) {
             : (s.rva_tag_get_country
                 ? reinterpret_cast<CollapseAccelContext::FnTagGetCountry>(host_base + s.rva_tag_get_country)
                 : nullptr);
-        if (cfg.theatre_bundle && cfg.peace_and_area_accel) {
+        if (cfg.theatre_bundle && native_batch_ok) {
             cctx.install_area_batch   = &InstallAreaBatch;
             cctx.pre_theatre_flush_fn = &FlushDeferredEnemiesAreaNow;
         }
@@ -14408,9 +14577,47 @@ bool RunSimAccelUnitTests() {
     {
         static uint32_t s_rebuild_calls = 0u;
         s_rebuild_calls = 0u;
-        const auto saved_orig = g_orig_enemies_rebuild_dty;
-        const uint64_t saved_cnt = g_peace_area_rebuilds_saved;
+        const auto saved_orig       = g_orig_enemies_rebuild_dty;
+        const auto saved_gs_w15     = g_gamestate_slot;
+        const auto saved_rc1        = g_theatre_refcount_slot;
+        const auto saved_rc2        = g_theatre_refcount2_slot;
+        const uint32_t saved_wl_cnt = g_native_wl_count;
+        uintptr_t saved_wl_beg[4]{};
+        uintptr_t saved_wl_end[4]{};
+        std::memcpy(saved_wl_beg, g_native_wl_beg, sizeof(saved_wl_beg));
+        std::memcpy(saved_wl_end, g_native_wl_end, sizeof(saved_wl_end));
+        const auto saved_mtid       = GetCollapseMainThreadId();
+        const uint64_t saved_cnt    = g_peace_area_rebuilds_saved;
+
+        alignas(8) uint8_t fake_gs_buf[16]{};
+        const uint8_t* fake_gs_slot = fake_gs_buf;
+        alignas(8) uint8_t fake_rc1_buf[16]{};
+        alignas(8) uint8_t fake_rc2_buf[16]{};
+        auto* rc1 = reinterpret_cast<int32_t*>(fake_rc1_buf);
+        auto* rc2 = reinterpret_cast<int32_t*>(fake_rc2_buf);
+
         g_orig_enemies_rebuild_dty = +[]() { ++s_rebuild_calls; };
+        g_gamestate_slot           = &fake_gs_slot;
+        g_theatre_refcount_slot    = rc1;
+        g_theatre_refcount2_slot   = rc2;
+        g_native_wl_beg[0]         = 0x200000u;
+        g_native_wl_end[0]         = 0x201000u;
+        g_native_wl_count          = 1u;
+        SetCollapseMainThreadId(GetCurrentThreadId());
+
+        *rc1 = 0; *rc2 = 0;
+        {
+            ScopedDeferEnemiesArea unbundled;
+            DetourEnemiesRebuildDirty();
+            DetourEnemiesRebuildDirty();
+        }
+        if (s_rebuild_calls != 2u || g_peace_area_rebuilds_saved != saved_cnt) {
+            printf("[FAIL] W15.1 unbundled rebuild must not defer (%u)\n", s_rebuild_calls);
+            return false;
+        }
+
+        s_rebuild_calls = 0u;
+        *rc1 = 1; *rc2 = 1;
         {
             ScopedDeferEnemiesArea outer;
             for (int k = 0; k < 250; ++k) {
@@ -14418,7 +14625,7 @@ bool RunSimAccelUnitTests() {
                 DetourEnemiesRebuildDirty();
             }
             if (s_rebuild_calls != 0u) {
-                printf("[FAIL] W15.1 rebuilt prematurely inside batch scope\n");
+                printf("[FAIL] W15.1 rebuilt prematurely inside native bundle\n");
                 return false;
             }
             FlushDeferredEnemiesAreaNow();
@@ -14429,11 +14636,46 @@ bool RunSimAccelUnitTests() {
             DetourEnemiesRebuildDirty();
             DetourEnemiesRebuildDirty();
         }
-        g_orig_enemies_rebuild_dty = saved_orig;
         if (s_rebuild_calls != 2u || (g_peace_area_rebuilds_saved - saved_cnt) != 252u) {
             printf("[FAIL] W15.1 Peace batch rebuild count mismatch (%u)\n", s_rebuild_calls);
             return false;
         }
+
+        s_rebuild_calls = 0u;
+        *rc1 = 0; *rc2 = 0;
+        PushNativeBundleFrame(0x100500u);
+        *rc1 = 1; *rc2 = 1;
+        DetourEnemiesRebuildDirty();
+        if (s_rebuild_calls != 1u) {
+            printf("[FAIL] W15.1 non-whitelisted frame must not defer (%u)\n", s_rebuild_calls);
+            return false;
+        }
+        PushNativeBundleFrame(0x200500u);
+        *rc1 = 2; *rc2 = 2;
+        for (int k = 0; k < 40; ++k) {
+            DetourEnemiesRebuildDirty();
+        }
+        if (s_rebuild_calls != 1u) {
+            printf("[FAIL] W15.1 nested whitelisted bundle did not defer (%u)\n", s_rebuild_calls);
+            return false;
+        }
+        PopNativeBundleFrameAndMaybeFlush();
+        *rc1 = 1; *rc2 = 1;
+        if (s_rebuild_calls != 2u) {
+            printf("[FAIL] W15.1 nested whitelisted bundle did not flush on exit (%u)\n", s_rebuild_calls);
+            return false;
+        }
+        PopNativeBundleFrameAndMaybeFlush();
+        *rc1 = 0; *rc2 = 0;
+
+        g_orig_enemies_rebuild_dty = saved_orig;
+        g_gamestate_slot           = saved_gs_w15;
+        g_theatre_refcount_slot    = saved_rc1;
+        g_theatre_refcount2_slot   = saved_rc2;
+        g_native_wl_count          = saved_wl_cnt;
+        std::memcpy(g_native_wl_beg, saved_wl_beg, sizeof(saved_wl_beg));
+        std::memcpy(g_native_wl_end, saved_wl_end, sizeof(saved_wl_end));
+        if (saved_mtid != 0u) SetCollapseMainThreadId(saved_mtid);
         g_peace_area_rebuilds_saved = saved_cnt;
 
         alignas(64) uint8_t fake_gs[0x400]{};

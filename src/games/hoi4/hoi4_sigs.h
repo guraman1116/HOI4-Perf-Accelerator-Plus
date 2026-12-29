@@ -591,6 +591,11 @@ struct ResolvedSigs {
     uint32_t rva_sv_get_country          = 0;
     uint32_t rva_sv_find_mio             = 0;
     uint32_t rva_sv_find_sp              = 0;
+    uint32_t rva_theatre_reset_rebuild   = 0;
+    uint32_t rva_theatre_flush_enemies   = 0;
+    uint32_t rva_native_bundle_wl_beg[4]{};
+    uint32_t rva_native_bundle_wl_end[4]{};
+    uint32_t native_bundle_wl_count      = 0;
 
     uint32_t off_task_impl              = 0;
     uint32_t off_task_state             = 0;
@@ -913,6 +918,9 @@ struct ResolvedSigs {
     uint8_t  near_mod_push_child         = 0;
     uint8_t  near_mod_copy_scaled        = 0;
     uint8_t  near_update_targeted_dec    = 0;
+    uint8_t  near_theatre_end_bundle     = 0;
+    uint8_t  near_theatre_reset_rebuild  = 0;
+    uint8_t  near_theatre_flush_enemies  = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;

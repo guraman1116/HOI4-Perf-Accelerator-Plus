@@ -385,6 +385,10 @@ void SetCollapseMainThreadId(uint32_t tid) noexcept {
     }
 }
 
+uint32_t GetCollapseMainThreadId() noexcept {
+    return g_main_tid.load(std::memory_order_relaxed);
+}
+
 void RunWithCollapseTheatreBundle(void (*body)(void*), void* ctx) {
     if (!g_fn_begin_bundle || !g_fn_end_bundle || !CanEnterTheatreBundle()) {
         body(ctx);

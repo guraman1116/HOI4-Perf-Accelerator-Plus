@@ -296,4 +296,7 @@
     X("open_texture_file", rva_open_texture_file, near_open_texture_file, 0x0783E18DB08875F1ULL, 0x0000000000000000ULL, 0xF5A37174506717DFULL, 0x0000000000000000ULL) \
     X("mp_steam_send_pkt", rva_mp_steam_send_pkt, near_mp_steam_send_pkt, 0xC6B916514AA4196DULL, 0x0000000000000000ULL, 0x18B770BA1548E2A3ULL, 0x0000000000000000ULL) \
     X("locked_remove_ptr", rva_locked_remove_ptr, near_locked_remove_ptr, 0xA6A0D66B538CD461ULL, 0x0000000000000000ULL, 0x575925872F248168ULL, 0x0000000000000000ULL) \
-    X("update_targeted_dec", rva_update_targeted_dec, near_update_targeted_dec, 0xA69E14F78F3C605DULL, 0x0000000000000000ULL, 0x67A052069B674CBFULL, 0x0000000000000000ULL)
+    X("update_targeted_dec", rva_update_targeted_dec, near_update_targeted_dec, 0xA69E14F78F3C605DULL, 0x0000000000000000ULL, 0x67A052069B674CBFULL, 0x0000000000000000ULL) \
+    X("theatre_end_bundle", rva_theatre_end_bundle, near_theatre_end_bundle, 0xAD693407E3B3526BULL, 0x0000000000000000ULL, 0x252CC5C9616FD1AEULL, 0x0000000000000000ULL) \
+    X("theatre_reset_rebuild", rva_theatre_reset_rebuild, near_theatre_reset_rebuild, 0xF52A15E9A9B5E89BULL, 0x0000000000000000ULL, 0x1146216843B72EA7ULL, 0x0000000000000000ULL) \
+    X("theatre_flush_enemies", rva_theatre_flush_enemies, near_theatre_flush_enemies, 0x367A3788B27DE014ULL, 0x0000000000000000ULL, 0xDE637BFEDC9FC813ULL, 0x0000000000000000ULL)

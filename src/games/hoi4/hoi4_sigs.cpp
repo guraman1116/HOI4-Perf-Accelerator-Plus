@@ -23,12 +23,12 @@ namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u;
 constexpr uint32_t kCacheVersion = 55u;
-constexpr uint32_t kRvaSlotCount = 568u;
+constexpr uint32_t kRvaSlotCount = 579u;
 constexpr uint32_t kOffSlotCount = 30u;
 constexpr uint32_t kExtraBytes   = 336u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v56_utd_mio_sp_scoped_trigger";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v58_native_enemies_wl";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -4627,6 +4627,11 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_sv_get_country);
     rvas.push_back(s.rva_sv_find_mio);
     rvas.push_back(s.rva_sv_find_sp);
+    rvas.push_back(s.rva_theatre_reset_rebuild);
+    rvas.push_back(s.rva_theatre_flush_enemies);
+    for (uint32_t i = 0; i < 4u; ++i) rvas.push_back(s.rva_native_bundle_wl_beg[i]);
+    for (uint32_t i = 0; i < 4u; ++i) rvas.push_back(s.rva_native_bundle_wl_end[i]);
+    rvas.push_back(s.native_bundle_wl_count);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4962,6 +4967,9 @@ void PackToVectors(const ResolvedSigs& s,
     extra[322] = s.near_mod_copy_scaled;
     extra[323] = s.near_frontend_idler_rndr;
     extra[324] = s.near_update_targeted_dec;
+    extra[325] = s.near_theatre_end_bundle;
+    extra[326] = s.near_theatre_reset_rebuild;
+    extra[327] = s.near_theatre_flush_enemies;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5512,6 +5520,11 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_sv_get_country          = rvas[565];
     s.rva_sv_find_mio             = rvas[566];
     s.rva_sv_find_sp              = rvas[567];
+    s.rva_theatre_reset_rebuild   = rvas[568];
+    s.rva_theatre_flush_enemies   = rvas[569];
+    for (uint32_t i = 0; i < 4u; ++i) s.rva_native_bundle_wl_beg[i] = rvas[570u + i];
+    for (uint32_t i = 0; i < 4u; ++i) s.rva_native_bundle_wl_end[i] = rvas[574u + i];
+    s.native_bundle_wl_count      = std::min<uint32_t>(rvas[578], 4u);
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5846,6 +5859,9 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_mod_copy_scaled        = extra[322];
     s.near_frontend_idler_rndr    = extra[323];
     s.near_update_targeted_dec    = extra[324];
+    s.near_theatre_end_bundle     = extra[325];
+    s.near_theatre_reset_rebuild  = extra[326];
+    s.near_theatre_flush_enemies  = extra[327];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -7065,6 +7081,121 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             out.rva_theatre_end_bundle      = end_fn;
             out.rva_theatre_batch_refcount  = ref_rva;
             out.rva_theatre_batch_refcount2 = ref2_rva;
+
+            if (out.rva_peace_apply_treaty) {
+                const uint32_t asz = fn_size_of(out.rva_peace_apply_treaty, 0u);
+                const uint8_t* ap = (asz >= 0x400u) ? pe.RvaToPtr(out.rva_peace_apply_treaty, asz) : nullptr;
+                if (ap) {
+                    uint32_t prev_off = 0u, prev_dst = 0u, hit_reset = 0u;
+                    ForEachDecodedDirectCall(pe, out.rva_peace_apply_treaty, ap, asz, 0u, 1u,
+                                             [&](uint32_t off, uint32_t dst) {
+                        if (dst == end_fn && prev_dst != 0u && off > prev_off && (off - prev_off) <= 16u) {
+                            const uint32_t rsz = fn_size_of(prev_dst, 0u);
+                            if (rsz >= 80u && rsz <= 320u) {
+                                std::vector<sig_engine::FnRef> rrefs;
+                                if (sig_engine::EnumerateFunctionRefs(pe, prev_dst, rrefs, rsz)) {
+                                    bool has_r1 = false, has_r2 = false;
+                                    for (const auto& rr : rrefs) {
+                                        if (rr.target_rva == ref_rva)  has_r1 = true;
+                                        if (rr.target_rva == ref2_rva) has_r2 = true;
+                                    }
+                                    if (has_r1 && has_r2) {
+                                        hit_reset = prev_dst;
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        prev_off = off;
+                        prev_dst = dst;
+                        return true;
+                    });
+                    if (hit_reset) {
+                        out.rva_theatre_reset_rebuild = hit_reset;
+                    }
+                }
+            }
+
+            if (out.rva_enemies_rebuild_dty) {
+                uint32_t flush_hit = 0u, flush_cnt = 0u;
+                ForEachCallTo(pe, out.rva_enemies_rebuild_dty, [&](uint32_t call_rva) {
+                    const uint32_t cfn = ResolveRootFunctionRva(pe, call_rva);
+                    if (!cfn || cfn == prov_ctrl_fn || cfn == flush_hit) return true;
+                    const uint32_t csz = fn_size_of(cfn, 0u);
+                    if (csz < 160u || csz > 600u) return true;
+                    std::vector<sig_engine::FnRef> crefs;
+                    if (!sig_engine::EnumerateFunctionRefs(pe, cfn, crefs, csz)) return true;
+                    bool has_r2 = false;
+                    for (const auto& cr : crefs) {
+                        if (cr.target_rva == ref2_rva) {
+                            has_r2 = true;
+                            break;
+                        }
+                    }
+                    if (has_r2) {
+                        flush_hit = cfn;
+                        ++flush_cnt;
+                    }
+                    return true;
+                });
+                if (flush_cnt == 1u && flush_hit) {
+                    out.rva_theatre_flush_enemies = flush_hit;
+                }
+            }
+
+            uint32_t state_upd_ctrl_fn = 0u;
+            if (prov_ctrl_fn) {
+                const uint32_t pfsz = fn_size_of(prov_ctrl_fn, 0u);
+                const uint8_t* pp = (pfsz >= 0x40u) ? pe.RvaToPtr(prov_ctrl_fn, pfsz) : nullptr;
+                if (pp) {
+                    uint32_t prev_off = 0u, prev_dst = 0u;
+                    ForEachDecodedDirectCall(pe, prov_ctrl_fn, pp, pfsz, 0u, 1u, [&](uint32_t off, uint32_t dst) {
+                        if (dst == end_fn && prev_dst != 0u && prev_dst != begin_fn && off > prev_off && (off - prev_off) <= 24u) {
+                            state_upd_ctrl_fn = prev_dst;
+                            return false;
+                        }
+                        prev_off = off;
+                        prev_dst = dst;
+                        return true;
+                    });
+                }
+            }
+
+            auto add_wl = [&](uint32_t fn_rva) {
+                if (!fn_rva || out.native_bundle_wl_count >= 4u) return;
+                uint32_t b = 0u, e = 0u;
+                if (!pe.LookupFunction(fn_rva, b, e) || b != fn_rva || e <= b) return;
+                for (uint32_t i = 0; i < out.native_bundle_wl_count; ++i) {
+                    if (out.rva_native_bundle_wl_beg[i] == b) return;
+                }
+                const uint32_t idx = out.native_bundle_wl_count++;
+                out.rva_native_bundle_wl_beg[idx] = b;
+                out.rva_native_bundle_wl_end[idx] = e;
+            };
+
+            const uint32_t conq1 = ResolveUniqueStringFn(pe, "Conquer happened as ", 21, true);
+            const uint32_t conq2 = ResolveUniqueStringFn(pe, "Conquered ", 11, true);
+            if (prov_ctrl_fn) {
+                ForEachCallTo(pe, begin_fn, [&](uint32_t call_rva) {
+                    const uint32_t cfn = ResolveRootFunctionRva(pe, call_rva);
+                    if (!cfn || cfn == prov_ctrl_fn) return true;
+                    const uint32_t csz = fn_size_of(cfn, 0u);
+                    const uint8_t* cp = (csz >= 0x100u && csz <= 0x4000u) ? pe.RvaToPtr(cfn, csz) : nullptr;
+                    if (!cp) return true;
+                    uint32_t c_prov = 0u, c_end = 0u, c_st = 0u;
+                    ForEachDecodedDirectCall(pe, cfn, cp, csz, 0u, 1u, [&](uint32_t, uint32_t dst) {
+                        if (dst == prov_ctrl_fn) ++c_prov;
+                        else if (dst == end_fn) ++c_end;
+                        else if (state_upd_ctrl_fn && dst == state_upd_ctrl_fn) ++c_st;
+                        return true;
+                    });
+                    if (c_prov >= 1u && c_end >= 1u &&
+                        (cfn == conq1 || cfn == conq2 || (c_st == 1u && c_end == 1u))) {
+                        add_wl(cfn);
+                    }
+                    return true;
+                });
+            }
         }
     }
 
@@ -9798,7 +9929,6 @@ void ApplyHoi4OverrideTable(const sig_engine::PeView& pe,
     HOI4_APPLY_RVA_OV("sup_dist_nonlast",        rva_sup_dist_nonlast)
     HOI4_APPLY_RVA_OV("sup_dist_last",           rva_sup_dist_last)
     HOI4_APPLY_RVA_OV("theatre_begin_bundle",    rva_theatre_begin_bundle)
-    HOI4_APPLY_RVA_OV("theatre_end_bundle",      rva_theatre_end_bundle)
     HOI4_APPLY_RVA_OV("theatre_batch_refcount",  rva_theatre_batch_refcount)
     HOI4_APPLY_RVA_OV("theatre_batch_refcount2", rva_theatre_batch_refcount2)
     HOI4_APPLY_RVA_OV("worker_wake_slot",        rva_worker_wake_slot)
@@ -10261,6 +10391,9 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_mod_push_child         = ComputeSafeHookLen(pe, out.rva_mod_push_child);
     out.near_mod_copy_scaled        = ComputeSafeHookLen(pe, out.rva_mod_copy_scaled);
     out.near_update_targeted_dec    = ComputeSafeHookLen(pe, out.rva_update_targeted_dec);
+    out.near_theatre_end_bundle     = ComputeSafeHookLen(pe, out.rva_theatre_end_bundle);
+    out.near_theatre_reset_rebuild  = ComputeSafeHookLen(pe, out.rva_theatre_reset_rebuild);
+    out.near_theatre_flush_enemies  = ComputeSafeHookLen(pe, out.rva_theatre_flush_enemies);
 
     std::vector<uint32_t> pre_rvas, pre_offs;
     uint8_t pre_extra[kExtraBytes]{};

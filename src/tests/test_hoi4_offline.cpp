@@ -1794,6 +1794,16 @@ int main(int argc, char** argv) {
     check_nz("rva_theatre_end_bundle", cold.rva_theatre_end_bundle);
     check_nz("rva_theatre_batch_refcount", cold.rva_theatre_batch_refcount);
     check_nz("rva_theatre_batch_refcount2", cold.rva_theatre_batch_refcount2);
+    check_nz("rva_theatre_reset_rebuild", cold.rva_theatre_reset_rebuild);
+    check_nz("rva_theatre_flush_enemies", cold.rva_theatre_flush_enemies);
+    check_nz("native_bundle_wl_count", cold.native_bundle_wl_count);
+    if (cold.native_bundle_wl_count != 4u) {
+        printf("[FAIL] native_bundle_wl_count expected 4 got %u\n", cold.native_bundle_wl_count);
+        return 1;
+    }
+    check_near("theatre_end_bundle", cold.near_theatre_end_bundle);
+    check_near("theatre_reset_rebuild", cold.near_theatre_reset_rebuild);
+    check_near("theatre_flush_enemies", cold.near_theatre_flush_enemies);
     check_nz("rva_event_exec_immediate", cold.rva_event_exec_immediate);
     check_nz("rva_select_event_option", cold.rva_select_event_option);
     check_nz("rva_carea_add_province", cold.rva_carea_add_province);
@@ -2480,6 +2490,14 @@ int main(int argc, char** argv) {
         warm.rva_theatre_end_bundle != cold.rva_theatre_end_bundle ||
         warm.rva_theatre_batch_refcount != cold.rva_theatre_batch_refcount ||
         warm.rva_theatre_batch_refcount2 != cold.rva_theatre_batch_refcount2 ||
+        warm.rva_theatre_reset_rebuild != cold.rva_theatre_reset_rebuild ||
+        warm.rva_theatre_flush_enemies != cold.rva_theatre_flush_enemies ||
+        warm.native_bundle_wl_count != cold.native_bundle_wl_count ||
+        warm.rva_native_bundle_wl_beg[0] != cold.rva_native_bundle_wl_beg[0] ||
+        warm.rva_native_bundle_wl_end[0] != cold.rva_native_bundle_wl_end[0] ||
+        warm.near_theatre_end_bundle != cold.near_theatre_end_bundle ||
+        warm.near_theatre_reset_rebuild != cold.near_theatre_reset_rebuild ||
+        warm.near_theatre_flush_enemies != cold.near_theatre_flush_enemies ||
         warm.rva_event_exec_immediate != cold.rva_event_exec_immediate ||
         warm.rva_select_event_option != cold.rva_select_event_option ||
         warm.rva_carea_add_province != cold.rva_carea_add_province ||
