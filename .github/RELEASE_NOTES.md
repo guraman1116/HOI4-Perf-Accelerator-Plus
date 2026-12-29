@@ -1,11 +1,9 @@
-- 修复列车炮分配给集团军后提示无法找到有效路径、停在原地的问题（#11，已包含在 v1.2.3 热修中）
-- 修复联机传档时重复确认延后重传、传输恢复后仍沿用旧重试次数导致进度卡住的问题
-- 修复贸易地图图标读取空资源列表时可能引发的崩溃（#8）
-- 优化目标决议更新、军工组织和特殊项目的脚本查询，贸易资格缓存仅在单次国家扫描内复用
-- 更新 engine_core 和 sig_engine，修复条件跳转重定位与签名覆盖配置校验。实机契约校验 `290/290` 零休眠，TNO 连续五年运行与自动存档通过
+- 修复补给寻路（`SupplyDijkstra`）同分平局顺序偏差问题（#13）：切回与原版一致的二叉堆序并保留原版同分挑选逻辑，消除潜在路径错配与联机失步隐患
+- 修复原版脚本窗口销毁子控件时的悬垂指针崩溃（`CScriptedWindow::RemoveWindow` UAF，#9）
+- 重新启用并加固战区敌对区重建合并（`theatre_bundle`）：严格限定在 4 处纯割地作用域与和约结算内合并延迟重建，零额外开销且不影响每小时/每日模拟状态
+- 同步四大核心 SDK（`sig_engine` / `algo_core` / `engine_core` / `clausewitz_kit`），实机契约校验 `293/293` 零休眠
 
-- Fixed railway guns getting stuck with “Unit cannot find a valid path to the target” after assignment to an army (#11, also included in the v1.2.3 hotfix)
-- Fixed multiplayer save transfers stalling when duplicate acknowledgments delayed retransmission or previous stalls exhausted the retry budget
-- Fixed a possible crash when trade map icons read an empty resource list (#8)
-- Optimized targeted decision updates and script lookups for military industrial organizations and special projects. Trade eligibility results are now reused only within a single country scan
-- Updated engine_core and sig_engine to fix conditional branch relocation and signature override validation. Verified `290/290` contracts with none asleep and completed a five-year TNO run with all five annual autosaves
+- Fixed `SupplyDijkstra` tie-breaking mismatch (#13): restored exact vanilla binary-heap and equal-score selection order to eliminate supply-route divergence and multiplayer OOS risk
+- Guarded a vanilla use-after-free crash in `CScriptedWindow::RemoveWindow` when scripted UI windows destroy child controls (#9)
+- Re-enabled and hardened lossless theatre `EnemiesRebuildDirty` coalescing (`theatre_bundle`) under a strict 4-scope province-transfer + peace-treaty whitelist, avoiding hourly/daily simulation interference
+- Synced all 4 core SDKs (`sig_engine`, `algo_core`, `engine_core`, `clausewitz_kit`); verified `293/293` contracts with none asleep
