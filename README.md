@@ -183,6 +183,17 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
 
 ---
 
+## Security, Public Audit & Code Signing
+
+- **100% Open Source & Cloud-Built**: Official release archives are built directly from public source on Microsoft-hosted GitHub Actions runners with **Sigstore / SLSA Build Provenance** and **GitHub CodeQL** C++ security scanning. Verify any downloaded release archive in one command:
+  ```bash
+  gh attestation verify HOI4-Perf-Accelerator-win64.zip --owner nsYW
+  ```
+- **Zero-Network & Minimal Loader Gate**: Every CI run publishes the full static import table and SHA-256 of both DLLs in the Actions job summary (`tools/audit_pe_imports.py --check-no-network --check-loader-minimal`), enforcing **0 networking / shell / credential DLLs** and a **~12 KB zero-CRT pure-Win32 `version.dll`** importing only `KERNEL32.dll`.
+- **Code Signing**: Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). See [SECURITY.md](SECURITY.md) and [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for full signing, verification, and zero-telemetry privacy policies.
+
+---
+
 ## Disclaimer & License
 
 - Designed for single-player performance; obtain host and lobby agreement before using in multiplayer.

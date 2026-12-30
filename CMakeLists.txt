@@ -174,8 +174,11 @@ add_library(version_proxy SHARED
 )
 target_include_directories(version_proxy PRIVATE "${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader")
 target_compile_definitions(version_proxy PRIVATE ENG_PROXY_TARGET_EXE=L"hoi4.exe")
-target_compile_options(version_proxy PRIVATE /nologo /O2 /W4 /utf-8)
-target_link_options(version_proxy PRIVATE /NOIMPLIB /NOEXP "/DEF:${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader/version_proxy.def")
+target_compile_options(version_proxy PRIVATE /nologo /O2 /W4 /utf-8 /GS- /EHs-c- /GR-)
+target_link_options(version_proxy PRIVATE
+    /NODEFAULTLIB /ENTRY:DllMain /NOIMPLIB /NOEXP /CETCOMPAT /DEBUG /OPT:REF /OPT:ICF
+    "/DEF:${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader/version_proxy.def"
+)
 target_link_libraries(version_proxy PRIVATE kernel32)
 set_target_properties(version_proxy PROPERTIES
     OUTPUT_NAME "version"
