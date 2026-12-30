@@ -314,3 +314,44 @@ jobs:
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+
+  clamav-scan:
+    name: ClamAV Antivirus Scan
+    needs: build-win64
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download Built Release Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: HOI4-Perf-Accelerator-win64
+          path: scan_target
+
+      - name: Install ClamAV & Update Definitions
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clamav unzip
+          sudo systemctl stop clamav-freshclam || true
+          for i in 1 2 3; do
+            if sudo freshclam; then break; fi
+            sleep 10
+          done
+
+      - name: Scan Archive & Extracted Binaries with ClamAV
+        run: |
+          mkdir -p scan_target/extracted
+          unzip -o scan_target/HOI4-Perf-Accelerator-win64.zip -d scan_target/extracted
+          set +e
+          clamscan -r --stdout scan_target/HOI4-Perf-Accelerator-win64.zip scan_target/extracted > clamav_report.txt
+          rc=$?
+          set -e
+          cat clamav_report.txt
+          {
+            echo "### ClamAV Open-Source Antivirus Scan"
+            echo ""
+            echo '```text'
+            cat clamav_report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
