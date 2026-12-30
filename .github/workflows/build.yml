@@ -56,6 +56,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/audit_pe_imports.py .\src\build\version.dll --check-no-tls --check-no-network --check-loader-minimal --report-md dist\SECURITY_AUDIT.md
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/audit_source_safety.py --report-md dist\SECURITY_AUDIT.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($env:GITHUB_STEP_SUMMARY -and (Test-Path dist\SECURITY_AUDIT.md)) {
             Get-Content -Raw dist\SECURITY_AUDIT.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
           }
