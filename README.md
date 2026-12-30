@@ -3,6 +3,8 @@
 **English** | [简体中文](README_CN.md)
 
 [![Build & Test](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml)
+[![CodeQL](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/codeql.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nsYW/HOI4-Perf-Accelerator/badge)](https://scorecard.dev/viewer/?uri=github.com/nsYW/HOI4-Perf-Accelerator)
 [![HOI4 Version](https://img.shields.io/badge/HOI4-Steam%201.20.1%2B%20(0--RVA)-blue)](#installation)
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
@@ -13,6 +15,15 @@ Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https:
 - Does not modify any base-game or mod `.txt` script files.
 - Does not skip hourly/daily simulation ticks, simplify AI evaluation, or alter save formats / MP checksums.
 - Preserves **100% deterministic, bit-exact execution**, verified via multi-month OFF vs ON full binary save-consistency audits (**100% identical checksum, 0 structural/numeric corruption, `0.00%` drift across core subsystems**) and 5-mod live certification with **0 crashes**.
+
+### Security & Capability Boundary (At a Glance)
+
+| Scope | Behavior |
+|---|---|
+| **What it touches** | In-process CPU/memory optimization inside `hoi4.exe` only; local logs/config in `<HOI4_DIR>\plugins\`. |
+| **Network / Telemetry** | **None (0 network/shell/credential DLL imports, enforced in CI).** Runs 100% offline. |
+| **System / Steam / DRM** | **None.** Zero autostart, zero system-directory writes, zero Steam/DLC/licensing modifications. |
+| **Trust & Verification** | Built exclusively on GitHub Actions with **SLSA provenance** + **CodeQL** + **OpenSSF Scorecard** + public `SECURITY_AUDIT.md`. You can also keep your existing `version.dll` or [build from source](#building-from-source) in 3 minutes. |
 
 ---
 

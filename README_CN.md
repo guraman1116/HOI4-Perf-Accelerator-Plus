@@ -3,6 +3,8 @@
 [English](README.md) | **简体中文**
 
 [![在线编译状态](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml)
+[![CodeQL](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/codeql.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nsYW/HOI4-Perf-Accelerator/badge)](https://scorecard.dev/viewer/?uri=github.com/nsYW/HOI4-Perf-Accelerator)
 [![支持版本](https://img.shields.io/badge/HOI4-Steam%201.20.1%2B%20(0--RVA)-blue)](#安装与使用)
 [![结果精度](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
 [![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
@@ -13,6 +15,15 @@
 - 不修改任何游戏本体或 Mod 的 `.txt` 脚本文件；
 - 不跳过每小时/每日模拟步、不削减 AI 评估逻辑、不改动存档格式与联机校验码；
 - 保持 **100% 确定性比特精确计算**，已通过跨月双存档（插件关 vs 插件开）全量二进制守恒审计（**校验和 100% 一致、0 结构/数值损坏、核心子系统 `0.00%` 偏差**）与五大重型 Mod 实机认证，全线 **0 崩溃**。
+
+### 权限与安全边界一览
+
+| 维度 | 实际行为 |
+|---|---|
+| **作用范围** | 仅在 `hoi4.exe` 进程内优化模拟与内存热点；仅向游戏目录 `plugins\` 读写配置与日志。 |
+| **联网与遥测** | **完全没有（CI 强制检验 0 个网络/命令行/凭证 DLL 导入）**，100% 纯离线运行。 |
+| **系统与 Steam/DRM** | **完全不碰。** 零开机自启、零系统目录写入、绝不触碰 Steam DRM 或 DLC 校验。 |
+| **公开可验证** | 全部官方包由 GitHub Actions 云端直出，附 **SLSA 溯源证明**、**CodeQL**、**OpenSSF Scorecard** 与公开 `SECURITY_AUDIT.md`；也支持保留你已信任的 `version.dll` 或[自行从源码编译](#从源码编译)。 |
 
 ---
 

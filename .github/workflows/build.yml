@@ -271,8 +271,25 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $title = "HOI4 Performance Accelerator $tag"
           $assets = @("dist/HOI4-Perf-Accelerator-win64.zip")
+          if (Test-Path "dist/SHA256SUMS.txt") {
+            $assets += "dist/SHA256SUMS.txt"
+          }
+          if (Test-Path "dist/SECURITY_AUDIT.md") {
+            $assets += "dist/SECURITY_AUDIT.md"
+          }
           $notesFile = ".github/RELEASE_NOTES.md"
           $hasNotes = Test-Path $notesFile
+          $bodyFile = "dist/RELEASE_BODY.md"
+          if ($hasNotes) {
+            $prevTag = (git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+            $footer = "`n---`n- **Verify provenance**: ``gh attestation verify HOI4-Perf-Accelerator-win64.zip --owner nsYW`` | Static import audit attached as ``SECURITY_AUDIT.md``"
+            if ($prevTag) {
+              $footer += "`n- **Full source diff**: https://github.com/nsYW/HOI4-Perf-Accelerator/compare/$prevTag...$tag"
+            }
+            $rawNotes = Get-Content -Raw -Encoding utf8 $notesFile
+            [System.IO.File]::WriteAllText($bodyFile, $rawNotes.TrimEnd() + "`n" + $footer + "`n", (New-Object System.Text.UTF8Encoding($false)))
+            $notesFile = $bodyFile
+          }
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
           gh release view $tag *> $null
