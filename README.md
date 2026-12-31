@@ -9,6 +9,10 @@
 [![Semantics](https://img.shields.io/badge/Semantics-100%25%20Bit--Exact-brightgreen)](#verification)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
+<p align="center">
+  <img src="docs/thumbnail.png" alt="HOI4 Performance Accelerator" width="420">
+</p>
+
 A native Windows x64 C++20 performance plugin for **Hearts of Iron IV `1.20.1+` (Windows x64 / Steam Proton — Steam and future x64 builds via 100% Pure 0-RVA dynamic semantic resolution)**.
 
 Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https://github.com/nsYW/EU4-Perf-Accelerator) (`algo_core`, `engine_core`, `sig_engine`, `clausewitz_kit`), it eliminates algorithmic, threading, script-evaluation, supply/pathfinding, peace-conference, rendering-coupling, startup I/O, save-commit, compression, memory-allocation, and MP file-transfer bottlenecks across **Vanilla** and extreme total conversions (**The New Order (TNO)**, **The Fire Rises (TFR)**, **Millennium Dawn**, **BlackICE**, and **Old World Blues**), under strict compatibility guarantees:
