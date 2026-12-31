@@ -4,8 +4,6 @@
 #endif
 #include <windows.h>
 #include <cstddef>
-#include <cstring>
-#include <cwchar>
 
 namespace hoi4_launch {
 
@@ -45,8 +43,43 @@ inline void TrimAsciiSlice(const char*& p, size_t& len) noexcept {
     }
 }
 
+inline size_t AsciiStrLen(const char* s) noexcept {
+    if (!s) return 0;
+    size_t n = 0;
+    while (s[n]) ++n;
+    return n;
+}
+
+inline size_t WideStrLen(const wchar_t* s) noexcept {
+    if (!s) return 0;
+    size_t n = 0;
+    while (s[n]) ++n;
+    return n;
+}
+
+inline const char* FindAsciiChar(const char* p, char ch, size_t len) noexcept {
+    for (size_t i = 0; i < len; ++i) {
+        if (p[i] == ch) return p + i;
+    }
+    return nullptr;
+}
+
+inline wchar_t ToAsciiLowerW(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + (L'a' - L'A')) : c;
+}
+
+inline bool WideIEquals(const wchar_t* a, const wchar_t* b) noexcept {
+    if (!a || !b) return a == b;
+    while (*a && *b) {
+        if (ToAsciiLowerW(*a) != ToAsciiLowerW(*b)) return false;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
 inline bool AsciiIEquals(const char* p, size_t len, const char* lit) noexcept {
-    const size_t lit_len = std::strlen(lit);
+    const size_t lit_len = AsciiStrLen(lit);
     if (len != lit_len) return false;
     for (size_t i = 0; i < len; ++i) {
         if (ToAsciiLower(p[i]) != ToAsciiLower(lit[i])) return false;
@@ -61,13 +94,15 @@ inline void CopyWideTrunc(wchar_t* dst, size_t dst_cap, const wchar_t* src, size
         return;
     }
     const size_t n = (src_len < (dst_cap - 1)) ? src_len : (dst_cap - 1);
-    wmemcpy(dst, src, n);
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = src[i];
+    }
     dst[n] = L'\0';
 }
 
 inline void SetWideLiteral(wchar_t* dst, size_t dst_cap, const wchar_t* lit) noexcept {
     if (!dst || dst_cap == 0) return;
-    CopyWideTrunc(dst, dst_cap, lit, lit ? wcslen(lit) : 0);
+    CopyWideTrunc(dst, dst_cap, lit, lit ? WideStrLen(lit) : 0);
 }
 
 inline void Utf8SliceToWide(const char* src, size_t src_len, wchar_t* dst, size_t dst_cap) noexcept {
@@ -91,9 +126,13 @@ inline void Utf8SliceToWide(const char* src, size_t src_len, wchar_t* dst, size_
 inline bool ReadEnvTrimmedW(const wchar_t* env_name, wchar_t* dst, size_t dst_cap) noexcept {
     if (!env_name || !dst || dst_cap == 0) return false;
 
-    wchar_t raw[LaunchConfig::kPathCap]{};
+    auto* raw = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, LaunchConfig::kPathCap * sizeof(wchar_t)));
+    if (!raw) return false;
     const DWORD n = GetEnvironmentVariableW(env_name, raw, static_cast<DWORD>(LaunchConfig::kPathCap));
-    if (n == 0 || n >= LaunchConfig::kPathCap) return false;
+    if (n == 0 || n >= LaunchConfig::kPathCap) {
+        HeapFree(GetProcessHeap(), 0, raw);
+        return false;
+    }
 
     const wchar_t* p = raw;
     size_t len = static_cast<size_t>(n);
@@ -108,9 +147,13 @@ inline bool ReadEnvTrimmedW(const wchar_t* env_name, wchar_t* dst, size_t dst_ca
         ++p;
         len -= 2;
     }
-    if (len == 0) return false;
+    if (len == 0) {
+        HeapFree(GetProcessHeap(), 0, raw);
+        return false;
+    }
 
     CopyWideTrunc(dst, dst_cap, p, len);
+    HeapFree(GetProcessHeap(), 0, raw);
     return true;
 }
 
@@ -129,7 +172,7 @@ inline void FinalizeConfig(LaunchConfig& cfg) noexcept {
     if (cfg.profile_name[0] == L'\0') {
         SetWideLiteral(cfg.profile_name, LaunchConfig::kProfileCap, L"default");
     }
-    cfg.is_clean = (_wcsicmp(cfg.mode, L"clean") == 0);
+    cfg.is_clean = WideIEquals(cfg.mode, L"clean");
 }
 
 } // namespace detail
@@ -164,7 +207,7 @@ inline void ParseLaunchStateBuffer(const char* data, size_t data_len, LaunchConf
         if (line[0] == ';' || line[0] == '#') continue;
 
         if (line[0] == '[') {
-            const char* close = static_cast<const char*>(std::memchr(line + 1, ']', line_len - 1));
+            const char* close = detail::FindAsciiChar(line + 1, ']', line_len - 1);
             if (close) {
                 const char* sec = line + 1;
                 size_t sec_len = static_cast<size_t>(close - sec);
@@ -176,7 +219,7 @@ inline void ParseLaunchStateBuffer(const char* data, size_t data_len, LaunchConf
 
         if (!in_launch_section) continue;
 
-        const char* eq = static_cast<const char*>(std::memchr(line, '=', line_len));
+        const char* eq = detail::FindAsciiChar(line, '=', line_len);
         if (!eq) continue;
 
         const char* key = line;
@@ -224,11 +267,16 @@ inline bool ReadLaunchStateFile(const wchar_t* ini_path, LaunchConfig& cfg) noex
         return false;
     }
 
-    char buf[8192];
+    constexpr size_t kBufCap = 8192;
+    auto* buf = static_cast<char*>(HeapAlloc(GetProcessHeap(), 0, kBufCap));
+    if (!buf) {
+        CloseHandle(hFile);
+        return false;
+    }
     size_t total_read = 0;
-    while (total_read < sizeof(buf)) {
+    while (total_read < kBufCap) {
         DWORD chunk = 0;
-        const DWORD to_read = static_cast<DWORD>(sizeof(buf) - total_read);
+        const DWORD to_read = static_cast<DWORD>(kBufCap - total_read);
         if (!ReadFile(hFile, buf + total_read, to_read, &chunk, nullptr) || chunk == 0) {
             break;
         }
@@ -239,12 +287,14 @@ inline bool ReadLaunchStateFile(const wchar_t* ini_path, LaunchConfig& cfg) noex
     if (total_read > 0) {
         ParseLaunchStateBuffer(buf, total_read, cfg);
     }
+    HeapFree(GetProcessHeap(), 0, buf);
     return true;
 }
 
 // Applies HOI4_MP_* process environment variables (highest priority).
 inline void ApplyLaunchEnvOverrides(LaunchConfig& cfg) noexcept {
-    wchar_t tmp[LaunchConfig::kPathCap]{};
+    auto* tmp = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, LaunchConfig::kPathCap * sizeof(wchar_t)));
+    if (!tmp) return;
     if (detail::ReadEnvTrimmedW(L"HOI4_MP_MODE", tmp, LaunchConfig::kModeCap)) {
         detail::SetWideLiteral(cfg.mode, LaunchConfig::kModeCap, tmp);
     }
@@ -257,6 +307,7 @@ inline void ApplyLaunchEnvOverrides(LaunchConfig& cfg) noexcept {
     if (detail::ReadEnvTrimmedW(L"HOI4_MP_PROFILE_NAME", tmp, LaunchConfig::kProfileCap)) {
         detail::SetWideLiteral(cfg.profile_name, LaunchConfig::kProfileCap, tmp);
     }
+    HeapFree(GetProcessHeap(), 0, tmp);
 }
 
 // Resolves launch configuration from:
@@ -267,14 +318,21 @@ inline void ResolveLaunchConfig(const wchar_t* plugins_dir, LaunchConfig& out) n
     detail::ApplyDefaults(out);
 
     if (plugins_dir && plugins_dir[0]) {
-        const size_t dir_len = wcslen(plugins_dir);
+        const size_t dir_len = detail::WideStrLen(plugins_dir);
         const bool has_sep = (plugins_dir[dir_len - 1] == L'\\' || plugins_dir[dir_len - 1] == L'/');
-        wchar_t ini_path[LaunchConfig::kPathCap]{};
-        const int written = has_sep
-            ? _snwprintf_s(ini_path, LaunchConfig::kPathCap, _TRUNCATE, L"%slaunch_state.ini", plugins_dir)
-            : _snwprintf_s(ini_path, LaunchConfig::kPathCap, _TRUNCATE, L"%s\\launch_state.ini", plugins_dir);
-        if (written > 0) {
+        static constexpr wchar_t kIniName[] = L"launch_state.ini";
+        const size_t name_len = (sizeof(kIniName) / sizeof(kIniName[0])) - 1;
+        auto* ini_path = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), 0, LaunchConfig::kPathCap * sizeof(wchar_t)));
+        size_t pos = 0;
+        if (ini_path && dir_len + (has_sep ? 0 : 1) + name_len + 1 <= LaunchConfig::kPathCap) {
+            for (size_t i = 0; i < dir_len; ++i) ini_path[pos++] = plugins_dir[i];
+            if (!has_sep) ini_path[pos++] = L'\\';
+            for (size_t i = 0; i < name_len; ++i) ini_path[pos++] = kIniName[i];
+            ini_path[pos] = L'\0';
             ReadLaunchStateFile(ini_path, out);
+        }
+        if (ini_path) {
+            HeapFree(GetProcessHeap(), 0, ini_path);
         }
     }
 

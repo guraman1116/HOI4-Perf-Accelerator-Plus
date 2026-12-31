@@ -1,7 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <intrin.h>
 #include "hoi4_frame_gov.h"
+#include "hoi4_sim_accel.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
 #include "x64_len_dec.h"
@@ -12,6 +14,12 @@
 namespace hoi4_frame {
 
 namespace {
+
+using FnIdlerRender         = void(__fastcall*)(void* idler);
+std::atomic<uint64_t> g_last_frontend_render_bits{0};
+double                g_last_menu_present_ms     = 0.0;
+bool                  g_frontend_render_hooked   = false;
+FnIdlerRender         g_orig_frontend_render     = nullptr;
 
 uint64_t DblToBits(double d) noexcept {
     uint64_t u = 0;
@@ -305,12 +313,12 @@ bool FrameGovV2Engine::EvaluateEntityAnimSkip(double now_ms,
     return false;
 }
 
-bool FrameGovV2Engine::ShouldSkipVsync(double now_ms, bool mp_transfer_active) const noexcept {
+bool FrameGovV2Engine::ShouldSkipVsync(double now_ms, bool mp_transfer_active, bool in_main_menu) const noexcept {
     if (mp_transfer_active) {
         // Uncap 60 Hz VSync during MP save transfer/hotjoin so CTransfer pumps chunks at full wire rate.
         return true;
     }
-    if (cfg_.startup_skip_vsync && !seen_first_tick_) {
+    if (cfg_.startup_skip_vsync && !seen_first_tick_ && !in_main_menu) {
         return true;
     }
     if (lag_rescue_active_ && gov_.IsSimRecentlyActive(now_ms, 900.0)) {
@@ -401,6 +409,7 @@ inline VisualFrameDecision EvaluateLiveVisualFrame(double now_ms) noexcept {
 }
 
 void __fastcall DetourScriptedWindowMgrUpdate(void* mgr) {
+    hoi4_sim::PollCurrentGameWorldLifecycle();
     g_scripted_gui_calls.fetch_add(1, std::memory_order_relaxed);
     const double now_ms = g_engine.NowMs();
     const VisualFrameDecision dec = EvaluateLiveVisualFrame(now_ms);
@@ -481,6 +490,7 @@ void __fastcall DetourEntityAnimUpdate(void* gmap, float dt) {
 }
 
 void __fastcall DetourInGameIdlerRender(void* idler) {
+    hoi4_sim::PollCurrentGameWorldLifecycle();
     g_render_calls.fetch_add(1, std::memory_order_relaxed);
 
     if (g_gmap_hooked && g_skip_render_this_frame) {
@@ -508,12 +518,26 @@ void __fastcall DetourInGameIdlerRender(void* idler) {
     g_engine.OnRenderCompleted(start_ms, done_ms);
 }
 
+void __fastcall DetourFrontEndIdlerRender(void* idler) {
+    g_last_frontend_render_bits.store(DblToBits(g_engine.NowMs()), std::memory_order_relaxed);
+    g_orig_frontend_render(idler);
+}
+
 uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
+    hoi4_sim::PollCurrentGameWorldLifecycle();
     g_present_calls.fetch_add(1, std::memory_order_relaxed);
 
+    const double now_ms = g_engine.NowMs();
+    const double last_fe_ms = BitsToDbl(g_last_frontend_render_bits.load(std::memory_order_relaxed));
+    const bool in_main_menu = g_frontend_render_hooked &&
+                              (last_fe_ms > 0.0) &&
+                              ((now_ms - last_fe_ms) >= 0.0) &&
+                              ((now_ms - last_fe_ms) < 500.0);
+
     bool skip_vsync = false;
+    const bool mp_active = IsMpTransferRecentlyActive();
     if (d3d_dev && g_off_present_vsync != 0) {
-        skip_vsync = g_engine.ShouldSkipVsync(g_engine.NowMs(), IsMpTransferRecentlyActive());
+        skip_vsync = g_engine.ShouldSkipVsync(now_ms, mp_active, in_main_menu);
     }
 
     if (skip_vsync) {
@@ -524,8 +548,22 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
             const uint8_t ret = g_orig_present(d3d_dev);
             *vsync_byte = orig;
             g_present_vsync_skipped.fetch_add(1, std::memory_order_relaxed);
+            g_last_menu_present_ms = 0.0;
             return ret;
         }
+    }
+
+    if (in_main_menu && !mp_active && g_cfg.menu_fps_cap > 0u) {
+        const bool vsync_on = (d3d_dev != nullptr && g_off_present_vsync != 0u) &&
+                              (*reinterpret_cast<const uint8_t*>(
+                                   reinterpret_cast<const uint8_t*>(d3d_dev) + g_off_present_vsync) != 0u);
+        if (!vsync_on) {
+            g_engine.PaceMainMenuFrame(1000.0 / static_cast<double>(g_cfg.menu_fps_cap), g_last_menu_present_ms);
+        } else {
+            g_last_menu_present_ms = 0.0;
+        }
+    } else {
+        g_last_menu_present_ms = 0.0;
     }
     return g_orig_present(d3d_dev);
 }
@@ -534,11 +572,18 @@ uint8_t __fastcall DetourSwapChainPresent(void* d3d_dev) {
 
 bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
     g_cfg = cfg;
-    g_engine.Init(cfg);
+    if (g_cfg.menu_fps_cap > 0u && g_cfg.menu_fps_cap < 15u) {
+        g_cfg.menu_fps_cap = 15u;
+    } else if (g_cfg.menu_fps_cap > 1000u) {
+        g_cfg.menu_fps_cap = 1000u;
+    }
+    g_last_frontend_render_bits.store(0, std::memory_order_relaxed);
+    g_last_menu_present_ms = 0.0;
+    g_engine.Init(g_cfg);
 
-    if (!cfg.fg_speed5_decouple && !cfg.mp_all_speed_governor &&
-        cfg.bg_render_interval_ms <= 0.0 && !cfg.startup_skip_vsync &&
-        cfg.entity_anim_interval_ms <= 0.0) {
+    if (!g_cfg.fg_speed5_decouple && !g_cfg.mp_all_speed_governor &&
+        g_cfg.bg_render_interval_ms <= 0.0 && !g_cfg.startup_skip_vsync &&
+        g_cfg.entity_anim_interval_ms <= 0.0 && g_cfg.menu_fps_cap == 0u) {
         return false;
     }
 
@@ -609,7 +654,24 @@ bool InitFrameGovernor(uintptr_t host_base, const FrameGovConfig& cfg) {
         }
     }
 
-    if ((cfg.startup_skip_vsync || cfg.fg_speed5_decouple || cfg.mp_all_speed_governor) &&
+    if ((g_cfg.startup_skip_vsync || g_cfg.menu_fps_cap > 0u) &&
+        s.rva_frontend_idler_rndr && s.near_frontend_idler_rndr >= 5) {
+        const uintptr_t addr = host_base + s.rva_frontend_idler_rndr;
+        const size_t abs_len = sig_x64::AutoComputeNearLen(reinterpret_cast<const uint8_t*>(addr), 24, 14);
+        void* orig = nullptr;
+        if (eng::patch::InstallInlineAuto("HOI4_CFrontEndIdler_Render",
+                                          addr,
+                                          s.near_frontend_idler_rndr,
+                                          abs_len ? abs_len : 14,
+                                          reinterpret_cast<void*>(&DetourFrontEndIdlerRender),
+                                          &orig)) {
+            g_orig_frontend_render   = reinterpret_cast<FnIdlerRender>(orig);
+            g_frontend_render_hooked = true;
+            any = true;
+        }
+    }
+
+    if ((g_cfg.startup_skip_vsync || g_cfg.fg_speed5_decouple || g_cfg.mp_all_speed_governor || g_cfg.menu_fps_cap > 0u) &&
         s.rva_swapchain_present && s.near_swapchain_present >= 5 && s.off_present_vsync != 0) {
         g_off_present_vsync = s.off_present_vsync;
         const uintptr_t addr = host_base + s.rva_swapchain_present;

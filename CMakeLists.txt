@@ -16,7 +16,7 @@ set_property(CACHE PDX_PGO_MODE PROPERTY STRINGS OFF GEN USE)
 add_library(perf_baseline_opts INTERFACE)
 target_compile_features(perf_baseline_opts INTERFACE cxx_std_20)
 target_compile_options(perf_baseline_opts INTERFACE
-    /nologo /O2 /W4 /wd4324 /utf-8 /EHsc /fp:precise
+    /nologo /O2 /Zi /W4 /wd4324 /utf-8 /EHsc /fp:precise
 )
 
 # ==============================================================================
@@ -49,6 +49,25 @@ add_subdirectory("${SIG_ENGINE_DIR}"     "${CMAKE_BINARY_DIR}/sig_engine")
 add_subdirectory("${ENGINE_CORE_DIR}"    "${CMAKE_BINARY_DIR}/engine_core")
 add_subdirectory("${CLAUSEWITZ_KIT_DIR}" "${CMAKE_BINARY_DIR}/clausewitz_kit")
 
+# The packaged game must exercise the exact SDK sources in this checkout.
+option(PDX_SDK_TESTS "Build all four SDK regression suites before packaging" OFF)
+if(PDX_SDK_TESTS)
+    enable_testing()
+    function(pdx_sdk_case module suite)
+        set(target "pdx_test_${suite}")
+        add_executable(${target} "sdk/${module}/tests/test_${suite}.cpp")
+        target_link_libraries(${target} PRIVATE ${module} perf_baseline_opts)
+        set(test_name "sdk_${module}${ARGV2}")
+        add_test(NAME "${test_name}" COMMAND ${target})
+        set_tests_properties("${test_name}" PROPERTIES TIMEOUT 90)
+    endfunction()
+    pdx_sdk_case(algo_core algo_core)
+    pdx_sdk_case(engine_core config_ini)
+    pdx_sdk_case(engine_core text_codec _text_codec)
+    pdx_sdk_case(sig_engine override_config)
+    pdx_sdk_case(clausewitz_kit session_lifecycle)
+endif()
+
 # ==============================================================================
 # Zstandard Static Library (Phase 3b transparent MP payload compression)
 # Built directly from lib/{common,compress,decompress}/*.c to stay 100% /MT,
@@ -77,28 +96,40 @@ target_compile_options(libzstd_static PRIVATE
 )
 
 # ==============================================================================
-# Managed Proxy Loader -> src/build/version.dll
+# Managed Zero-CRT Proxy Loader -> src/build/version.dll (kernel32 ONLY)
 # ==============================================================================
+set(VERSION_THUNKS_OBJ "${CMAKE_BINARY_DIR}/version_thunks.obj")
+file(RELATIVE_PATH VERSION_THUNKS_REL "${CMAKE_SOURCE_DIR}" "${VERSION_THUNKS_OBJ}")
+add_custom_command(
+    OUTPUT  "${VERSION_THUNKS_OBJ}"
+    COMMAND ml64 /nologo /c /Fo"${VERSION_THUNKS_REL}" "sdk/engine_core/src/loader/version_thunks.asm"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader/version_thunks.asm"
+    COMMENT "Assembling version_thunks.asm (ml64)"
+)
 add_library(version SHARED
     src/proxy/version_proxy.cpp
-    "${ENGINE_CORE_DIR}/src/loader/version_thunks.asm"
-    "${ENGINE_CORE_DIR}/src/loader/version_proxy.def"
-)
-target_compile_features(version PRIVATE cxx_std_20)
-target_compile_options(version PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:/nologo /O2 /W4 /wd4324 /utf-8 /EHsc /fp:precise>
-)
-target_compile_definitions(version PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:ENG_PROXY_TARGET_EXE=L"hoi4.exe">
-    $<$<COMPILE_LANGUAGE:CXX>:ENG_PROXY_PLUGIN_SUBDIR=L"plugins">
+    sdk/engine_core/src/loader/version_proxy.rc
+    "${VERSION_THUNKS_OBJ}"
 )
 target_include_directories(version PRIVATE
     "${ENGINE_CORE_DIR}/src/loader"
     "${CMAKE_SOURCE_DIR}/src/games/hoi4"
 )
-target_link_options(version PRIVATE /NOIMPLIB /NOEXP)
+target_compile_definitions(version PRIVATE
+    ENG_PROXY_TARGET_EXE=L"hoi4.exe"
+    ENG_PROXY_PLUGIN_SUBDIR=L"plugins"
+)
+target_compile_options(version PRIVATE /nologo /O2 /W4 /utf-8 /GS- /EHs-c- /GR-)
+target_link_options(version PRIVATE
+    /NODEFAULTLIB /ENTRY:DllMain /NOIMPLIB /NOEXP /CETCOMPAT /DEBUG /OPT:REF /OPT:ICF
+    "/DEF:${CMAKE_SOURCE_DIR}/sdk/engine_core/src/loader/version_proxy.def"
+)
+target_link_libraries(version PRIVATE kernel32)
 set_target_properties(version PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
     OUTPUT_NAME "version"
 )
 
@@ -127,6 +158,7 @@ add_library(hoi4_perf_accel SHARED
     src/games/hoi4/hoi4_collapse_accel.cpp
     src/games/hoi4/hoi4_tier2.cpp
     src/games/hoi4/hoi4_bench.cpp
+    src/games/hoi4/hoi4_perf_accel.rc
 )
 target_include_directories(hoi4_perf_accel PRIVATE
     "${CMAKE_SOURCE_DIR}/src/games/hoi4"
@@ -138,7 +170,7 @@ target_link_libraries(hoi4_perf_accel PRIVATE
     mimalloc_static zlibstatic libdeflate_static libzstd_static
     advapi32 psapi user32
 )
-target_link_options(hoi4_perf_accel PRIVATE /NOIMPLIB /NOEXP)
+target_link_options(hoi4_perf_accel PRIVATE /NOIMPLIB /NOEXP /CETCOMPAT /DEBUG /OPT:REF /OPT:ICF)
 if(MSVC)
     string(TOUPPER "${PDX_PGO_MODE}" _PDX_PGO_MODE_UP)
     if(_PDX_PGO_MODE_UP STREQUAL "GEN")
@@ -157,6 +189,8 @@ if(MSVC)
 endif()
 set_target_properties(hoi4_perf_accel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )
 
 set_source_files_properties(src/games/hoi4/hoi4_avx2_kernels.cpp PROPERTIES
@@ -200,4 +234,7 @@ target_link_libraries(test_hoi4_offline PRIVATE
 )
 set_target_properties(test_hoi4_offline PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OUT_DIR}"
 )
+

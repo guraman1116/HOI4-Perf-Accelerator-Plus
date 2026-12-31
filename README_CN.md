@@ -1,11 +1,17 @@
-# HOI4 性能加速插件 `v1.2.1`（`1.20.1+ / 1.20.2.1+ x64`）
+# HOI4 性能加速插件 `v1.2.5`（`1.20.1+ / 1.20.2.1+ x64`）
 
 [English](README.md) | **简体中文**
 
 [![在线编译状态](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/build.yml)
+[![CodeQL](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/codeql.yml/badge.svg)](https://github.com/nsYW/HOI4-Perf-Accelerator/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nsYW/HOI4-Perf-Accelerator/badge)](https://scorecard.dev/viewer/?uri=github.com/nsYW/HOI4-Perf-Accelerator)
 [![支持版本](https://img.shields.io/badge/HOI4-Steam%201.20.1%2B%20(0--RVA)-blue)](#安装与使用)
 [![结果精度](https://img.shields.io/badge/计算语义-100%25%20比特精确-brightgreen)](#正确性与安全性验证)
 [![开源协议](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
+
+<p align="center">
+  <img src="docs/thumbnail.png" alt="HOI4 性能加速插件" width="420">
+</p>
 
 面向 **《钢铁雄心 4》`1.20.1+`（Windows x64 / Steam Proton — 100% 纯 0-RVA 语义动态解析，自动兼容 Steam 当前及后续 x64 版本）** 的原生 C++20 性能优化插件。
 
@@ -13,6 +19,15 @@
 - 不修改任何游戏本体或 Mod 的 `.txt` 脚本文件；
 - 不跳过每小时/每日模拟步、不削减 AI 评估逻辑、不改动存档格式与联机校验码；
 - 保持 **100% 确定性比特精确计算**，已通过跨月双存档（插件关 vs 插件开）全量二进制守恒审计（**校验和 100% 一致、0 结构/数值损坏、核心子系统 `0.00%` 偏差**）与五大重型 Mod 实机认证，全线 **0 崩溃**。
+
+### 权限与安全边界一览
+
+| 维度 | 实际行为 |
+|---|---|
+| **作用范围** | 仅在 `hoi4.exe` 进程内优化模拟与内存热点；仅向游戏目录 `plugins\` 读写配置与日志。 |
+| **联网与遥测** | **完全没有（CI 强制检验 0 个网络/命令行/凭证 DLL 导入）**，100% 纯离线运行。 |
+| **系统与 Steam/DRM** | **完全不碰。** 零开机自启、零系统目录写入、绝不触碰 Steam DRM 或 DLC 校验。 |
+| **公开可验证** | 全部官方包由 GitHub Actions 云端直出，附 **SLSA 溯源证明**、**CodeQL**、**OpenSSF Scorecard** 与公开 `SECURITY_AUDIT.md`；也支持保留你已信任的 `version.dll` 或[自行从源码编译](#从源码编译)。 |
 
 ---
 
@@ -54,20 +69,20 @@
 
 ---
 
-## 全部核心优化清单（`v1.2.0`）
+## 全部核心优化清单（`v1.2.5`）
 
 每项优化均针对实测剖析确认的 `hoi4.exe` 引擎瓶颈，严格保证 **100% 比特精确**。
 
 ### 一、原生 C++ 模拟、补给、寻路与 AI 热点
-1. **P-WCH 补给 Dijkstra 见证缓存、4 叉索引堆、海军散射差分与零抖动补给缓冲池**
+1. **P-WCH 补给 Dijkstra 见证缓存、保留同分候选的二叉堆、海军散射差分与零抖动补给缓冲池**
    - **Paradox 局限**：补给系统每日 24 小时反复重跑全图 Dijkstra、26 KB 海域 `memset` 与 5,000 海省散射、临时 `RobinHoodMap24` 堆分配（约 `30 GB`）以及 `CSupplySparseMap` 拆建抖动（`150 GB+`）；陆/海/铁路/地区寻路依赖标量二叉堆与 `330–528 KB` 标量归零。
-   - **改进**：部署 **P-WCH** 按国补给 Dijkstra 最小见证缓存（含 128-bit 铁路图内容哈希与比特精确 `RH24`/`RH12` 槽位回放）、**P-WCH** `UpdateNavalSupplyZones` 输出差分跳散射、TLS `FlatGenMemo` 取代 `SupplyNonLocalRoute`/`SupplyMemoLookup` 堆表、**S-FOLD** 补给站摩托化外提与预留、`CSupplySparseMap` 容量保留池、Floyd/16B 紧致键 4 叉索引堆、静态海域 CSR、零分配 TLS A\* 与 ERMS `rep stosb`。
+   - **改进**：部署 **P-WCH** 按国补给 Dijkstra 最小见证缓存（含 128-bit 铁路图内容哈希与布局稳定时的精确 `RH24`/`RH12` 槽位回放）、**P-WCH** `UpdateNavalSupplyZones` 输出差分跳散射、TLS `FlatGenMemo` 取代 `SupplyNonLocalRoute`/`SupplyMemoLookup` 堆表、**S-FOLD** 补给站摩托化外提与预留、`CSupplySparseMap` 容量保留池、16B 堆项与独立候选快照、静态海域 CSR、零分配 TLS A\* 与 ERMS `rep stosb`。
 2. **补给计分、摩托化系数、Robin-Hood 哈希表与 `CFixedPoint::Sqrt`**
    - **Paradox 局限**：每小时补给工作线程对摩托化数组做冗余双趟线性扫描、迭代累加补给分值、以完整栈帧频繁查 `RH24`/`RH160` 补给表，并反复计算相同定点数平方根。
    - **改进**：将 `GetSupplyMotorizationFactor` 融合为单趟 SSE2，以 `O(1)` 高斯闭式公式取代迭代循环，部署零压栈只读 Robin-Hood 探针与 1,024 槽无锁 TLS `CFixedPoint::Sqrt` 缓存，并将 `rep stosw` 升级为 ERMS `rep stosb`。
-3. **和会与国家崩裂战区批处理、`CArea` 重建与外交目标采集加速**
-   - **Paradox 局限**：大型和会结算及脚本化国家崩裂/内战事件（`CEvent::ExecuteImmediate` / `CSelectEventOptionCommand::Execute` 连续割让数十个地区）期间，`ApplyTreaty` / `ReturnOccupation` / `SetController` 每割让或交还一个地区就会触发一次全图 `CEnemiesArea` + `CTheatreManager` + `CArea` 重建，叠加线性 `CArea::AddProvince`、192 字节步长 `CArea` $O(N \times M)$ 匹配及外交关系扫表，造成数秒级卡死。
-   - **改进**：合并级联 `CEnemiesArea` 重建并在脚本事件与地区控制权转移外层通过 SEH 安全守卫复用原版引用计数 `CTheatreManager::BeginBundle`/`EndBundle` 将数十至数百次战区重建折叠为单次批处理（《黑冰》累计省去 `1,266` 次冗余和会全图重建，《烈焰升腾》省去 `252` 次）；用基线 SSE2 与代数戳开放寻址哈希将 `CArea::AddProvince`、192B 步长匹配及 16B 边界对求交降至 $O(N+M)$；并为 `CDiplomacy::HasSpecialRel`、`HasAccessTo` 与 `HasWarGoalOrSpecialAccess` 部署无分支二分与空表快返路径。
+3. **区域重建与外交查询加速**
+   - 用 SSE2 和哈希表加速省份登记、`CArea` 匹配与边界求交，外交关系查询保留二分查找和空表快返。
+   - 默认按原版顺序重建敌区和战区。`[sim_accel] theatre_bundle = 1` 保留旧批处理供对照，可能改变战线和随机序列，联机请保持默认关闭（[#13](https://github.com/nsYW/HOI4-Perf-Accelerator/issues/13)）。
 4. **战略空军、战线命令组、部队属性、装备库存与单位扫清**
    - **Paradox 局限**：`CStrategicAirManager` 与 `AirBaseUpdate` 存在严重缓存抖动；`COrder::GetRootGroup`/`GetParentGroup` 在 Release 下残留 $O(N^2)$ 调试断言与 16 核自旋读写锁争用；`AccumulateSubUnitStats` 标量逐项遍历 78 项稀疏属性；`CEquipmentStockpile` 与 `HasWarBetweenProvinces` 线性扫描。
    - **改进**：实施战略空军 S-FOLD 循环反转、BSR 融合 `AirBaseUpdate`、64 分片无锁 SeqLock `COrder::GetRootGroup`/`GetParentGroup` + SSE2 `COrderGroupList::FindOwnerOf`、78 项属性 4 路 SSE2 零块快跳、SSE2 `CEquipmentStockpile::IsAllZero`/`GetAmount`、稀疏集合 `O(1)` 交换删除及 SSE2 `HasWarBetweenProvinces`/`SubUnitMatchesList`。
@@ -125,7 +140,7 @@
 - **《钢铁雄心 4》（Hearts of Iron IV）Steam `1.20.1+`（Windows x64 / Steam Proton）** — 并通过 **100% 0-RVA 语义解析**自动兼容后续 x64 版本更新（若遇不兼容构建导致核心校验未通过，插件会安全静默退出、不修改任何内存）。
 
 ### 部署步骤
-1. 从最新 [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) 下载 `HOI4-Perf-Accelerator-win64.zip`（或从 [`release/`](release/) 获取文件）。
+1. 从最新 [GitHub Releases](https://github.com/nsYW/HOI4-Perf-Accelerator/releases) 下载 `HOI4-Perf-Accelerator-win64.zip`。
 2. 按游戏环境二选一解压至 `<HOI4 游戏根目录>`（含 `hoi4.exe` 的目录）：
    - **未装过插件引导器（根目录无 `version.dll`）**：将 `version.dll` 与 `plugins\` 文件夹一起解压到 `<HOI4 游戏根目录>`。内置的 `version.dll` 为极简开源透明代理加载器，无损转发系统 `System32\version.dll` 的 17 个导出接口，且仅在宿主为 `hoi4.exe` 时加载 `plugins\*.dll`。
    - **已装第三方插件引导器（根目录已有 `version.dll`）**：**保留原有 `version.dll` 不要覆盖**，仅将 `plugins\hoi4_perf_accel.dll` 和 `plugins\hoi4_perf_accel.ini` 复制进 `<HOI4 游戏根目录>\plugins\`。
@@ -140,6 +155,7 @@
        └── hoi4_perf_accel.ini
    ```
 3. 正常启动游戏。运行日志输出在 `plugins\hoi4_perf_accel.log`；如需记录逐日/逐小时基准报告（`hoi4_perf_accel_summary.txt`、`hoi4_perf_accel_days.csv`），将 `plugins\hoi4_perf_accel.ini` 中的 `log_bench` 设为 `1`。
+4. **若 Windows 下 `plugins\` 未生成 `.log`（插件未加载）**：右键 `hoi4.exe` → **属性 → 兼容性**，**取消勾选「禁用全屏优化」**（以及兼容模式选项）。开启兼容性选项会触发 Windows 加载 `System32\AcGenral.dll`，该系统库会抢先导入 `System32\version.dll`，导致游戏根目录的代理 `version.dll` 被跳过。
 
 ### Linux / Steam Deck（通过 Steam Proton 运行）
 1. 在 Steam 中打开 HOI4 **属性 → 兼容性**，强制启用 **Proton**（运行 Windows x64 版 `hoi4.exe`），将 `version.dll` 与 `plugins/` 放入游戏根目录。
@@ -179,6 +195,17 @@ src\build\test_hoi4_offline.exe "C:\Path\To\Hearts of Iron IV\hoi4.exe"
   - `test_hoi4_offline.exe`：校验 `mimalloc v2.1.9` 内存池、`FrameGovernorCore` 不变量、64 分片 `PhysfsVfsCache` 负缓存与祖先剪枝、`AsyncSaveSpool` 路径白名单、`MpTransfer` AIMD/背压/超时重传状态机、全部 **245 项** 0-RVA 语义目标（`298` 条 Near-5 热钩子 + `4` 处 ERMS + `3` 处 W^X 微桩 + `6/6` 核心、`12` 项科研共享与 `6` 项外交权限结构体偏移审计）、冷扫描（`191 ms`，20.8×）与热磁盘缓存往返（`1.9 ms` 100% 位一致）及全套定点数/SIMD/模拟/异构 LPT/Cantelli MAD/陆海 AI/渲染/崩裂/大后期单测；
   - `tools/audit_pe_imports.py`：验证构建产物 **0 个 Win8+/Win10+ 静态导入**（`hoi4_perf_accel.dll` 实测 `3 DLLs, 163 imports, 0 Win8+ static imports`）；
   - `tools/audit_simd_alignment.py`：静态校验全部 `2,209` 个 `.pdata` 函数的 x64 指令编码，验证 **0 条真实非栈对齐 SIMD（`movaps`/`movapd`/`movdqa`/`vmov*`）访存指令**。
+
+---
+
+## 公开安全审计与代码签名
+
+- **100% 开源云端构建 + 密码学验真**：所有官方 Release 均由 GitHub Actions 托管服务器直接从公开源码自动编译打包，附带 **Sigstore / SLSA 构建溯源证明** 与 **GitHub CodeQL** C++ 静态安全扫描。任何人都可用一行命令验证下载包未被篡改：
+  ```bash
+  gh attestation verify HOI4-Perf-Accelerator-win64.zip --owner nsYW
+  ```
+- **零联网 + 极简零 CRT 引导器门禁**：每次 CI 都会在 Actions 摘要页公开输出双 DLL 的完整静态导入表与 SHA-256（`tools/audit_pe_imports.py --check-no-network --check-loader-minimal`），强制保证 **0 个网络/命令行/凭证 DLL 导入**，且 `version.dll` 为仅 ~12 KB、只导入 `KERNEL32.dll` 的纯 Win32 零 CRT 代理。
+- **开源代码签名**：由 [SignPath.io](https://signpath.io) 与 [SignPath Foundation](https://signpath.org) 提供免费开源代码签名。完整验证指南、签名策略与零遥测隐私声明见 [SECURITY.md](SECURITY.md) 与 [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)。
 
 ---
 

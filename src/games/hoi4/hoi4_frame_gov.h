@@ -11,6 +11,7 @@ struct FrameGovConfig {
     uint32_t fg_idle_grace_ms      = 0u;
     double   bg_render_interval_ms = 350.0;
     bool     startup_skip_vsync    = true;
+    uint32_t menu_fps_cap          = 60u;
 
     // v1.0 MP-Aware Frame Governor v2
     bool     mp_all_speed_governor       = false;
@@ -91,7 +92,11 @@ public:
                                 float  dt,
                                 float& out_use_dt) noexcept;
 
-    bool ShouldSkipVsync(double now_ms, bool mp_transfer_active) const noexcept;
+    bool ShouldSkipVsync(double now_ms, bool mp_transfer_active, bool in_main_menu = false) const noexcept;
+
+    void PaceMainMenuFrame(double target_frame_ms, double& last_present_ms) noexcept {
+        gov_.PaceMainMenuFrame(target_frame_ms, last_present_ms);
+    }
 
     double NowMs() const noexcept { return gov_.NowMs(); }
     bool   HasPendingUserInputMessage() const noexcept { return gov_.HasPendingUserInputMessage(); }

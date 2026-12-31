@@ -22,13 +22,13 @@ ResolvedSigs g_sigs{};
 namespace {
 
 constexpr uint32_t kCacheMagic   = 0x34494F48u; // 'HOI4'
-constexpr uint32_t kCacheVersion = 55u;
-constexpr uint32_t kRvaSlotCount = 564u;
-constexpr uint32_t kOffSlotCount = 31u;
+constexpr uint32_t kCacheVersion = 56u;
+constexpr uint32_t kRvaSlotCount = 580u;
+constexpr uint32_t kOffSlotCount = 33u;
 constexpr uint32_t kExtraBytes   = 336u;
 
 uint64_t ComputeSchemaHash() {
-    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v56_tier2_gsai_20261218";
+    static constexpr char kTag[] = "hoi4_pwch_kswi_jzmc_sfold_v58_plus_native_enemies_wl_tier2_20261231";
     return sig_engine::Fnv1a64(kTag, sizeof(kTag) - 1);
 }
 
@@ -39,20 +39,15 @@ void ApplyBodyContracts(const sig_engine::PeView& pe,
     out.body_contracts_slept   = 0u;
     out.body_contract_slept_names[0] = '\0';
     if (mode_raw == 0u) return;
-    const auto mode = (mode_raw >= 2u) ? sig_engine::BodyContractMode::kStrictBody
-                                       : sig_engine::BodyContractMode::kStructDispSafe;
-    size_t name_pos = 0u;
+    const auto mode = sig_engine::ContractModeFromByte(mode_raw);
+    sig_engine::ContractCoverage coverage;
     auto check_slot = [&](const char* name, uint32_t rva, uint8_t& near_len,
                           uint64_t dh1, uint64_t dh2, uint64_t bh1, uint64_t bh2) noexcept {
-        if (!rva || near_len < 5u || (dh1 == 0ULL && bh1 == 0ULL)) return;
-        ++out.body_contracts_checked;
-        sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
-        if (!sig_engine::VerifyBodyContract(pe, rva, spec, mode)) {
-            near_len = 0u;
-            ++out.body_contracts_slept;
-            sig_engine::AppendSleptContractName(
-                out.body_contract_slept_names, sizeof(out.body_contract_slept_names), name_pos, name);
-        }
+        const sig_engine::BodyContractEntry spec{name, 0u, dh1, dh2, bh1, bh2};
+        const auto result = sig_engine::CheckInstallContract(pe, rva, near_len >= 5u,
+            spec, mode, sig_engine::ContractHashPolicy::RequirePrimary);
+        coverage.Record(out, result, name);
+        if (result == sig_engine::ContractResult::Mismatch) near_len = 0u;
     };
 #define HOI4_CHECK_CONTRACT(nm, rf, nf, dh1, dh2, bh1, bh2) \
     check_slot(nm, out.rf, out.nf, dh1, dh2, bh1, bh2);
@@ -116,8 +111,7 @@ using sig_engine::FastFindUniqueRaw;
 using sig_engine::ParallelRawAobCache;
 
 bool IsDataVirtualRva(const sig_engine::PeView& pe, int64_t rva, uint32_t sz = 8) {
-    return rva >= static_cast<int64_t>(pe.data.va) &&
-           rva + sz <= static_cast<int64_t>(pe.data.va) + static_cast<int64_t>(pe.data.vsize);
+    return pe.IsDataVirtualRva(rva, sz);
 }
 
 template <typename Fn>
@@ -4029,37 +4023,24 @@ void ResolveWave20Targets(const sig_engine::PeView& pe, ResolvedSigs& out) {
 
         if (m_w25_tiv && !d_w25_tiv) {
             out.rva_trigger_is_valid = m_w25_tiv;
-            const uint8_t* p = pe.RvaToPtr(m_w25_tiv, 0x80u);
-            if (p) {
-                if (p[0x3Fu] == 0xE8u) {
-                    int32_t rel = 0; std::memcpy(&rel, p + 0x40u, 4u);
-                    const int64_t dst = static_cast<int64_t>(m_w25_tiv + 0x44u) + rel;
-                    if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x30u)) {
-                        const uint32_t prof_rva = static_cast<uint32_t>(dst);
-                        const uint8_t* pp = pe.RvaToPtr(prof_rva, 0x30u);
-                        if (pp && pp[0x23u] == 0x80u && pp[0x24u] == 0x3Du && pp[0x29u] == 0x00u) {
-                            int32_t prel = 0; std::memcpy(&prel, pp + 0x25u, 4u);
-                            const int64_t pdst = static_cast<int64_t>(prof_rva + 0x2Au) + prel;
-                            if (pdst > 0 && pdst < static_cast<int64_t>(pe.size_of_image)) {
-                                out.rva_prof_enabled_flag = static_cast<uint32_t>(pdst);
-                            }
-                        }
-                    }
-                }
-                if (p[0x4Bu] == 0xE8u) {
-                    int32_t rel = 0; std::memcpy(&rel, p + 0x4Cu, 4u);
-                    const int64_t dst = static_cast<int64_t>(m_w25_tiv + 0x50u) + rel;
-                    if (dst > 0 && pe.IsTextRva(static_cast<uint32_t>(dst), 0x40u)) {
-                        out.rva_check_scope_valid = static_cast<uint32_t>(dst);
-                    }
-                }
-                if (p[0x68u] == 0x80u && p[0x69u] == 0x3Du && p[0x6Eu] == 0x00u) {
-                    int32_t rel = 0; std::memcpy(&rel, p + 0x6Au, 4u);
-                    const int64_t dst = static_cast<int64_t>(m_w25_tiv + 0x6Fu) + rel;
-                    if (dst > 0 && dst < static_cast<int64_t>(pe.size_of_image)) {
-                        out.rva_trig_log_flag = static_cast<uint32_t>(dst);
-                    }
-                }
+            using sig_engine::ResolveScopedRel32;
+            const uint32_t profile = ResolveScopedRel32(pe, m_w25_tiv,
+                {0x45,0x33,0xC0,0x48,0x8B,0xD1,0x48,0x8D,0x4D,0x10}, {0xE8}, {0x90});
+            if (profile && pe.IsTextRva(profile, 0x30u))
+                out.rva_prof_enabled_flag = ResolveScopedRel32(pe, profile,
+                    {0x48,0xC7,0x41,0x08,0xFF,0xFF,0xFF,0xFF}, {0x80,0x3D}, {0x00});
+            const uint32_t scope = ResolveScopedRel32(pe, m_w25_tiv,
+                {0x90,0x48,0x8B,0xD7,0x48,0x8B,0xCB}, {0xE8}, {0x84,0xC0});
+            if (scope && pe.IsTextRva(scope, 0x40u))
+                out.rva_check_scope_valid = scope;
+
+            uint32_t log_call = 0;
+            if (ResolveScopedRel32(pe, m_w25_tiv,
+                    {0x45,0x33,0xC0,0x48,0x8B,0xD7,0x48,0x8D,0x4D,0x20},
+                    {0xE8}, {0x90,0x80,0x3D}, &log_call)) {
+                uint32_t flag_site = 0;
+                const uint32_t flag = ResolveScopedRel32(pe, m_w25_tiv, {0x90}, {0x80,0x3D}, {0x00,0x74}, &flag_site);
+                if (flag_site == log_call + 6u) out.rva_trig_log_flag = flag;
             }
         }
         if (m_w25_aq && !d_w25_aq) {
@@ -4688,6 +4669,16 @@ void PackToVectors(const ResolvedSigs& s,
     rvas.push_back(s.rva_mod_copy_scaled);
     rvas.push_back(s.rva_mod_children_resize);
     rvas.push_back(s.rva_is_ai_trig_eval);
+    rvas.push_back(s.rva_frontend_idler_rndr);
+    rvas.push_back(s.rva_update_targeted_dec);
+    rvas.push_back(s.rva_sv_get_country);
+    rvas.push_back(s.rva_sv_find_mio);
+    rvas.push_back(s.rva_sv_find_sp);
+    rvas.push_back(s.rva_theatre_reset_rebuild);
+    rvas.push_back(s.rva_theatre_flush_enemies);
+    for (uint32_t i = 0; i < 4u; ++i) rvas.push_back(s.rva_native_bundle_wl_beg[i]);
+    for (uint32_t i = 0; i < 4u; ++i) rvas.push_back(s.rva_native_bundle_wl_end[i]);
+    rvas.push_back(s.native_bundle_wl_count);
     offs = {
         s.off_task_impl,
         s.off_task_state,
@@ -4720,6 +4711,8 @@ void PackToVectors(const ResolvedSigs& s,
         s.off_country_is_major,
         s.off_gs_ai_flag_a,
         s.off_gs_ai_flag_b,
+        s.off_ctry_mio_mgr,
+        s.off_ctry_sp_mgr,
     };
     std::memset(extra, 0, kExtraBytes);
     extra[0] = s.near_task_wait;
@@ -5022,6 +5015,11 @@ void PackToVectors(const ResolvedSigs& s,
     extra[320] = s.near_std_str_assign;
     extra[321] = s.near_mod_push_child;
     extra[322] = s.near_mod_copy_scaled;
+    extra[323] = s.near_frontend_idler_rndr;
+    extra[324] = s.near_update_targeted_dec;
+    extra[325] = s.near_theatre_end_bundle;
+    extra[326] = s.near_theatre_reset_rebuild;
+    extra[327] = s.near_theatre_flush_enemies;
 }
 
 void UnpackFromVectors(const std::vector<uint32_t>& rvas,
@@ -5568,6 +5566,16 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.rva_mod_copy_scaled         = rvas[561];
     s.rva_mod_children_resize     = rvas[562];
     s.rva_is_ai_trig_eval         = rvas[563];
+    s.rva_frontend_idler_rndr     = rvas[564];
+    s.rva_update_targeted_dec     = rvas[565];
+    s.rva_sv_get_country          = rvas[566];
+    s.rva_sv_find_mio             = rvas[567];
+    s.rva_sv_find_sp              = rvas[568];
+    s.rva_theatre_reset_rebuild   = rvas[569];
+    s.rva_theatre_flush_enemies   = rvas[570];
+    for (uint32_t i = 0; i < 4u; ++i) s.rva_native_bundle_wl_beg[i] = rvas[571u + i];
+    for (uint32_t i = 0; i < 4u; ++i) s.rva_native_bundle_wl_end[i] = rvas[575u + i];
+    s.native_bundle_wl_count      = std::min<uint32_t>(rvas[579], 4u);
 
     s.off_task_impl              = offs[0];
     s.off_task_state             = offs[1];
@@ -5600,6 +5608,8 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.off_country_is_major       = offs[28];
     s.off_gs_ai_flag_a           = offs[29];
     s.off_gs_ai_flag_b           = offs[30];
+    s.off_ctry_mio_mgr           = offs[31];
+    s.off_ctry_sp_mgr            = offs[32];
 
     s.near_task_wait         = extra[0];
     s.near_worker_entry      = extra[1];
@@ -5901,6 +5911,11 @@ void UnpackFromVectors(const std::vector<uint32_t>& rvas,
     s.near_std_str_assign         = extra[320];
     s.near_mod_push_child         = extra[321];
     s.near_mod_copy_scaled        = extra[322];
+    s.near_frontend_idler_rndr    = extra[323];
+    s.near_update_targeted_dec    = extra[324];
+    s.near_theatre_end_bundle     = extra[325];
+    s.near_theatre_reset_rebuild  = extra[326];
+    s.near_theatre_flush_enemies  = extra[327];
 }
 
 void AuditCoreStructOffsets(ResolvedSigs& s) noexcept {
@@ -6332,7 +6347,73 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
                     out.rva_resolve_varmap = fn_rv;
                 }
             }
+            // Dynamically decode mio: (sv+0x34 != 0x4C17) and sp: (sv+0x38 != 0x4C17) helpers & offsets.
+            static constexpr uint8_t kCmpMio[] = { 0x81, 0x7F, 0x34, 0x17, 0x4C, 0x00, 0x00 };
+            static constexpr uint8_t kCmpSp[]  = { 0x81, 0x7F, 0x38, 0x17, 0x4C, 0x00, 0x00 };
+            const int32_t mio_pos = find_seq_in(sp, ssz, kCmpMio, sizeof(kCmpMio));
+            if (mio_pos >= 0) {
+                uint32_t pos = static_cast<uint32_t>(mio_pos) + sizeof(kCmpMio);
+                const uint32_t lim = std::min<uint32_t>(ssz, pos + 0x40u);
+                uint32_t c_get_ctry = 0u, c_find_mio = 0u, off_mio = 0u;
+                while (pos < lim) {
+                    const auto ins = sig_x64::DecodeInsn(sp + pos, lim - pos);
+                    if (ins.len == 0u) break;
+                    if (sp[pos] == 0xE8u && ins.len == 5u) {
+                        int32_t rel = 0;
+                        std::memcpy(&rel, sp + pos + 1u, 4u);
+                        const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(sb + pos + 5u) + rel);
+                        if (pe.IsTextRva(dst, 8u)) {
+                            if (c_get_ctry == 0u) c_get_ctry = dst;
+                            else if (c_find_mio == 0u) { c_find_mio = dst; break; }
+                        }
+                    } else if (c_get_ctry != 0u && off_mio == 0u && ins.len == 7u &&
+                               sp[pos] == 0x48u && sp[pos + 1u] == 0x8Bu && sp[pos + 2u] == 0x88u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, sp + pos + 3u, 4u);
+                        if (d >= 0x100u && d < 0x4000u) off_mio = d;
+                    }
+                    pos += ins.len;
+                }
+                if (c_get_ctry && c_find_mio && off_mio) {
+                    out.rva_sv_get_country = c_get_ctry;
+                    out.rva_sv_find_mio    = c_find_mio;
+                    out.off_ctry_mio_mgr   = off_mio;
+                }
+            }
+            const int32_t sp_pos = find_seq_in(sp, ssz, kCmpSp, sizeof(kCmpSp));
+            if (sp_pos >= 0) {
+                uint32_t pos = static_cast<uint32_t>(sp_pos) + sizeof(kCmpSp);
+                const uint32_t lim = std::min<uint32_t>(ssz, pos + 0x40u);
+                uint32_t c_get_ctry = 0u, c_find_sp = 0u, off_sp = 0u;
+                while (pos < lim) {
+                    const auto ins = sig_x64::DecodeInsn(sp + pos, lim - pos);
+                    if (ins.len == 0u) break;
+                    if (sp[pos] == 0xE8u && ins.len == 5u) {
+                        int32_t rel = 0;
+                        std::memcpy(&rel, sp + pos + 1u, 4u);
+                        const uint32_t dst = static_cast<uint32_t>(static_cast<int64_t>(sb + pos + 5u) + rel);
+                        if (pe.IsTextRva(dst, 8u)) {
+                            if (c_get_ctry == 0u) c_get_ctry = dst;
+                            else if (c_find_sp == 0u) { c_find_sp = dst; break; }
+                        }
+                    } else if (c_get_ctry != 0u && off_sp == 0u && ins.len == 7u &&
+                               sp[pos] == 0x48u && sp[pos + 1u] == 0x8Bu && sp[pos + 2u] == 0x88u) {
+                        uint32_t d = 0u;
+                        std::memcpy(&d, sp + pos + 3u, 4u);
+                        if (d >= 0x100u && d < 0x4000u) off_sp = d;
+                    }
+                    pos += ins.len;
+                }
+                if (c_get_ctry && c_find_sp && off_sp) {
+                    if (!out.rva_sv_get_country) out.rva_sv_get_country = c_get_ctry;
+                    out.rva_sv_find_sp  = c_find_sp;
+                    out.off_ctry_sp_mgr = off_sp;
+                }
+            }
         }
+    }
+    if (out.rva_update_targeted_dec == 0u) {
+        out.rva_update_targeted_dec = ResolveUniqueStringFn(pe, "Decision.UpdateTargetedDecisions", 32, false);
     }
 
     static constexpr uint8_t kPatIsInArr[] = {
@@ -7054,6 +7135,121 @@ void ResolveLateGameEffectAndGuiTargets(const sig_engine::PeView& pe,
             out.rva_theatre_end_bundle      = end_fn;
             out.rva_theatre_batch_refcount  = ref_rva;
             out.rva_theatre_batch_refcount2 = ref2_rva;
+
+            if (out.rva_peace_apply_treaty) {
+                const uint32_t asz = fn_size_of(out.rva_peace_apply_treaty, 0u);
+                const uint8_t* ap = (asz >= 0x400u) ? pe.RvaToPtr(out.rva_peace_apply_treaty, asz) : nullptr;
+                if (ap) {
+                    uint32_t prev_off = 0u, prev_dst = 0u, hit_reset = 0u;
+                    ForEachDecodedDirectCall(pe, out.rva_peace_apply_treaty, ap, asz, 0u, 1u,
+                                             [&](uint32_t off, uint32_t dst) {
+                        if (dst == end_fn && prev_dst != 0u && off > prev_off && (off - prev_off) <= 16u) {
+                            const uint32_t rsz = fn_size_of(prev_dst, 0u);
+                            if (rsz >= 80u && rsz <= 320u) {
+                                std::vector<sig_engine::FnRef> rrefs;
+                                if (sig_engine::EnumerateFunctionRefs(pe, prev_dst, rrefs, rsz)) {
+                                    bool has_r1 = false, has_r2 = false;
+                                    for (const auto& rr : rrefs) {
+                                        if (rr.target_rva == ref_rva)  has_r1 = true;
+                                        if (rr.target_rva == ref2_rva) has_r2 = true;
+                                    }
+                                    if (has_r1 && has_r2) {
+                                        hit_reset = prev_dst;
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                        prev_off = off;
+                        prev_dst = dst;
+                        return true;
+                    });
+                    if (hit_reset) {
+                        out.rva_theatre_reset_rebuild = hit_reset;
+                    }
+                }
+            }
+
+            if (out.rva_enemies_rebuild_dty) {
+                uint32_t flush_hit = 0u, flush_cnt = 0u;
+                ForEachCallTo(pe, out.rva_enemies_rebuild_dty, [&](uint32_t call_rva) {
+                    const uint32_t cfn = ResolveRootFunctionRva(pe, call_rva);
+                    if (!cfn || cfn == prov_ctrl_fn || cfn == flush_hit) return true;
+                    const uint32_t csz = fn_size_of(cfn, 0u);
+                    if (csz < 160u || csz > 600u) return true;
+                    std::vector<sig_engine::FnRef> crefs;
+                    if (!sig_engine::EnumerateFunctionRefs(pe, cfn, crefs, csz)) return true;
+                    bool has_r2 = false;
+                    for (const auto& cr : crefs) {
+                        if (cr.target_rva == ref2_rva) {
+                            has_r2 = true;
+                            break;
+                        }
+                    }
+                    if (has_r2) {
+                        flush_hit = cfn;
+                        ++flush_cnt;
+                    }
+                    return true;
+                });
+                if (flush_cnt == 1u && flush_hit) {
+                    out.rva_theatre_flush_enemies = flush_hit;
+                }
+            }
+
+            uint32_t state_upd_ctrl_fn = 0u;
+            if (prov_ctrl_fn) {
+                const uint32_t pfsz = fn_size_of(prov_ctrl_fn, 0u);
+                const uint8_t* pp = (pfsz >= 0x40u) ? pe.RvaToPtr(prov_ctrl_fn, pfsz) : nullptr;
+                if (pp) {
+                    uint32_t prev_off = 0u, prev_dst = 0u;
+                    ForEachDecodedDirectCall(pe, prov_ctrl_fn, pp, pfsz, 0u, 1u, [&](uint32_t off, uint32_t dst) {
+                        if (dst == end_fn && prev_dst != 0u && prev_dst != begin_fn && off > prev_off && (off - prev_off) <= 24u) {
+                            state_upd_ctrl_fn = prev_dst;
+                            return false;
+                        }
+                        prev_off = off;
+                        prev_dst = dst;
+                        return true;
+                    });
+                }
+            }
+
+            auto add_wl = [&](uint32_t fn_rva) {
+                if (!fn_rva || out.native_bundle_wl_count >= 4u) return;
+                uint32_t b = 0u, e = 0u;
+                if (!pe.LookupFunction(fn_rva, b, e) || b != fn_rva || e <= b) return;
+                for (uint32_t i = 0; i < out.native_bundle_wl_count; ++i) {
+                    if (out.rva_native_bundle_wl_beg[i] == b) return;
+                }
+                const uint32_t idx = out.native_bundle_wl_count++;
+                out.rva_native_bundle_wl_beg[idx] = b;
+                out.rva_native_bundle_wl_end[idx] = e;
+            };
+
+            const uint32_t conq1 = ResolveUniqueStringFn(pe, "Conquer happened as ", 21, true);
+            const uint32_t conq2 = ResolveUniqueStringFn(pe, "Conquered ", 11, true);
+            if (prov_ctrl_fn) {
+                ForEachCallTo(pe, begin_fn, [&](uint32_t call_rva) {
+                    const uint32_t cfn = ResolveRootFunctionRva(pe, call_rva);
+                    if (!cfn || cfn == prov_ctrl_fn) return true;
+                    const uint32_t csz = fn_size_of(cfn, 0u);
+                    const uint8_t* cp = (csz >= 0x100u && csz <= 0x4000u) ? pe.RvaToPtr(cfn, csz) : nullptr;
+                    if (!cp) return true;
+                    uint32_t c_prov = 0u, c_end = 0u, c_st = 0u;
+                    ForEachDecodedDirectCall(pe, cfn, cp, csz, 0u, 1u, [&](uint32_t, uint32_t dst) {
+                        if (dst == prov_ctrl_fn) ++c_prov;
+                        else if (dst == end_fn) ++c_end;
+                        else if (state_upd_ctrl_fn && dst == state_upd_ctrl_fn) ++c_st;
+                        return true;
+                    });
+                    if (c_prov >= 1u && c_end >= 1u &&
+                        (cfn == conq1 || cfn == conq2 || (c_st == 1u && c_end == 1u))) {
+                        add_wl(cfn);
+                    }
+                    return true;
+                });
+            }
         }
     }
 
@@ -9687,6 +9883,14 @@ void SolveAllOnPeView(sig_engine::PeView& pe, ResolvedSigs& out) {
                 out.rva_ingame_idler_rndr = v29;
             }
         }
+        const auto* fe_vtables = rtti.FindByMangledName(".?AVCFrontEndIdler@@");
+        if (fe_vtables && !fe_vtables->empty()) {
+            const uint32_t vt = (*fe_vtables)[0];
+            uint32_t v29 = 0;
+            if (pe.ReadPtrRva(vt + 29u * 8u, v29) && pe.IsTextRva(v29, 16)) {
+                out.rva_frontend_idler_rndr = v29;
+            }
+        }
     }
 
     ParallelRawAobCache aob_cache;
@@ -9944,7 +10148,6 @@ void ApplyHoi4OverrideTable(const sig_engine::PeView& pe,
     HOI4_APPLY_RVA_OV("sup_dist_nonlast",        rva_sup_dist_nonlast)
     HOI4_APPLY_RVA_OV("sup_dist_last",           rva_sup_dist_last)
     HOI4_APPLY_RVA_OV("theatre_begin_bundle",    rva_theatre_begin_bundle)
-    HOI4_APPLY_RVA_OV("theatre_end_bundle",      rva_theatre_end_bundle)
     HOI4_APPLY_RVA_OV("theatre_batch_refcount",  rva_theatre_batch_refcount)
     HOI4_APPLY_RVA_OV("theatre_batch_refcount2", rva_theatre_batch_refcount2)
     HOI4_APPLY_RVA_OV("worker_wake_slot",        rva_worker_wake_slot)
@@ -10029,7 +10232,8 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
                      bool is_live_relocated,
                      const wchar_t* cache_dir,
                      ResolvedSigs& out,
-                     uint8_t body_contract_mode) {
+                     uint8_t body_contract_mode,
+                     bool allow_parallel_live) {
     out = ResolvedSigs{};
     g_override_disabled_subsystems.clear();
     LARGE_INTEGER freq{}, t0{}, t1{};
@@ -10039,6 +10243,9 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     sig_engine::PeView pe;
     if (!pe.InitFromMappedImage(module_base, is_live_relocated)) {
         return false;
+    }
+    if (is_live_relocated && allow_parallel_live) {
+        pe.allow_parallel = true;
     }
     out.pe_timestamp     = pe.timestamp;
     out.pe_size_of_image = pe.size_of_image;
@@ -10112,8 +10319,9 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_worker_entry      = ComputeSafeHookLen(pe, out.rva_worker_entry);
     out.near_task_init         = ComputeSafeHookLen(pe, out.rva_task_init);
     out.near_hourly_tick       = ComputeSafeHookLen(pe, out.rva_hourly_tick);
-    out.near_ingame_idler_rndr = ComputeSafeHookLen(pe, out.rva_ingame_idler_rndr);
-    out.near_swapchain_present = ComputeSafeHookLen(pe, out.rva_swapchain_present);
+    out.near_ingame_idler_rndr   = ComputeSafeHookLen(pe, out.rva_ingame_idler_rndr);
+    out.near_frontend_idler_rndr = ComputeSafeHookLen(pe, out.rva_frontend_idler_rndr);
+    out.near_swapchain_present   = ComputeSafeHookLen(pe, out.rva_swapchain_present);
     out.near_modifier_get_val  = ComputeSafeHookLen(pe, out.rva_modifier_get_value);
     out.near_var_map_find      = ComputeSafeHookLen(pe, out.rva_var_map_find);
     for (uint32_t i = 0; i < out.array_insert_8_count; ++i) {
@@ -10405,6 +10613,10 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
     out.near_std_str_assign         = ComputeSafeHookLen(pe, out.rva_std_str_assign);
     out.near_mod_push_child         = ComputeSafeHookLen(pe, out.rva_mod_push_child);
     out.near_mod_copy_scaled        = ComputeSafeHookLen(pe, out.rva_mod_copy_scaled);
+    out.near_update_targeted_dec    = ComputeSafeHookLen(pe, out.rva_update_targeted_dec);
+    out.near_theatre_end_bundle     = ComputeSafeHookLen(pe, out.rva_theatre_end_bundle);
+    out.near_theatre_reset_rebuild  = ComputeSafeHookLen(pe, out.rva_theatre_reset_rebuild);
+    out.near_theatre_flush_enemies  = ComputeSafeHookLen(pe, out.rva_theatre_flush_enemies);
 
     std::vector<uint32_t> pre_rvas, pre_offs;
     uint8_t pre_extra[kExtraBytes]{};

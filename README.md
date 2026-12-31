@@ -1,4 +1,4 @@
-# HOI4-Perf-Accelerator-Plus (`v1.2.1` Core + MP Launcher & Extensions)
+# HOI4-Perf-Accelerator-Plus (`v1.2.5` Core + MP Launcher & Extensions)
 
 **English** | [日本語 (MP Launcher ガイド)](README_JA.md) | [简体中文](README_CN.md)
 
@@ -20,7 +20,11 @@
 
 ---
 
-## Upstream Core Overview (`v1.2.1` / `1.20.1+ / 1.20.2.1+ x64`)
+## Upstream Core Overview (`v1.2.5` / `1.20.1+ / 1.20.2.1+ x64`)
+
+<p align="center">
+  <img src="docs/thumbnail.png" alt="HOI4 Performance Accelerator" width="420">
+</p>
 
 A native Windows x64 C++20 performance plugin for **Hearts of Iron IV `1.20.1+` (Windows x64 / Steam Proton — Steam and future x64 builds via 100% Pure 0-RVA dynamic semantic resolution)**.
 
@@ -28,6 +32,15 @@ Built on the same four shared C++20 core SDKs as [`EU4-Perf-Accelerator`](https:
 - Does not modify any base-game or mod `.txt` script files.
 - Does not skip hourly/daily simulation ticks, simplify AI evaluation, or alter save formats / MP checksums.
 - Preserves **100% deterministic, bit-exact execution**, verified via multi-month OFF vs ON full binary save-consistency audits (**100% identical checksum, 0 structural/numeric corruption, `0.00%` drift across core subsystems**) and 5-mod live certification with **0 crashes**.
+
+### Security & Capability Boundary (At a Glance)
+
+| Scope | Behavior |
+|---|---|
+| **What it touches** | In-process CPU/memory optimization inside `hoi4.exe` only; local logs/config in `<HOI4_DIR>\plugins\`. |
+| **Network / Telemetry** | **None (0 network/shell/credential DLL imports, enforced in CI).** Runs 100% offline. |
+| **System / Steam / DRM** | **None.** Zero autostart, zero system-directory writes, zero Steam/DLC/licensing modifications. |
+| **Trust & Verification** | Built exclusively on GitHub Actions with **SLSA provenance** + **CodeQL** + **OpenSSF Scorecard** + public `SECURITY_AUDIT.md`. You can also keep your existing `version.dll` or [build from source](#building-from-source) in 3 minutes. |
 
 ---
 
@@ -69,20 +82,20 @@ All measurements were recorded hands-off at Speed 5 via `QueryPerformanceCounter
 
 ---
 
-## Complete Optimization Catalog (`v1.2.0`)
+## Complete Optimization Catalog (`v1.2.5`)
 
 Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% bit-exact** equivalence.
 
 ### 1. Native C++ Simulation, Supply, Pathfinding & AI Hotspots
-1. **P-WCH Supply Dijkstra Witness Cache, 4-Ary Indexed Dijkstra, Naval Output-Diff & Zero-Churn Supply Pools**
+1. **P-WCH Supply Dijkstra Witness Cache, Tie-Preserving Binary Heap, Naval Output-Diff & Zero-Churn Supply Pools**
    - **Paradox Limitation**: Supply distribution re-runs full Dijkstra searches, 26 KB sea-province `memset` + 5K scatter passes, temporary `RobinHoodMap24` heap allocations (`~30 GB`), and `CSupplySparseMap` teardown/realloc churn (`~150 GB+`) across 24 hourly ticks/day; land/naval/railway/state pathfinding rely on scalar binary heaps and `330–528 KB` per-call zero-fills.
-   - **Improvement**: Deploys **P-WCH** per-country Supply Dijkstra minimal-witness caching (with 128-bit rail-graph content hashing and bit-exact RH24/RH12 slot replay), **P-WCH** output-diff scatter skipping on `UpdateNavalSupplyZones`, TLS `FlatGenMemo` for `SupplyNonLocalRoute`/`SupplyMemoLookup`, **S-FOLD** hub-motorization hoisting & pre-reserving, capacity-retaining `CSupplySparseMap` buffer reuse, Floyd/4-ary indexed heaps over 16B packed keys, static sea-region CSR, zero-alloc TLS A\* workspaces, and ERMS `rep stosb`.
+   - **Improvement**: Deploys **P-WCH** per-country Supply Dijkstra minimal-witness caching (with 128-bit rail-graph content hashing and bit-exact RH24/RH12 slot replay for stable table layouts), **P-WCH** output-diff scatter skipping on `UpdateNavalSupplyZones`, TLS `FlatGenMemo` for `SupplyNonLocalRoute`/`SupplyMemoLookup`, **S-FOLD** hub-motorization hoisting & pre-reserving, capacity-retaining `CSupplySparseMap` buffer reuse, a binary heap with 16B entries and per-candidate snapshots for supply searches, static sea-region CSR, zero-alloc TLS A\* workspaces, and ERMS `rep stosb`.
 2. **Supply Scoring, Motorization, Robin-Hood Tables & `CFixedPoint::Sqrt`**
    - **Paradox Limitation**: Hourly supply workers repeatedly re-scan motorization vectors twice, sum iterative score loops, probe `RH24`/`RH160` supply tables with full stack frames, and recompute identical fixed-point square roots.
    - **Improvement**: Fuses `GetSupplyMotorizationFactor` into single-pass SSE2, replaces iterative supply-score loops with `O(1)` Gauss closed-form series, installs 0-push read-only Robin-Hood probes and 1,024-entry lock-free TLS `CFixedPoint::Sqrt` memoization, and upgrades `rep stosw` fills to ERMS `rep stosb`.
-3. **Peace Conference & Country-Collapse Theatre Batching, `CArea` Rebuild & Diplomacy Target Collection**
-   - **Paradox Limitation**: During large peace conferences and scripted country-collapse events (e.g., civil wars/dissolutions transferring dozens of states via `CEvent::ExecuteImmediate` / `CSelectEventOptionCommand::Execute`), every individual `ApplyTreaty` / `ReturnOccupation` / `SetController` state flip triggers a full `CEnemiesArea` + `CTheatreManager` + `CArea` rebuild (`O(S²)` multi-second freeze), compounded by linear `CArea::AddProvince` / 192B-stride `CArea` matching and unguarded diplomacy target checks.
-   - **Improvement**: Coalesces cascading `CEnemiesArea` rebuilds and wraps scripted event/state-transfer scopes in HOI4's native refcounted `CTheatreManager::BeginBundle`/`EndBundle` with SEH-safe unwind balancing (`1,266` redundant peace area rebuilds eliminated in *BlackICE*, `252` in *The Fire Rises*); accelerates `CArea::AddProvince`, 192B-stride area matching (`O(N×M)` → `O(N+M)`), and 16-byte pair intersection via SSE2 & generation-stamped hashing; and adds branchless/empty fast paths for `CDiplomacy::HasSpecialRel`, `HasAccessTo`, and `HasWarGoalOrSpecialAccess`.
+3. **Area Rebuilds and Diplomacy Queries**
+   - SSE2 and hashing speed up province registration, `CArea` matching and boundary intersection. Diplomacy queries use binary search and early returns for empty lists.
+   - Enemy areas and theatres rebuild in the original order by default. `[sim_accel] theatre_bundle = 1` enables legacy batching for comparisons. It can change fronts and RNG progression. Leave it off in multiplayer ([#13](https://github.com/nsYW/HOI4-Perf-Accelerator/issues/13)).
 4. **Strategic Air, Order Groups, Sub-Unit Stats, Equipment Stockpiles & Unit Sweeps**
    - **Paradox Limitation**: `CStrategicAirManager` and `AirBaseUpdate` suffer cache-thrashing scans; `COrder::GetRootGroup`/`GetParentGroup` incur release-mode `O(N²)` debug asserts and 16-core spin-RWLock contention; `AccumulateSubUnitStats` loops 78 sparse stats scalar-by-scalar; and `CEquipmentStockpile` / `HasWarBetweenProvinces` scan linearly.
    - **Improvement**: Applies S-FOLD loop inversion on strategic air, BSR-fused `AirBaseUpdate`, 64-stripe lock-free SeqLock `COrder::GetRootGroup`/`GetParentGroup` + SSE2 `COrderGroupList::FindOwnerOf`, 4-wide SSE2 zero-skip on 78-stat `AccumulateSubUnitStats`, SSE2 `CEquipmentStockpile::IsAllZero`/`GetAmount`, `O(1)` sparse swap-remove, and SSE2 `HasWarBetweenProvinces`/`SubUnitMatchesList`.
@@ -162,6 +175,7 @@ Every optimization targets a verified `hoi4.exe` bottleneck under strict **100% 
        └── hoi4_perf_accel.ini
    ```
 3. Launch HOI4 normally. Startup diagnostics are written to `plugins\hoi4_perf_accel.log`; set `log_bench = 1` in `plugins\hoi4_perf_accel.ini` to record per-day / per-hour benchmark reports (`hoi4_perf_accel_summary.txt`, `hoi4_perf_accel_days.csv`).
+4. **If no `.log` appears in `plugins\` on Windows (plugin not loading)**: right-click `hoi4.exe` → **Properties → Compatibility** and **untick "Disable fullscreen optimizations"** (as well as any compatibility mode). Windows AppCompat loads `System32\AcGenral.dll`, which imports `System32\version.dll` ahead of the game's directory and bypasses the local proxy `version.dll`.
 
 ### Linux / Steam Deck (via Steam Proton)
 1. In Steam, open HOI4 **Properties → Compatibility**, force a **Proton** version so Steam runs the Windows x64 `hoi4.exe`, and extract `version.dll` + `plugins/` into `<HOI4_DIR>`.
@@ -207,6 +221,17 @@ powershell -ExecutionPolicy Bypass -File launcher\publish.ps1 -BundleCoreDlls
   - `test_hoi4_offline.exe`: Verifies `mimalloc v2.1.9` slab arena, `FrameGovernorCore` invariants, 64-shard `PhysfsVfsCache` negative-open/dir-enum/ancestor-pruning, `AsyncSaveSpool` allowlist, `MpTransfer` AIMD/backpressure/stall-retransmit state machine, all **245** 0-RVA targets (`298` Near-5 hot hooks + `4` ERMS + `3` W^X stubs + `6/6` core, `12` tech-sharing & `6` diplomacy-access struct-offset audits), cold 0-RVA scan (`191 ms`, 20.8×) + warm disk-cache round-trip (`1.9 ms`, 100% bit-identical), and bit-exact math/SIMD/simulation/hetero-LPT/Cantelli-MAD/army-navy-AI/render/collapse/late-game unit tests.
   - `tools/audit_pe_imports.py`: Verifies **0 Win8+/Win10+ static imports** (`3 DLLs, 163 imports, 0 Win8+ static imports` on `hoi4_perf_accel.dll`).
   - `tools/audit_simd_alignment.py`: Statically audits x64 instruction encodings across all `2,209` `.pdata` functions and verifies **0 real non-stack aligned SIMD (`movaps`/`movapd`/`movdqa`/`vmov*`) memory operands**.
+
+---
+
+## Security, Public Audit & Code Signing
+
+- **100% Open Source & Cloud-Built**: Official release archives are built directly from public source on Microsoft-hosted GitHub Actions runners with **Sigstore / SLSA Build Provenance** and **GitHub CodeQL** C++ security scanning. Verify any downloaded release archive in one command:
+  ```bash
+  gh attestation verify HOI4-Perf-Accelerator-win64.zip --owner nsYW
+  ```
+- **Zero-Network & Minimal Loader Gate**: Every CI run publishes the full static import table and SHA-256 of both DLLs in the Actions job summary (`tools/audit_pe_imports.py --check-no-network --check-loader-minimal`), enforcing **0 networking / shell / credential DLLs** and a **~12 KB zero-CRT pure-Win32 `version.dll`** importing only `KERNEL32.dll`.
+- **Code Signing**: Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org). See [SECURITY.md](SECURITY.md) and [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for full signing, verification, and zero-telemetry privacy policies.
 
 ---
 

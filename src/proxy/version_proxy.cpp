@@ -5,6 +5,22 @@
 #include "hoi4_launch_config.h"
 
 extern "C" {
+#pragma function(memcpy, memset)
+#pragma optimize("", off)
+void* __cdecl memcpy(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<unsigned char*>(dst);
+    const auto* s = static_cast<const unsigned char*>(src);
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+void* __cdecl memset(void* dst, int v, size_t n) {
+    auto* d = static_cast<unsigned char*>(dst);
+    const auto b = static_cast<unsigned char>(v);
+    for (size_t i = 0; i < n; ++i) d[i] = b;
+    return dst;
+}
+#pragma optimize("", on)
+
 FARPROC g_orig_GetFileVersionInfoA        = nullptr;
 FARPROC g_orig_GetFileVersionInfoByHandle = nullptr;
 FARPROC g_orig_GetFileVersionInfoExA      = nullptr;
@@ -29,9 +45,9 @@ namespace {
 HMODULE g_sys_version = nullptr;
 bool g_plugins_loaded = false;
 
-bool InitSystemVersion() {
+bool InitSystemVersion(HMODULE self_mod) {
     if (g_sys_version) return true;
-    g_sys_version = eng::loader::LoadSystemDll(L"version.dll");
+    g_sys_version = eng::loader::LoadChainedOrSystemDll(self_mod, L"version_orig.dll", L"version.dll");
     if (!g_sys_version) return false;
 
     using eng::loader::ResolveOrStub;
@@ -57,7 +73,7 @@ bool InitSystemVersion() {
 
 } // namespace
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+extern "C" BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     (void)lpvReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
@@ -65,20 +81,28 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         HMODULE hPinnedSelf = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&DllMain), &hPinnedSelf);
-        if (!InitSystemVersion()) return FALSE;
+        if (!InitSystemVersion(hinstDLL)) return FALSE;
 
-        wchar_t exe_dir[eng::loader::kPathBufLen] = {};
-        if (!g_plugins_loaded && eng::loader::MatchTargetProcess(ENG_PROXY_TARGET_EXE, exe_dir, eng::loader::kPathBufLen)) {
+        eng::loader::HeapBuf<wchar_t> exe_dir(eng::loader::kPathBufLen);
+        eng::loader::HeapBuf<wchar_t> plugins_dir(eng::loader::kPathBufLen);
+        auto* launch_cfg = static_cast<hoi4_launch::LaunchConfig*>(
+            HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(hoi4_launch::LaunchConfig)));
+        if (!g_plugins_loaded && exe_dir &&
+            eng::loader::MatchTargetProcess(ENG_PROXY_TARGET_EXE, exe_dir.get(), eng::loader::kPathBufLen)) {
             g_plugins_loaded = true;
 
-            wchar_t plugins_dir[eng::loader::kPathBufLen] = {};
-            const int n = _snwprintf_s(plugins_dir, eng::loader::kPathBufLen, _TRUNCATE,
-                                       L"%s%s", exe_dir, ENG_PROXY_PLUGIN_SUBDIR);
-            hoi4_launch::LaunchConfig launch_cfg{};
-            hoi4_launch::ResolveLaunchConfig((n > 0) ? plugins_dir : nullptr, launch_cfg);
-            if (!launch_cfg.is_clean) {
-                eng::loader::LoadPluginsFromSubdir(exe_dir, ENG_PROXY_PLUGIN_SUBDIR, L"version.dll");
+            bool is_clean = false;
+            if (plugins_dir && launch_cfg &&
+                eng::loader::JoinW(plugins_dir.get(), eng::loader::kPathBufLen, exe_dir.get(), ENG_PROXY_PLUGIN_SUBDIR)) {
+                hoi4_launch::ResolveLaunchConfig(plugins_dir.get(), *launch_cfg);
+                is_clean = launch_cfg->is_clean;
             }
+            if (!is_clean) {
+                eng::loader::LoadPluginsFromSubdir(exe_dir.get(), ENG_PROXY_PLUGIN_SUBDIR, L"version.dll");
+            }
+        }
+        if (launch_cfg) {
+            HeapFree(GetProcessHeap(), 0, launch_cfg);
         }
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         // Intentionally never FreeLibrary(g_sys_version): exported proxy thunks jump directly

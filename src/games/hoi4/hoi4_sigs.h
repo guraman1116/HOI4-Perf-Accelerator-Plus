@@ -588,6 +588,16 @@ struct ResolvedSigs {
     uint32_t rva_mod_push_child          = 0;
     uint32_t rva_mod_copy_scaled         = 0;
     uint32_t rva_mod_children_resize     = 0;
+    uint32_t rva_frontend_idler_rndr     = 0;
+    uint32_t rva_update_targeted_dec     = 0;
+    uint32_t rva_sv_get_country          = 0;
+    uint32_t rva_sv_find_mio             = 0;
+    uint32_t rva_sv_find_sp              = 0;
+    uint32_t rva_theatre_reset_rebuild   = 0;
+    uint32_t rva_theatre_flush_enemies   = 0;
+    uint32_t rva_native_bundle_wl_beg[4]{};
+    uint32_t rva_native_bundle_wl_end[4]{};
+    uint32_t native_bundle_wl_count      = 0;
 
     uint32_t off_task_impl              = 0;
     uint32_t off_task_state             = 0;
@@ -616,12 +626,15 @@ struct ResolvedSigs {
     uint32_t off_country_is_major       = 0; // Tier 2: CCountry -> uint8_t is_major (0x145A, 0-RVA from CIsMajorTrigger)
     uint32_t off_gs_ai_flag_a           = 0; // Tier 2: CGameState -> CPdxArray<uint8_t> is_ai_capable (0x370, 0-RVA from CGameState::IsAI)
     uint32_t off_gs_ai_flag_b           = 0; // Tier 2: CGameState -> CPdxArray<uint8_t> is_human_ctrl (0x388, 0-RVA from CGameState::IsAI)
+    uint32_t off_ctry_mio_mgr           = 0;
+    uint32_t off_ctry_sp_mgr            = 0;
 
     uint8_t  near_task_wait         = 0;
     uint8_t  near_worker_entry      = 0;
     uint8_t  near_task_init         = 0;
     uint8_t  near_hourly_tick       = 0;
     uint8_t  near_ingame_idler_rndr = 0;
+    uint8_t  near_frontend_idler_rndr = 0;
     uint8_t  near_swapchain_present = 0;
     uint8_t  near_modifier_get_val  = 0;
     uint8_t  near_var_map_find      = 0;
@@ -909,6 +922,10 @@ struct ResolvedSigs {
     uint8_t  near_std_str_assign         = 0;
     uint8_t  near_mod_push_child         = 0;
     uint8_t  near_mod_copy_scaled        = 0;
+    uint8_t  near_update_targeted_dec    = 0;
+    uint8_t  near_theatre_end_bundle     = 0;
+    uint8_t  near_theatre_reset_rebuild  = 0;
+    uint8_t  near_theatre_flush_enemies  = 0;
 
     bool     struct_layout_ok            = false;
     uint32_t struct_offsets_resolved     = 0;
@@ -932,7 +949,8 @@ bool ResolveHoi4Sigs(uintptr_t module_base,
                      bool is_live_relocated,
                      const wchar_t* cache_dir,
                      ResolvedSigs& out,
-                     uint8_t body_contract_mode = 1u);
+                     uint8_t body_contract_mode = 1u,
+                     bool allow_parallel_live = false);
 
 bool IsSubsystemForceDisabled(const char* subsystem_name) noexcept;
 

@@ -6,6 +6,7 @@
 #include "hoi4_frame_gov.h"
 #include "hoi4_sigs.h"
 #include "hook_util.h"
+#include "mp_transfer.h"
 #include "x64_len_dec.h"
 #include "zlib_ng_bridge.h"
 #include <zstd.h>
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 namespace hoi4_mp {
 
@@ -220,20 +222,18 @@ uint32_t TransferWindowController::OnAckProgress(uintptr_t key,
     if (key == 0u) return init_window_;
     const int idx = AcquireSlot(key, total_chunks, now_sec);
     Slot& s = slots_[idx];
-
+    if (acked_total <= s.last_acked_total) return s.target_window;
     const int32_t delta_acked = acked_total - s.last_acked_total;
-    if (delta_acked > 0) {
-        const double ack_dt = now_sec - s.last_ack_sec;
-        if (ack_dt >= 0.005) {
-            const double inst_cps = static_cast<double>(delta_acked) / ack_dt;
-            s.btl_bw_cps = (s.btl_bw_cps > 0.0)
-                               ? (std::max)(s.btl_bw_cps * 0.92, inst_cps)
-                               : inst_cps;
-            s.last_ack_sec = now_sec;
-        }
-        s.last_acked_total = acked_total;
+    const double ack_dt = now_sec - s.last_ack_sec;
+    if (ack_dt >= 0.005) {
+        const double inst_cps = static_cast<double>(delta_acked) / ack_dt;
+        s.btl_bw_cps = (s.btl_bw_cps > 0.0)
+                           ? (std::max)(s.btl_bw_cps * 0.92, inst_cps)
+                           : inst_cps;
+        s.last_ack_sec = now_sec;
     }
-
+    s.last_acked_total = acked_total;
+    s.retransmit_rounds = 0u;
     // Per-chunk RTT measurement (Karn's algorithm: ignore retransmitted chunks for RTT estimation)
     double rtt = 0.0;
     bool   allow_rtt = true;
@@ -452,12 +452,15 @@ uint32_t TransferWindowController::CheckStallRetransmit(uintptr_t key,
                                                         int32_t   total_chunks,
                                                         double    now_sec) noexcept {
     if (key == 0u || max_retransmits_ == 0u) return 0u;
-    if (pending_count > 0 || in_flight <= 0 || total_chunks <= 0 || acked_total >= total_chunks) {
+    if (in_flight <= 0 || total_chunks <= 0 || acked_total >= total_chunks) {
         return 0u;
     }
     const int idx = FindSlot(key);
     if (idx < 0) return 0u;
     Slot& s = slots_[idx];
+    if (pending_count > 0 && in_flight < static_cast<int32_t>(s.target_window)) {
+        return 0u;
+    }
     if (s.retransmit_rounds >= max_retransmits_) return 0u;
     if ((now_sec - s.last_progress_sec) < retransmit_sec_) return 0u;
 
@@ -597,12 +600,6 @@ struct SrwExGuard {
     SrwExGuard& operator=(const SrwExGuard&) = delete;
 };
 
-inline double NowSec() noexcept {
-    LARGE_INTEGER q{};
-    QueryPerformanceCounter(&q);
-    return static_cast<double>(q.QuadPart) * g_qpc_to_sec;
-}
-
 inline void NotifyMpActivity() noexcept {
     if (g_cfg.mp_activity_cb) {
         g_cfg.mp_activity_cb();
@@ -664,7 +661,7 @@ void PumpPendingChunks(void* self) {
         *in_flight_ptr = 0;
     }
 
-    const double now = NowSec();
+    const double now = ckit::mp::NowSec(g_qpc_to_sec);
     const uintptr_t key = reinterpret_cast<uintptr_t>(self);
 
     int32_t  early_chunks[TransferWindowController::kMaxEarlyRetxPerPump]{};
@@ -681,7 +678,8 @@ void PumpPendingChunks(void* self) {
                 target_win = g_ctrl.GetTargetWindow(key, total_chunks, now);
             }
         }
-        if (early_cnt == 0u && *pend_cnt_ptr <= 0 && *in_flight_ptr > 0) {
+        if (early_cnt == 0u && *in_flight_ptr > 0 &&
+            (*pend_cnt_ptr <= 0 || *in_flight_ptr >= static_cast<int32_t>(target_win))) {
             requeue_budget = g_ctrl.CheckStallRetransmit(
                 key, *pend_cnt_ptr, *in_flight_ptr, acked_total, total_chunks, now);
             if (requeue_budget > 0u) {
@@ -711,16 +709,31 @@ void PumpPendingChunks(void* self) {
 
     if (requeue_budget > 0u && pend_cap > 0) {
         const int32_t max_scan = (std::min)({total_chunks, acked_cnt, chunks_cnt});
-        const int32_t max_push = (std::min)(static_cast<int32_t>(requeue_budget), pend_cap);
+        const int32_t cur_pend = (*pend_cnt_ptr > 0) ? (std::min)(*pend_cnt_ptr, pend_cap) : 0;
+        const int32_t pend_room = pend_cap - cur_pend;
+        const int32_t max_push = (std::min)(static_cast<int32_t>(requeue_budget), pend_room);
+        std::vector<uint8_t> in_pend;
+        if (cur_pend > 0 && max_scan > 0) {
+            in_pend.assign(static_cast<size_t>(max_scan), 0u);
+            for (int32_t j = 0; j < cur_pend; ++j) {
+                const int32_t cid = pend_ptr[j];
+                if (cid >= 0 && cid < max_scan) in_pend[static_cast<size_t>(cid)] = 1u;
+            }
+        }
         int32_t pushed = 0;
         for (int32_t i = max_scan - 1; i >= 0 && pushed < max_push; --i) {
-            if (acked_ptr[i] == 0u) {
-                pend_ptr[pushed++] = i;
+            if (acked_ptr[i] == 0u && (in_pend.empty() || in_pend[static_cast<size_t>(i)] == 0u)) {
+                pend_ptr[cur_pend + pushed] = i;
+                ++pushed;
             }
         }
         if (pushed > 0) {
-            *pend_cnt_ptr = pushed;
+            *pend_cnt_ptr = cur_pend + pushed;
             const int32_t new_flt = *in_flight_ptr - pushed;
+            *in_flight_ptr = (new_flt > 0) ? new_flt : 0;
+            g_timeout_retransmits.fetch_add(1u, std::memory_order_relaxed);
+        } else if (cur_pend > 0 && *in_flight_ptr >= static_cast<int32_t>(target_win)) {
+            const int32_t new_flt = *in_flight_ptr - static_cast<int32_t>(requeue_budget);
             *in_flight_ptr = (new_flt > 0) ? new_flt : 0;
             g_timeout_retransmits.fetch_add(1u, std::memory_order_relaxed);
         }
@@ -769,7 +782,7 @@ void PumpPendingChunks(void* self) {
         ++dispatched_this_pump;
         {
             SrwExGuard g(&g_ctrl_lock);
-            g_ctrl.OnChunkDispatched(key, chunk_idx, NowSec());
+            g_ctrl.OnChunkDispatched(key, chunk_idx, ckit::mp::NowSec(g_qpc_to_sec));
         }
         t_send_backpressure = false;
         g_fn_post_command(session, constructed, 0u);
@@ -798,14 +811,16 @@ void __fastcall DetourSendPendingChunks(void* self) {
 }
 
 void __fastcall DetourOnChunkReceived(void* self, int32_t chunk_idx) {
+    const auto* base = reinterpret_cast<const uint8_t*>(self);
+    const int32_t before = base ? *reinterpret_cast<const int32_t*>(base + kOffAckedTotal) : 0;
     g_orig_on_chunk_rx(self, chunk_idx);
     if (!self) return;
 
+    const int32_t acked_total = *reinterpret_cast<const int32_t*>(base + kOffAckedTotal);
+    if (acked_total <= before) return;
     NotifyMpActivity();
 
-    const auto* base = reinterpret_cast<const uint8_t*>(self);
     const int32_t total_chunks = *reinterpret_cast<const int32_t*>(base + kOffTotalChunks);
-    const int32_t acked_total  = *reinterpret_cast<const int32_t*>(base + kOffAckedTotal);
     const int32_t pend_cnt     = *reinterpret_cast<const int32_t*>(base + kOffPendingCount);
     const int32_t in_flight    = *reinterpret_cast<const int32_t*>(base + kOffInFlight);
 
@@ -816,7 +831,7 @@ void __fastcall DetourOnChunkReceived(void* self, int32_t chunk_idx) {
     {
         SrwExGuard g(&g_ctrl_lock);
         target_win = g_ctrl.OnAckProgress(
-            reinterpret_cast<uintptr_t>(self), acked_total, total_chunks, NowSec(),
+            reinterpret_cast<uintptr_t>(self), acked_total, total_chunks, ckit::mp::NowSec(g_qpc_to_sec),
             completed, chunk_idx, &rtt_backoff, &snap);
         g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
     }
@@ -876,7 +891,7 @@ void __fastcall DetourStartTransfer(void* self, const void* data_arr, uint8_t fl
         if (wire_bytes == 0u) wire_bytes = orig_bytes;
         {
             SrwExGuard g(&g_ctrl_lock);
-            g_ctrl.OnStart(reinterpret_cast<uintptr_t>(self), total_chunks, NowSec(),
+            g_ctrl.OnStart(reinterpret_cast<uintptr_t>(self), total_chunks, ckit::mp::NowSec(g_qpc_to_sec),
                            orig_bytes, wire_bytes, zstd_used);
             g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
         }
@@ -890,7 +905,7 @@ void* __fastcall DetourTransferDtor(void* self, uint32_t flags) {
     bool was_active = false;
     if (self) {
         SrwExGuard g(&g_ctrl_lock);
-        was_active = g_ctrl.OnDestroyed(reinterpret_cast<uintptr_t>(self), NowSec(), &aborted_snap);
+        was_active = g_ctrl.OnDestroyed(reinterpret_cast<uintptr_t>(self), ckit::mp::NowSec(g_qpc_to_sec), &aborted_snap);
         g_active_transfers.store(g_ctrl.ActiveCount(), std::memory_order_relaxed);
     }
     if (was_active && aborted_snap.valid) {
@@ -923,9 +938,7 @@ bool InitMpAccel(uintptr_t host_base, const MpAccelConfig& cfg) {
     g_hooks_installed = 0u;
     if (!cfg.enabled || !host_base) return false;
 
-    LARGE_INTEGER freq{};
-    QueryPerformanceFrequency(&freq);
-    g_qpc_to_sec = (freq.QuadPart > 0) ? (1.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    g_qpc_to_sec = ckit::mp::QpcSecondsPerTick();
 
     {
         SrwExGuard g(&g_ctrl_lock);

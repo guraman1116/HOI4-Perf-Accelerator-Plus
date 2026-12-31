@@ -439,6 +439,7 @@ typedef struct mi_memid_s {
   bool          is_pinned;          // `true` if we cannot decommit/reset/protect in this memory (e.g. when allocated using large (2Mib) or huge (1GiB) OS pages)
   bool          initially_committed;// `true` if the memory was originally allocated as committed
   bool          initially_zero;     // `true` if the memory was originally zero initialized
+  uint8_t       os_overalloc_shift; // log2 of extra OS reservation for alignment, zero if none (x64 padding)
   mi_memkind_t  memkind;
 } mi_memid_t;
 

@@ -40,10 +40,6 @@ struct SupplyPwchContext {
     using FnDijkCalcHubCost   = int64_t*(__fastcall*)(const uint8_t* r12_sys, int64_t* out, uint64_t pair_u64);
     using FnArr4PushBack      = void*(__fastcall*)(void* arr, const int32_t* val);
     using FnArr4Resize        = void(__fastcall*)(void* arr, int32_t new_size, const int32_t* fill_val);
-    using FnRH24TryEmplace    = void*(__fastcall*)(void* map, void* out_res, uint32_t hash,
-                                                   const int32_t* key, const uint64_t* val);
-    using FnRH12TryEmplace    = void*(__fastcall*)(void* map, void* out_res, uint32_t hash,
-                                                   const int32_t* key, const int32_t* val);
     using FnGaussMulLeaf      = int64_t*(__fastcall*)(const uint8_t* self, int64_t* out,
                                                       const void* hub, const uint8_t* item);
     using FnSparseLookup      = uint8_t*(__fastcall*)(uint8_t* obj, int32_t key);
@@ -53,8 +49,6 @@ struct SupplyPwchContext {
     FnDijkCalcHubCost calc_hub_cost_fn   = nullptr;
     FnArr4PushBack    arr4_push_fn       = nullptr;
     FnArr4Resize      arr4_resize_fn     = nullptr;
-    FnRH24TryEmplace  rh24_emplace_fn    = nullptr;
-    FnRH12TryEmplace  rh12_emplace_fn    = nullptr;
     FnGaussMulLeaf    gauss_mul_leaf_fn  = nullptr;
     FnSparseLookup    sparse_lookup_fn   = nullptr;
     FnScoreEmplace16  score_emplace16_fn = nullptr;
@@ -84,6 +78,35 @@ bool TryReplaySupplyDijkstraWitness(bool is_mode2,
                                     const uint8_t* r9_start,
                                     int32_t num_provs) noexcept;
 
+struct DijkSeaTable {
+    struct Port {
+        uint32_t row;
+        int16_t index;
+    };
+
+    explicit DijkSeaTable(const uint8_t* sea) noexcept
+        : ports(sea ? *reinterpret_cast<const int16_t* const*>(sea + 0x2C0) : nullptr),
+          matrix(sea ? *reinterpret_cast<const uint16_t* const*>(sea + 0x2A8) : nullptr),
+          width(sea ? *reinterpret_cast<const int32_t*>(sea + 0x2A0) : 0) {}
+
+    Port Lookup(uint16_t province) const noexcept {
+        const int16_t i = ports ? ports[province] : -1;
+        if (i < 0 || i >= width) return {0, -1};
+        const auto n = static_cast<uint32_t>(i);
+        return {n * static_cast<uint32_t>(width) - n * (n + 1) / 2, i};
+    }
+
+    uint16_t Distance(Port a, Port b) const noexcept {
+        if (!matrix || a.index < 0 || b.index < 0) return 0xFFFFu;
+        return a.index <= b.index ? matrix[a.row + b.index] : matrix[b.row + a.index];
+    }
+
+private:
+    const int16_t* ports;
+    const uint16_t* matrix;
+    int32_t width;
+};
+
 class DijkWitnessCapture {
 public:
     DijkWitnessCapture() noexcept = default;
@@ -95,6 +118,10 @@ public:
                const uint8_t* r9_start,
                int32_t num_provs) noexcept;
 
+    [[nodiscard]] int64_t NavalPushBound(int64_t coarse) const noexcept;
+
+    void NoteRH24Displacement(const uint8_t* base, const uint8_t* first, uint8_t limit) noexcept;
+
     void NoteSettledLocalHub(int32_t hub_idx, bool pushed_arr148, int32_t prov_u) noexcept;
 
     void NoteRailLookup(uint16_t u, bool found_outer) noexcept;
@@ -104,11 +131,12 @@ public:
     void NoteAllowPassed(int32_t req_prov) noexcept;
 
     void NoteNavalHubSettled(uint16_t u, bool used_naval_csr) noexcept;
+    void NoteSeaDistance(uint16_t from, uint16_t to, uint16_t distance) noexcept;
 
     void Commit(uint8_t* r14_out,
                 const uint8_t* r8_graph,
                 const uint8_t* r12_sys,
-                int32_t settled_count) noexcept;
+                int32_t settled_count, bool mode_dependent = true) noexcept;
 
     [[nodiscard]] bool IsActive() const noexcept { return active_; }
 

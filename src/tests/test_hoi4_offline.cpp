@@ -33,6 +33,8 @@
 #include "block_cut_tree.h"
 #include "correlated_predicate_opt.h"
 #include "graph_coloring.h"
+#include "robin_hood_flat.h"
+#include "hashed_str_index.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -960,6 +962,7 @@ bool RunBatch1LockContentionUnitTest() {
 
     hoi4_sim::LptSchedContext lpt_def{};
     hoi4_sim::SimAccelConfig sim_def{};
+    if (!sim_def.enable_render_accel) return false;
     if (!lpt_def.static_shadow_steal || !sim_def.lpt_static_shadow_steal) {
         printf("[FAIL] StaticShadowSteal must be enabled by default in LptSchedContext/SimAccelConfig\n");
         return false;
@@ -1764,7 +1767,79 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        printf("[PASS] Red-Team regression tests (P0-1 TOCTOU Pass-2 wake, P1-1 intra-hour naval port, P1-2 CalcAirScore overflow guard, P1-3 same-address reload & sparse-retain drain)\n");
+        if (!hoi4_sim::RunMpOosRegressionUnitTests()) {
+            printf("[FAIL] MP OOS P0 regression tests (Naval binary-heap tie / 0xFF sentinel / session & DLC sync) failed!\n");
+            return 1;
+        }
+
+        {
+            const uint64_t key = algo::PackPair64(0x1111u, 0x2222u);
+            const uint32_t k0 = static_cast<uint32_t>(key);
+            const uint32_t k1 = static_cast<uint32_t>(key >> 32);
+            const uint64_t combined = (static_cast<uint64_t>(k0) << 32) | static_cast<uint64_t>(k1);
+            const uint64_t prod = combined * 0x49631A45ULL;
+            const int64_t idx = (static_cast<int64_t>(static_cast<int32_t>(prod >> 32)) ^
+                                 static_cast<int64_t>(static_cast<int32_t>(prod))) & 3LL;
+            alignas(16) uint8_t buckets[6 * 0x18]{};
+            uint8_t psl = 1u;
+            for (int64_t s = idx; s < 4; ++s, ++psl) {
+                buckets[s * 0x18 + 4] = psl;
+                const uint64_t other = key ^ 1ULL;
+                std::memcpy(buckets + s * 0x18 + 0x08, &other, sizeof(other));
+            }
+            buckets[4 * 0x18 + 4] = 0xFFu;
+            std::memcpy(buckets + 4 * 0x18 + 0x08, &key, sizeof(key));
+            buckets[5 * 0x18 + 4] = 0xFEu;
+            std::memcpy(buckets + 5 * 0x18 + 0x08, &key, sizeof(key));
+            alignas(16) uint8_t hdr[0x20]{};
+            const uint8_t* bp = buckets;
+            const int32_t m32 = 3;
+            std::memcpy(hdr + 0x08, &bp, sizeof(bp));
+            std::memcpy(hdr + 0x14, &m32, sizeof(m32));
+            if (algo::RobinHoodPair64Find(hdr, key) != nullptr) {
+                printf("[FAIL] algo::RobinHoodPair64Find did not stop at 0xFF end sentinel!\n");
+                return 1;
+            }
+        }
+
+        {
+            auto make_hkey = [](uint8_t* slot, const char* s, uint32_t h) {
+                std::memset(slot, 0, 40u);
+                const size_t len = std::strlen(s);
+                if (len <= 15u) {
+                    std::memcpy(slot, s, len + 1u);
+                    *reinterpret_cast<uint64_t*>(slot + 0x18) = 15ULL;
+                } else {
+                    *reinterpret_cast<const char**>(slot) = s;
+                    *reinterpret_cast<uint64_t*>(slot + 0x18) = 31ULL;
+                }
+                *reinterpret_cast<uint64_t*>(slot + 0x10) = len;
+                *reinterpret_cast<uint32_t*>(slot + 0x20) = h;
+            };
+            algo::TlsHashedStrIndex hidx;
+            uint8_t kbuf[24 * 40]{};
+            char knames[24][32]{};
+            for (int i = 0; i < 24; ++i) {
+                _snprintf_s(knames[i], sizeof(knames[i]), _TRUNCATE, "hkey_%02d", i);
+                make_hkey(kbuf + i * 40, knames[i], algo::Fnv1a32(knames[i], std::strlen(knames[i])));
+            }
+            const uint32_t h0 = algo::Fnv1a32(knames[0], std::strlen(knames[0]));
+            if (hidx.Find(kbuf, 24, h0, std::strlen(knames[0]), knames[0], 2ULL, 24) != 0) {
+                printf("[FAIL] TlsHashedStrIndex initial lookup failed\n");
+                return 1;
+            }
+            const char* mut_s = "mutated_non_canary_03";
+            const uint32_t mut_h = algo::Fnv1a32(mut_s, std::strlen(mut_s));
+            make_hkey(kbuf + 3 * 40, mut_s, mut_h);
+            const uint32_t old3_h = algo::Fnv1a32(knames[3], std::strlen(knames[3]));
+            if (hidx.Find(kbuf, 24, mut_h, std::strlen(mut_s), mut_s, 2ULL, 24) != 3 ||
+                hidx.Find(kbuf, 24, old3_h, std::strlen(knames[3]), knames[3], 2ULL, 24) != -1) {
+                printf("[FAIL] TlsHashedStrIndex returned stale result after in-place mutation outside canary slots!\n");
+                return 1;
+            }
+        }
+
+        printf("[PASS] Red-Team & MP OOS P0 regression tests (P0-1 TOCTOU, P1-1 naval port, P1-2 CalcAirScore, P1-3 reload, Naval binary-heap tie, 0xFF sentinels, TlsHashedStrIndex in-place mutation, session/DLC sync)\n");
     }
 
     {
@@ -1772,7 +1847,7 @@ int main(int argc, char** argv) {
             printf("[FAIL] Bug #2 FlushSaveSpoolBarrier async drain unit test failed!\n");
             return 1;
         }
-        printf("[PASS] Bug #2 SaveSpool FlushSaveSpoolBarrier drains queued async commits cleanly\n");
+        printf("[PASS] HOI4 auto-exit save barrier and commit accounting\n");
 
         if (!RunPhysfsSpoolHandleApiUnitTest()) return 1;
 
@@ -2683,6 +2758,16 @@ int main(int argc, char** argv) {
     check_nz("rva_theatre_end_bundle", cold.rva_theatre_end_bundle);
     check_nz("rva_theatre_batch_refcount", cold.rva_theatre_batch_refcount);
     check_nz("rva_theatre_batch_refcount2", cold.rva_theatre_batch_refcount2);
+    check_nz("rva_theatre_reset_rebuild", cold.rva_theatre_reset_rebuild);
+    check_nz("rva_theatre_flush_enemies", cold.rva_theatre_flush_enemies);
+    check_nz("native_bundle_wl_count", cold.native_bundle_wl_count);
+    if (cold.native_bundle_wl_count != 4u) {
+        printf("[FAIL] native_bundle_wl_count expected 4 got %u\n", cold.native_bundle_wl_count);
+        return 1;
+    }
+    check_near("theatre_end_bundle", cold.near_theatre_end_bundle);
+    check_near("theatre_reset_rebuild", cold.near_theatre_reset_rebuild);
+    check_near("theatre_flush_enemies", cold.near_theatre_flush_enemies);
     check_nz("rva_event_exec_immediate", cold.rva_event_exec_immediate);
     check_nz("rva_select_event_option", cold.rva_select_event_option);
     check_nz("rva_carea_add_province", cold.rva_carea_add_province);
@@ -3369,6 +3454,14 @@ int main(int argc, char** argv) {
         warm.rva_theatre_end_bundle != cold.rva_theatre_end_bundle ||
         warm.rva_theatre_batch_refcount != cold.rva_theatre_batch_refcount ||
         warm.rva_theatre_batch_refcount2 != cold.rva_theatre_batch_refcount2 ||
+        warm.rva_theatre_reset_rebuild != cold.rva_theatre_reset_rebuild ||
+        warm.rva_theatre_flush_enemies != cold.rva_theatre_flush_enemies ||
+        warm.native_bundle_wl_count != cold.native_bundle_wl_count ||
+        warm.rva_native_bundle_wl_beg[0] != cold.rva_native_bundle_wl_beg[0] ||
+        warm.rva_native_bundle_wl_end[0] != cold.rva_native_bundle_wl_end[0] ||
+        warm.near_theatre_end_bundle != cold.near_theatre_end_bundle ||
+        warm.near_theatre_reset_rebuild != cold.near_theatre_reset_rebuild ||
+        warm.near_theatre_flush_enemies != cold.near_theatre_flush_enemies ||
         warm.rva_event_exec_immediate != cold.rva_event_exec_immediate ||
         warm.rva_select_event_option != cold.rva_select_event_option ||
         warm.rva_carea_add_province != cold.rva_carea_add_province ||
@@ -3704,6 +3797,14 @@ int main(int argc, char** argv) {
         if (!hoi4_save::IsLocalHoi4SavePath("save games/autosave.hoi4") ||
             !hoi4_save::IsLocalHoi4SavePath("/save games/Ironman_Germany.hoi4.tmp") ||
             !hoi4_save::IsLocalHoi4SavePath("Save Games\\GER_1941.HOI4") ||
+            !hoi4_save::IsLocalHoi4SavePath("save games/a.tmp") ||
+            !hoi4_save::IsLocalHoi4SavePath("save games/ger..1941.hoi4") ||
+            !hoi4_save::IsLocalHoi4SavePath("save games/RT56/ELS 1936.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("save games/RT56/.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("//save games/autosave.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("save games/./autosave.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("save games/dir. /autosave.hoi4") ||
+            hoi4_save::IsLocalHoi4SavePath("save games//autosave.hoi4") ||
             hoi4_save::IsLocalHoi4SavePath("logs/game.log") ||
             hoi4_save::IsLocalHoi4SavePath("settings.txt") ||
             hoi4_save::IsLocalHoi4SavePath("save games/../evil.hoi4") ||
@@ -3748,8 +3849,12 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer triggered stall retransmit early\n");
             return 9;
         }
-        if (ctrl.CheckStallRetransmit(k1, 0, 10, 4, 200, 12.0) != 8u) {
-            printf("[FAIL] MpTransfer stall retransmit expected budget 8\n");
+        if (ctrl.CheckStallRetransmit(k1, 5, 10, 4, 200, 12.0) != 0u) {
+            printf("[FAIL] MpTransfer stall retransmit should not fire when window has room\n");
+            return 9;
+        }
+        if (ctrl.CheckStallRetransmit(k1, 5, 16, 4, 200, 12.0) != 8u) {
+            printf("[FAIL] MpTransfer full-window stall retransmit expected budget 8\n");
             return 9;
         }
         if (ctrl.CheckStallRetransmit(k1, 0, 10, 4, 200, 23.0) != 8u ||
@@ -3757,7 +3862,25 @@ int main(int argc, char** argv) {
             printf("[FAIL] MpTransfer max_retransmit_rounds cap failed\n");
             return 9;
         }
-        ctrl.OnAckProgress(k1, 200, 200, 36.0, done);
+        ctrl.OnAckProgress(k1, 5, 200, 36.0, done);
+        for (int i = 0; i < 4; ++i) {
+            if (ctrl.OnAckProgress(k1, 5, 200, 42.0 + i, done) != 8u || done) {
+                printf("[FAIL] MpTransfer duplicate ACK changed the window\n");
+                return 9;
+            }
+        }
+        if (ctrl.CheckStallRetransmit(k1, 0, 9, 5, 200, 45.9) != 0u ||
+            ctrl.CheckStallRetransmit(k1, 0, 9, 5, 200, 46.0) != 8u ||
+            ctrl.CheckStallRetransmit(k1, 0, 9, 5, 200, 56.0) != 8u) {
+            printf("[FAIL] MpTransfer retry budget or progress deadline mismatch\n");
+            return 9;
+        }
+        ctrl.OnAckProgress(k1, 5, 200, 57.0, done);
+        if (ctrl.CheckStallRetransmit(k1, 0, 9, 5, 200, 68.0) != 0u) {
+            printf("[FAIL] MpTransfer duplicate ACK reset the retry budget\n");
+            return 9;
+        }
+        ctrl.OnAckProgress(k1, 200, 200, 69.0, done);
         if (!done || ctrl.ActiveCount() != 0u) {
             printf("[FAIL] MpTransfer completion cleanup failed\n");
             return 9;
@@ -3972,6 +4095,36 @@ int main(int argc, char** argv) {
         return 8;
     }
     printf("[PASS] ValidateAndBind verified CrtMemcmp/SupRouteMinVals/UnitStrCap/AirBaseMetric/CalcAirScore/CollectWings on hoi4.exe\n");
+    {
+        hoi4_sim::ScriptedWindowRemoveGuardSpec sw{};
+        const auto mapped = reinterpret_cast<uintptr_t>(img.data());
+        if (!hoi4_sim::ResolveScriptedWindowRemoveGuard(mapped, false, sw) ||
+            sw.fn_remove_window_rva != 0xBDE730u ||
+            sw.fn_remove_child_by_ptr_rva != 0x2349930u ||
+            sw.fn_remove_child_by_name_rva != 0x2349880u ||
+            sw.off_dirty_flag != 0xBFAu ||
+            sw.off_window != 0xF8u ||
+            sw.off_parent != 0x100u ||
+            sw.near_len < 5u) {
+            printf("[FAIL] ScriptedWindowRemoveGuard 0-RVA resolve mismatch (rm=0x%X ptr=0x%X name=0x%X dirty=0x%X win=0x%X par=0x%X near=%u)\n",
+                   sw.fn_remove_window_rva, sw.fn_remove_child_by_ptr_rva, sw.fn_remove_child_by_name_rva,
+                   sw.off_dirty_flag, sw.off_window, sw.off_parent, sw.near_len);
+            return 8;
+        }
+        const uint32_t mut_pos = sw.fn_remove_window_rva + 0x35u;
+        if (mut_pos < img.size()) {
+            img[mut_pos] ^= 0xFFu;
+            hoi4_sim::ScriptedWindowRemoveGuardSpec drift{};
+            const bool accepted = hoi4_sim::ResolveScriptedWindowRemoveGuard(mapped, false, drift);
+            img[mut_pos] ^= 0xFFu;
+            if (accepted || drift.fn_remove_window_rva != 0u) {
+                printf("[FAIL] ScriptedWindowRemoveGuard accepted drifted body\n");
+                return 8;
+            }
+        }
+        printf("[PASS] ScriptedWindowRemoveGuard (0-RVA resolve + drift sleep, rm=0x%X ptr=0x%X near=%u)\n",
+               sw.fn_remove_window_rva, sw.fn_remove_child_by_ptr_rva, sw.near_len);
+    }
     printf("[INFO] ModBreakdown/CopyScaled 0-RVA: create_bd=0x%X(near=%u) str_assign=0x%X(near=%u) push_child=0x%X(near=%u) copy_scaled=0x%X(near=%u) ch_resize=0x%X\n",
            cold.rva_mod_create_breakdown, cold.near_mod_create_breakdown,
            cold.rva_std_str_assign, cold.near_std_str_assign,
@@ -4020,6 +4173,41 @@ int main(int argc, char** argv) {
         return 8;
     }
     printf("[PASS] Phase 3b 0-RVA ReceiveChunk (+0x60/+0x84/+0x88) & CPdxArray allocator layout verified on hoi4.exe\n");
+    struct OffsetCheck { const char* name; uint32_t cold_value; uint32_t warm_value; };
+    const OffsetCheck checks[] = {
+        {"off_task_impl", cold.off_task_impl, warm.off_task_impl},
+        {"off_task_state", cold.off_task_state, warm.off_task_state},
+        {"off_worker_priority", cold.off_worker_priority, warm.off_worker_priority},
+        {"off_present_vsync", cold.off_present_vsync, warm.off_present_vsync},
+        {"off_gs_tag_to_idx", cold.off_gs_tag_to_idx, warm.off_gs_tag_to_idx},
+        {"off_gs_countries", cold.off_gs_countries, warm.off_gs_countries},
+        {"off_tshare_members_ptr", cold.off_tshare_members_ptr, warm.off_tshare_members_ptr},
+        {"off_tshare_members_cnt", cold.off_tshare_members_cnt, warm.off_tshare_members_cnt},
+        {"off_country_tech", cold.off_country_tech, warm.off_country_tech},
+        {"off_tech_id", cold.off_tech_id, warm.off_tech_id},
+        {"off_ctech_entries_ptr", cold.off_ctech_entries_ptr, warm.off_ctech_entries_ptr},
+        {"off_ctech_entries_cnt", cold.off_ctech_entries_cnt, warm.off_ctech_entries_cnt},
+        {"off_entry_excl_ptr", cold.off_entry_excl_ptr, warm.off_entry_excl_ptr},
+        {"off_entry_excl_cnt", cold.off_entry_excl_cnt, warm.off_entry_excl_cnt},
+        {"off_entry_status", cold.off_entry_status, warm.off_entry_status},
+        {"off_entry_techdef", cold.off_entry_techdef, warm.off_entry_techdef},
+        {"off_entry_level", cold.off_entry_level, warm.off_entry_level},
+        {"off_techdef_maxlvl", cold.off_techdef_maxlvl, warm.off_techdef_maxlvl},
+    };
+    if (cold.override_active || warm.override_active || cold.from_disk_cache) {
+        printf("[FAIL] Offset metadata requires an unmodified cold solve.\n");
+        return 9;
+    }
+    for (const auto& row : checks) {
+        if (!row.cold_value || row.cold_value != row.warm_value) {
+            printf("[FAIL] %s missing or changed across cache reload.\n", row.name);
+            return 9;
+        }
+    }
+    for (const auto& row : checks) {
+        std::printf("[OFFSET] hoi4 ts=0x%08X img=0x%X %s=0x%X\n",
+                    cold.pe_timestamp, cold.pe_size_of_image, row.name, row.cold_value);
+    }
     printf("[ALL PASS] HOI4 v%s ALL %u 0-RVA hooks + 4 ERMS patches + 4 W^X micro-stubs + AsyncSaveSpool + MpTransferAccel + 64-Shard VFS/FindFirst/TexNeg/ShaderCache/ShaderLookup/PhysFS/Prefetch + SessionLifecycleBus + CGui Null-Crash Shield verified!\n",
            HOI4_PERF_VERSION_STR,
            69u + 14u + 4u + 6u + 8u + 8u + 10u + 3u + 2u + 2u + 6u + 5u + 7u + 8u + 6u + 11u + 10u + 8u + 32u + 3u + 5u + 6u + 7u + 1u + cold.find_obj_by_id8_count + cold.find_hash_str_count);

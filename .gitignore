@@ -10,3 +10,5 @@ build/
 launcher/publish/
 launcher/**/bin/
 launcher/**/obj/
+dist/
+release/
